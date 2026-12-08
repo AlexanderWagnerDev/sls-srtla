@@ -29,12 +29,7 @@ use std::time::Duration;
 #[command(name = "sls-srtla", version = VERSION, about = "SRT streaming server with SRTLA link aggregation")]
 struct Cli {
     /// Configuration file (TOML).
-    #[arg(
-        short,
-        long,
-        env = "SLS_CONFIG",
-        default_value = "sls-srtla.toml"
-    )]
+    #[arg(short, long, env = "SLS_CONFIG", default_value = "sls-srtla.toml")]
     config: PathBuf,
     /// Run with development defaults: create the database, bind to loopback.
     #[arg(long)]
@@ -90,10 +85,7 @@ fn main() -> std::process::ExitCode {
         match SecretBox::from_key_file(&secret_path) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!(
-                    "sls-srtla: cannot use {}: {e}",
-                    secret_path.display()
-                );
+                eprintln!("sls-srtla: cannot use {}: {e}", secret_path.display());
                 return std::process::ExitCode::from(EXIT_CONFIG);
             }
         }
@@ -101,10 +93,7 @@ fn main() -> std::process::ExitCode {
         match SecretBox::from_key_file(&secret_path) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!(
-                    "sls-srtla: cannot use {}: {e}",
-                    secret_path.display()
-                );
+                eprintln!("sls-srtla: cannot use {}: {e}", secret_path.display());
                 return std::process::ExitCode::from(EXIT_CONFIG);
             }
         }
@@ -135,10 +124,7 @@ fn main() -> std::process::ExitCode {
     }
     if let Some(key) = &report.admin_key {
         // Printed exactly once, on stderr, never logged again.
-        eprintln!(
-            "sls-srtla: generated admin API key: {}",
-            key.plaintext
-        );
+        eprintln!("sls-srtla: generated admin API key: {}", key.plaintext);
         eprintln!("sls-srtla: store it now; it is not shown again");
     }
 
