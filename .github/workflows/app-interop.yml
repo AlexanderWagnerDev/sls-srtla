@@ -171,6 +171,14 @@ jobs:
           repository: eerimoq/moblin
           ref: 696fce63dbde99e86b70fec0a4237e03b163a948
           path: moblin
+      - name: Select Xcode 26.3
+        run: |
+          # The newest Xcode crashes the Swift compiler on Moblin's sources.
+          # 26.3 still has an installed iOS simulator runtime.
+          ls -d /Applications/Xcode_26*.app
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
+          xcrun simctl list runtimes | head -5
       - name: Build Moblin for the simulator
         run: |
           cd moblin
