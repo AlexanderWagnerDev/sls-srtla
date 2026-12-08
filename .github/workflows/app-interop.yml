@@ -169,7 +169,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: eerimoq/moblin
-          ref: 696fce63dbde99e86b70fec0a4237e03b163a948
+          ref: bd7209c5fa705889c61619f7d6a714d53cbdff5e
           path: moblin
       - name: Select Xcode 26.3
         run: |
@@ -326,7 +326,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: eerimoq/moblin
-          ref: 696fce63dbde99e86b70fec0a4237e03b163a948
+          ref: bd7209c5fa705889c61619f7d6a714d53cbdff5e
           path: moblin
       - name: Resolve Swift packages
         run: |

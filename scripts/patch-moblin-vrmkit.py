@@ -11,7 +11,10 @@ when it is gone the script fails instead of patching blind.
 
 import sys
 
-OLD = "let skeleton = try mesh.skinIndex.map { try skeleton(withSkinIndex: $0) }"
+OLD_VARIANTS = [
+    "let skeleton = try mesh.skinIndex.map { try skeleton(withSkinIndex: $0) }",
+    "let skeleton = try mesh.skinIndex.map { try self.skeleton(withSkinIndex: $0) }",
+]
 NEW = """let skeleton: MeshResource.Skeleton?
         if let skinIndex = mesh.skinIndex {
             skeleton = try self.skeleton(withSkinIndex: skinIndex)
@@ -23,13 +26,14 @@ NEW = """let skeleton: MeshResource.Skeleton?
 def main(path: str) -> int:
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    if OLD not in text:
-        print(f"{path}: the expected line is gone; update the patch", file=sys.stderr)
-        return 1
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text.replace(OLD, NEW, 1))
-    print(f"{path}: Optional.map disambiguated")
-    return 0
+    for old in OLD_VARIANTS:
+        if old in text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text.replace(old, NEW, 1))
+            print(f"{path}: Optional.map disambiguated")
+            return 0
+    print(f"{path}: the expected line is gone; update the patch", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
