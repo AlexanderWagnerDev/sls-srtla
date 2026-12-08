@@ -138,12 +138,7 @@ jobs:
           # Runs on the host, with adb available. android-interop.sh starts the
           # server, installs the app, drives its UI and asserts that a publisher
           # actually arrived - the assertion is the test.
-          script: |
-            bash scripts/android-interop.sh \
-              target/release/sls-srtla \
-              "${{ matrix.package }}" \
-              "${{ matrix.kind }}" \
-              "artifacts/${{ matrix.app }}"
+          script: bash scripts/android-interop.sh target/release/sls-srtla "${{ matrix.package }}" "${{ matrix.kind }}" "artifacts/${{ matrix.app }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.stage.outputs.found == 'true'
         with:
@@ -400,4 +395,44 @@ jobs:
             echo ""
             echo "- Built at $(cd moblin && git rev-parse --short HEAD)."
             echo "- This job warns, it does not block: a failure here means upstream changed, not that this server broke."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The prebuilt Mac app avoids building Moblin at all. This job proves the
+  # download, install and launch work and records what the app exposes (URL
+  # schemes, remote control) for the automation that follows.
+  moblin-mac:
+    name: Moblin for Mac starts
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download and install the latest Moblin for Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release list -R eerimoq/moblin --limit 30 \
+            --json tagName,isPrerelease \
+            --jq '[.[] | select((.tagName | startswith("mac-")) and (.isPrerelease | not))][0].tagName')
+          echo "release: $TAG"
+          gh release download -R eerimoq/moblin --pattern 'Moblin-*-mac.pkg' --dir "$RUNNER_TEMP"
+          sudo installer -pkg "$RUNNER_TEMP"/Moblin-*-mac.pkg -target /
+          ls -d /Applications/Moblin.app
+      - name: Launch it
+        run: |
+          open -a Moblin
+          sleep 15
+          pgrep -fl Moblin || { echo "::error::Moblin did not start"; exit 1; }
+      - name: Report what the app exposes
+        run: |
+          BUNDLE=$(plutil -extract CFBundleIdentifier raw /Applications/Moblin.app/Contents/Info.plist)
+          echo "bundle: $BUNDLE"
+          plutil -extract CFBundleURLTypes json -o - /Applications/Moblin.app/Contents/Info.plist || true
+          {
+            echo "### Moblin for Mac"
+            echo ""
+            echo "- Latest release downloaded, installed and launched."
+            echo "- Bundle id: \`$BUNDLE\`"
+            echo "- URL schemes:"
+            echo '```json'
+            plutil -extract CFBundleURLTypes json -o - /Applications/Moblin.app/Contents/Info.plist || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
