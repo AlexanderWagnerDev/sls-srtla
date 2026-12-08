@@ -47,7 +47,7 @@ server reads and writes its own schema.
 | `/stats/{player}` | `/stats?key=<stats_key>` — the stats key, not the player key |
 | `/stats` without auth | 404 without a valid key |
 | `publishers["live"]` | `publishers["<publisher key>"]` |
-| `sls.conf` | a TOML file; `srt-srtla-server --sls-config sls.conf` translates the settings. Streams are not in `sls.conf` and stay an explicit API step. |
+| `sls.conf` | a TOML file; `sls-srtla --sls-config sls.conf` translates the settings. Streams are not in `sls.conf` and stay an explicit API step. |
 | Panel endpoints (`/api/stream-ids`, `/api/keys`) | `/api/v1/streams`, `/api/v1/api-keys` |
 | Falls back to `/tmp/streams.db` on a database error | exits 78 |
 
@@ -96,13 +96,13 @@ operation.
 ## Checklist
 
 - [ ] Copy of `streams.db` taken.
-- [ ] `srt-srtla-server --sls-config /etc/sls/sls.conf > srt-srtla-server.toml`
+- [ ] `sls-srtla --sls-config /etc/sls/sls.conf > sls-srtla.toml`
       run; the stderr report reviewed.
 - [ ] `database.path` points at the existing database.
 - [ ] `database.create_if_missing` is off.
 - [ ] `database.import_sls` is on.
 - [ ] Admin key recorded, or `database.admin_key_file` configured.
-- [ ] `srt-srtla-server --config … --check` passes and reports the expected stream
+- [ ] `sls-srtla --config … --check` passes and reports the expected stream
       and key counts.
 - [ ] First start logged "imported the SLS database into the server schema".
 - [ ] New publisher keys read from `GET /api/v1/streams`; the `name` is the old SLS

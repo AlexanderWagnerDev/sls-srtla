@@ -26,14 +26,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
-#[command(name = "srt-srtla-server", version = VERSION, about = "SRT streaming server with SRTLA link aggregation")]
+#[command(name = "sls-srtla", version = VERSION, about = "SRT streaming server with SRTLA link aggregation")]
 struct Cli {
     /// Configuration file (TOML).
     #[arg(
         short,
         long,
-        env = "SRTSRV_CONFIG",
-        default_value = "srt-srtla-server.toml"
+        env = "SLS_CONFIG",
+        default_value = "sls-srtla.toml"
     )]
     config: PathBuf,
     /// Run with development defaults: create the database, bind to loopback.
@@ -68,7 +68,7 @@ fn main() -> std::process::ExitCode {
     let config = match load_config(&cli) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("srt-srtla-server: {e}");
+            eprintln!("sls-srtla: {e}");
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
@@ -77,7 +77,7 @@ fn main() -> std::process::ExitCode {
         match toml::to_string_pretty(&config) {
             Ok(text) => println!("{text}"),
             Err(e) => {
-                eprintln!("srt-srtla-server: cannot serialise the configuration: {e}");
+                eprintln!("sls-srtla: cannot serialise the configuration: {e}");
                 return std::process::ExitCode::from(EXIT_CONFIG);
             }
         }
@@ -91,7 +91,7 @@ fn main() -> std::process::ExitCode {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!(
-                    "srt-srtla-server: cannot use {}: {e}",
+                    "sls-srtla: cannot use {}: {e}",
                     secret_path.display()
                 );
                 return std::process::ExitCode::from(EXIT_CONFIG);
@@ -102,7 +102,7 @@ fn main() -> std::process::ExitCode {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!(
-                    "srt-srtla-server: cannot use {}: {e}",
+                    "sls-srtla: cannot use {}: {e}",
                     secret_path.display()
                 );
                 return std::process::ExitCode::from(EXIT_CONFIG);
@@ -119,7 +119,7 @@ fn main() -> std::process::ExitCode {
     ) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("srt-srtla-server: {e}");
+            eprintln!("sls-srtla: {e}");
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
@@ -136,10 +136,10 @@ fn main() -> std::process::ExitCode {
     if let Some(key) = &report.admin_key {
         // Printed exactly once, on stderr, never logged again.
         eprintln!(
-            "srt-srtla-server: generated admin API key: {}",
+            "sls-srtla: generated admin API key: {}",
             key.plaintext
         );
-        eprintln!("srt-srtla-server: store it now; it is not shown again");
+        eprintln!("sls-srtla: store it now; it is not shown again");
     }
 
     if cli.check {
@@ -167,7 +167,7 @@ fn main() -> std::process::ExitCode {
     ) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("srt-srtla-server: {e}");
+            eprintln!("sls-srtla: {e}");
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
@@ -179,7 +179,7 @@ fn main() -> std::process::ExitCode {
     // status object the API reads.
     if config.srtla.enabled {
         let Some(internal) = srv.internal_addr() else {
-            eprintln!("srt-srtla-server: SRTLA is enabled but no internal listener was bound");
+            eprintln!("sls-srtla: SRTLA is enabled but no internal listener was bound");
             srv.shutdown();
             return std::process::ExitCode::from(EXIT_CONFIG);
         };
@@ -193,7 +193,7 @@ fn main() -> std::process::ExitCode {
         ) {
             Ok(handle) => srv.attach_srtla(handle),
             Err(e) => {
-                eprintln!("srt-srtla-server: {e}");
+                eprintln!("sls-srtla: {e}");
                 srv.shutdown();
                 return std::process::ExitCode::from(EXIT_CONFIG);
             }
@@ -216,7 +216,7 @@ fn main() -> std::process::ExitCode {
     let rt = match runtime {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("srt-srtla-server: cannot build the control runtime: {e}");
+            eprintln!("sls-srtla: cannot build the control runtime: {e}");
             srv.shutdown();
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
@@ -230,7 +230,7 @@ fn main() -> std::process::ExitCode {
     install_signals(tx);
 
     eprintln!(
-        "srt-srtla-server {} ready: ingest and egress bound, api on {}",
+        "sls-srtla {} ready: ingest and egress bound, api on {}",
         VERSION, api_listen
     );
     // Block the main thread until a stop arrives; a reload loops in place.
@@ -281,7 +281,7 @@ fn import_sls_config(path: &Path) -> std::process::ExitCode {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("srt-srtla-server: cannot read {}: {e}", path.display());
+            eprintln!("sls-srtla: cannot read {}: {e}", path.display());
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
@@ -289,18 +289,18 @@ fn import_sls_config(path: &Path) -> std::process::ExitCode {
     let report = match server::sls_conf::apply(&text, &mut config) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("srt-srtla-server: {}: {e}", path.display());
+            eprintln!("sls-srtla: {}: {e}", path.display());
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
     if let Err(e) = config.validate() {
-        eprintln!("srt-srtla-server: the translated configuration is invalid: {e}");
+        eprintln!("sls-srtla: the translated configuration is invalid: {e}");
         return std::process::ExitCode::from(EXIT_CONFIG);
     }
     match toml::to_string_pretty(&config) {
         Ok(text) => println!("{text}"),
         Err(e) => {
-            eprintln!("srt-srtla-server: cannot serialise the configuration: {e}");
+            eprintln!("sls-srtla: cannot serialise the configuration: {e}");
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     }
@@ -332,7 +332,7 @@ fn load_config(cli: &Cli) -> Result<Config, ConfigError> {
         Config::load(&cli.config)?
     } else if cli.dev {
         let mut c = Config::default();
-        c.database.path = PathBuf::from("srt-srtla-server.dev.db");
+        c.database.path = PathBuf::from("sls-srtla.dev.db");
         c.database.create_if_missing = true;
         c.ingest.listen = "127.0.0.1:4001".parse().expect("static");
         c.egress.listen = "127.0.0.1:4000".parse().expect("static");

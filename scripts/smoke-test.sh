@@ -10,7 +10,7 @@
 # signal path and the real process lifecycle, which unit tests cannot.
 set -euo pipefail
 
-BIN=${1:-target/release/srt-srtla-server}
+BIN=${1:-target/release/sls-srtla}
 WORK=$(mktemp -d)
 PORT_API=18080
 PORT_INGEST=14001

@@ -33,7 +33,7 @@ missing is measurement on real hardware; see
 cargo build --release
 
 # A development instance: creates a database, binds loopback, prints an admin key.
-./target/release/srt-srtla-server --dev
+./target/release/sls-srtla --dev
 ```
 
 The first start prints an admin API key to stderr, once. Use it to create a
@@ -74,7 +74,7 @@ With SRTLA, point a sender (`srtla_send`, Moblin, IRL Pro, BELABOX) at UDP port
 One TOML file, validated at startup, no silent fallbacks:
 
 ```bash
-./srt-srtla-server --config srt-srtla-server.toml --check
+./sls-srtla --config sls-srtla.toml --check
 ```
 
 See [`examples/config/production.toml`](examples/config/production.toml) for a

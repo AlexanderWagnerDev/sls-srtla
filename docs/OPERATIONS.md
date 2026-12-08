@@ -102,7 +102,7 @@ rejects an `https://` URL instead of accepting a subscription that could never
 deliver. When TLS is required, run a small relay on loopback that terminates it:
 
 ```
-srt-srtla-server  →  http://127.0.0.1:9000/hook  →  relay (TLS)  →  https endpoint
+sls-srtla  →  http://127.0.0.1:9000/hook  →  relay (TLS)  →  https endpoint
 ```
 
 Delivery carries `X-Timestamp` and `X-Signature: sha256=<hex>` over

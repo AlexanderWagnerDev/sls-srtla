@@ -7,7 +7,7 @@ from running the benchmark on this machine; nothing is extrapolated.
 ## How to reproduce
 
 ```bash
-cargo build --release -p srt-srtla-server --example bench_throughput
+cargo build --release -p sls-srtla --example bench_throughput
 BENCH_PPS=1000 ./target/release/examples/bench_throughput 30 1 4
 bash scripts/bench-sweep.sh
 ```

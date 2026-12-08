@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# Real interop: irlserver/srtla_send -> srt-srtla-server -> SRT player.
+# Real interop: irlserver/srtla_send -> sls-srtla -> SRT player.
 #
 # Nothing here is our own code on the sender side. The upstream binary is the MIT
 # Rust implementation from irlserver, the same sender an IRL broadcaster runs. It
@@ -18,13 +18,13 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SENDER=${1:-$HOME/interop/srtla_send/target/release/srtla_send}
-SERVER=${2:-$HOME/target-srt/release/srt-srtla-server}
+SERVER=${2:-$HOME/target-srt/release/sls-srtla}
 
 for bin in "$SENDER" "$SERVER"; do
   if [ ! -x "$bin" ]; then
     echo "interop: missing binary $bin"
     echo "  build the sender: git clone https://github.com/irlserver/srtla_send && cargo build --release"
-    echo "  build the server: cargo build --release --bin srt-srtla-server"
+    echo "  build the server: cargo build --release --bin sls-srtla"
     exit 2
   fi
 done
@@ -241,7 +241,7 @@ ENCODER_OUT=$("$SERVER" --version >/dev/null 2>&1; echo "placeholder")
 # Run the encoder in the background for a longer time so the stats route can be
 # queried while it is genuinely publishing; a finished encoder reports offline.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/target-srt}
-cargo build -q --release -p srt-srtla-server --example interop_caller 2>/dev/null
+cargo build -q --release -p sls-srtla --example interop_caller 2>/dev/null
 "$CARGO_TARGET_DIR/release/examples/interop_caller" "$SENDER_SRT_PORT" "$PUBLISHER_KEY" 3000 \
   > "$WORK/encoder.log" 2>&1 &
 PIDS+=($!)

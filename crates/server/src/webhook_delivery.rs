@@ -233,7 +233,7 @@ async fn send_once(
         .header("content-type", "application/json")
         .header(
             "user-agent",
-            concat!("srt-srtla-server/", env!("CARGO_PKG_VERSION")),
+            concat!("sls-srtla/", env!("CARGO_PKG_VERSION")),
         )
         .header("x-timestamp", timestamp.to_string());
     if let Some(sig) = signature {
