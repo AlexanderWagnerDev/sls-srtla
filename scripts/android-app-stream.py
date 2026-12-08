@@ -28,7 +28,9 @@ PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 
 START_WORDS = re.compile(r"(?i)\b(start|go live|stream|connect|live|publish|begin)\b")
-ONBOARD_WORDS = re.compile(r"(?i)^(continue|next|allow|get started|skip|ok|done)$")
+ONBOARD_WORDS = re.compile(
+    r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|get started)"
+)
 
 
 def adb(*args):
@@ -129,7 +131,11 @@ def main():
     nodes = dump("home")
     # First-run onboarding: permissions are already granted with pm grant, so
     # the app only needs its intro screens dismissed.
-    for _ in range(5):
+    for _ in range(8):
+        # Stop as soon as the real form is visible: a "Continue" there would
+        # submit it empty.
+        if any(is_field(n) for n in nodes):
+            break
         step = next(
             (
                 n
