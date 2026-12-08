@@ -18,8 +18,10 @@
 #   app cannot be verified from the agent's machine.
 #
 # The app packages are not in this repository: they are third-party, closed
-# binaries that must not be redistributed. Put them on the runner (or a path it
-# can read) and set the repository variable IRL_APP_DIR to that directory:
+# binaries that must not be redistributed. Two ways to provide them:
+# - put them on the runner (or a path it can read) and set IRL_APP_DIR, or
+# - host them as release assets in a private repository and set IRL_APPS_REPO
+#   plus the secret IRL_APPS_TOKEN (contents: read).
 #
 #   IRL+Pro_3.5.23_APKPure.xapk
 #   IRLwhatever-v2-2.0.0-alpha.19.apk
@@ -57,11 +59,20 @@ jobs:
         id: stage
         env:
           APP_DIR: ${{ vars.IRL_APP_DIR }}
+          APPS_REPO: ${{ vars.IRL_APPS_REPO }}
+          APPS_TOKEN: ${{ secrets.IRL_APPS_TOKEN }}
         run: |
           dir=${APP_DIR:-$HOME/irl-apps}
           src="$dir/${{ matrix.package }}"
+          # Not on the runner: fetch it from a private release instead of
+          # committing a closed third-party app to this repository.
+          if [ ! -f "$src" ] && [ -n "$APPS_REPO" ] && [ -n "$APPS_TOKEN" ]; then
+            mkdir -p "$dir"
+            GH_TOKEN="$APPS_TOKEN" gh release download \
+              --repo "$APPS_REPO" --pattern "${{ matrix.package }}" --dir "$dir"
+          fi
           if [ ! -f "$src" ]; then
-            echo "::warning::$src not found; set the repository variable IRL_APP_DIR. Skipping."
+            echo "::warning::$src not found; set IRL_APP_DIR or IRL_APPS_REPO + IRL_APPS_TOKEN. Skipping."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
