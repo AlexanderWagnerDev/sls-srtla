@@ -177,7 +177,7 @@ jobs:
           # Its README, step 4: the project expects a user xcconfig that is not
           # under version control. Without it the build fails (exit 65).
           cp User.template.xcconfig Config/User.xcconfig
-          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
           # The pinned VRMKit does not compile with the runner's Swift:
           # Optional.map is ambiguous with SwiftUI's Gesture.map. Patch the
           # resolved checkout; it fails loudly if the line is gone.
