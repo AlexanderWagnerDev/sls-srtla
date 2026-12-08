@@ -418,7 +418,7 @@ jobs:
           ls -d /Applications/Moblin.app
       - name: Launch it
         run: |
-          open -a Moblin
+          open /Applications/Moblin.app
           sleep 15
           pgrep -fl Moblin || { echo "::error::Moblin did not start"; exit 1; }
       - name: Report what the app exposes

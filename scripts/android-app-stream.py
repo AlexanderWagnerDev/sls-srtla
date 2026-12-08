@@ -4,9 +4,10 @@
 """Drive a streaming app on an Android emulator without knowing its layout.
 
 The app is closed source, so the script adapts: it reads the UI hierarchy with
-uiautomator, fills the text fields it finds (server URL, stream key), then taps
-the first control whose text looks like "start streaming". Every step is dumped,
-so a failing run shows exactly which screen it could not handle.
+uiautomator, selects SRTLA when the app offers a protocol choice, fills the empty
+text fields in order (server, port, stream key) and taps the first control whose
+text looks like "start streaming". Every step is dumped, so a failing run shows
+exactly which screen it could not handle.
 
 This is a best-effort harness. It can be wrong about an app's wording, and the
 workflow's assertion (did a publisher reach the server?) is what decides pass or
@@ -33,6 +34,11 @@ def adb(*args):
     return subprocess.run(
         ["adb", *args], capture_output=True, text=True, timeout=60
     ).stdout
+
+
+def screen_size():
+    m = re.search(r"(\d+)x(\d+)", adb("shell", "wm", "size"))
+    return (int(m.group(1)), int(m.group(2))) if m else (1080, 1920)
 
 
 def parse_ui(xml):
@@ -90,27 +96,60 @@ def fill(node, text):
     time.sleep(0.5)
 
 
+def is_field(node):
+    return "EditText" in node["class"]
+
+
+def empty_field(nodes):
+    return next((n for n in nodes if is_field(n) and not n["text"].strip()), None)
+
+
+def start_button(nodes):
+    return next(
+        (n for n in nodes if n["clickable"] and START_WORDS.search(n["text"] + " " + n["desc"])),
+        None,
+    )
+
+
+def fill_next(nodes, value, label):
+    node = empty_field(nodes)
+    if node is None:
+        print(f"no empty field for the {label}", flush=True)
+        return False, nodes
+    fill(node, value)
+    return True, dump(f"after filling {label}")
+
+
 def main():
     adb("shell", "am", "force-stop", PACKAGE)
     adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
     time.sleep(6)
 
     nodes = dump("home")
-    fields = [n for n in nodes if "EditText" in n["class"] or n["focusable"] and not n["text"]]
-    if not fields:
-        raise SystemExit("no text field found: the app's first screen is not understood")
-    fill(fields[0], f"srt://{HOST}:{PORT}")
-    if len(fields) > 1:
-        fill(fields[1], KEY)
-    else:
-        # One field only: the app may want the full URL with the key.
-        fill(fields[0], f"srt://{HOST}:{PORT}/{KEY}")
+    srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
+    if srtla is not None:
+        tap(srtla)
+        time.sleep(1)
+        nodes = dump("after selecting SRTLA")
 
-    nodes = dump("after filling")
-    button = next(
-        (n for n in nodes if n["clickable"] and START_WORDS.search(n["text"] + " " + n["desc"])),
-        None,
-    )
+    for value, label in ((HOST, "server"), (PORT, "port")):
+        _, nodes = fill_next(nodes, value, label)
+
+    # The stream key and the start control may be below the fold.
+    width, height = screen_size()
+    key_filled = False
+    button = start_button(nodes)
+    for _ in range(4):
+        if not key_filled:
+            key_filled, nodes = fill_next(nodes, KEY, "stream key")
+        button = start_button(nodes)
+        if button is not None:
+            break
+        adb("shell", "input", "swipe", str(width // 2), str(height * 3 // 4),
+            str(width // 2), str(height // 4))
+        time.sleep(1)
+        nodes = dump("scrolled")
+
     if button is None:
         raise SystemExit("no start button found: add its wording to START_WORDS")
     print(f"tapping {button['text'] or button['desc']!r}", flush=True)
