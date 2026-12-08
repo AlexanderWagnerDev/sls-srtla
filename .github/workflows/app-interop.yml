@@ -139,12 +139,9 @@ jobs:
 
   moblin-appium:
     name: Moblin publishes to the SRTLA server (Appium)
-    # Allowed to fail: Moblin's dependency VRMKit does not compile with the
-    # runner's Swift ("invalid conversion from throwing function ..."), which is
-    # upstream of this project. A permanently red check on every push would hide
-    # real failures. It runs on push and on the weekly schedule, and its outcome
-    # is written to the job summary even when it is allowed to fail.
-    continue-on-error: true
+    # Runs on push and on the weekly schedule. It is a real gate: a failure in
+    # Moblin or one of its dependencies turns the workflow red. The outcome is
+    # also written to the job summary.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -283,11 +280,9 @@ jobs:
 
   moblin-build:
     name: Moblin build (macOS, Xcode)
-    # Manual only, and allowed to fail: see the Appium job. The failure is in
-    # VRMKit, one of Moblin's dependencies, not in anything this repository
-    # controls.
+    # Manual only: the Appium job already builds Moblin. See that job for the
+    # VRMKit build failure.
     if: github.event_name == 'workflow_dispatch'
-    continue-on-error: true
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,13 +330,11 @@ jobs:
             echo "- Not tested: Moblin's SRTLA sender against this server. That needs a harness inside Moblin's app (its sender is not a standalone binary), which cannot be verified from the agent's machine."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Early warning only: the same build against Moblin's current main. It is
-  # allowed to fail, because upstream moving is not our bug. The pinned job above
-  # is the one that has to stay green.
+  # Early warning only: the same build against Moblin's current main. A red run
+  # here means upstream moved, not that this server broke.
   moblin-latest:
     name: Moblin latest main (warning only)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    continue-on-error: true
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
