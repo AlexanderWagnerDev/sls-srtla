@@ -80,9 +80,9 @@ jobs:
             curl -fL --retry 3 -A "sls-srtla-ci" -o "$src" "$APPS_URL/${{ matrix.package }}"
           fi
           if [ ! -f "$src" ]; then
-            echo "::warning::$src not found; set IRL_APP_DIR, IRL_APPS_URL or IRL_APPS_REPO + IRL_APPS_TOKEN. Skipping."
+            echo "::error::$src not found; set IRL_APP_DIR, IRL_APPS_URL or IRL_APPS_REPO + IRL_APPS_TOKEN."
             echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            exit 1
           fi
           cp "$src" .
           echo "found=true" >> "$GITHUB_OUTPUT"
@@ -151,7 +151,7 @@ jobs:
             if [ "${{ steps.stage.outputs.found }}" = "true" ]; then
               echo "- App package found, installed and driven on the emulator."
             else
-              echo "- **Skipped**: app package not found. Set the repository variable \`IRL_APP_DIR\`."
+              echo "- **Failed**: app package not found. Set \`IRL_APP_DIR\`, \`IRL_APPS_URL\` or \`IRL_APPS_REPO\` + \`IRL_APPS_TOKEN\`."
             fi
             echo "- Artifact: \`android-${{ matrix.app }}\` (UI dump, logcat, server log)."
           } >> "$GITHUB_STEP_SUMMARY"
