@@ -92,7 +92,7 @@ grep -q "\"publisher_key\":\"$PUBLISHER\"" "$WORK/list.json"
 echo
 echo "== stats with the key"
 curl -fsS "http://127.0.0.1:$PORT_API/stats?key=$STATS" | tee "$WORK/stats.json"
-grep -q '"status":"ok"' "$WORK/stats.json"
+grep -q '"schema":"stats.v1"' "$WORK/stats.json"
 
 echo
 echo "== stats without a key is 404"
