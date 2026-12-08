@@ -180,7 +180,9 @@ jobs:
           xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
           # The pinned VRMKit does not compile with the runner's Swift:
           # Optional.map is ambiguous with SwiftUI's Gesture.map. Patch the
-          # resolved checkout; it fails loudly if the line is gone.
+          # resolved checkout; it fails loudly if the line is gone. SPM may
+          # leave the checkout read-only.
+          chmod -R u+w build/SourcePackages/checkouts/VRMKit
           python3 ../scripts/patch-moblin-vrmkit.py \
             build/SourcePackages/checkouts/VRMKit/Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
