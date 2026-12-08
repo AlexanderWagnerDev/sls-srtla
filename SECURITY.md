@@ -1,0 +1,86 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Security policy
+
+## Reporting a vulnerability
+
+Report privately through GitHub's "Report a vulnerability" on this repository.
+Do not open a public issue for a suspected vulnerability.
+
+Include: the version or commit, what you did, what happened, and the impact you
+believe it has. A reproducer is worth more than a description. You will get an
+answer within seven days.
+
+## Supported versions
+
+Pre-release: only the tip of `main` is supported. Once a 1.0 is tagged, the latest
+minor version receives fixes.
+
+## Threat model
+
+The design assumes:
+
+| Trust boundary | Assumption |
+|---|---|
+| Publisher | Untrusted. The stream id is a credential, checked before accept. |
+| Player | Untrusted. The player key is a credential, checked before accept. |
+| SRTLA sender | Untrusted. The receiver authenticates nothing; the stream id check happens in the SRT layer with the real client address. |
+| API client | Untrusted. Bearer token, constant-time comparison, per-subject rate limits. |
+| Database | Trusted content, untrusted availability. |
+| Operator | Trusted. |
+
+### What an attacker can do without credentials
+
+- Send arbitrary UDP to the SRTLA port. The receiver answers only REG1, REG2,
+  keepalives from registered links, and ACKs to registered links; everything else
+  is dropped with a counter.
+- Open an SRT handshake to either listener and be rejected. Brute-force attempts
+  are counted per source IP and produce a temporary ban.
+- Reach the HTTP API and get 401, 404 or 429.
+
+### What an attacker cannot do
+
+- Publish with an unknown or inactive key: the listen callback refuses before the
+  socket is accepted, so no media path exists for it.
+- Play a stream without a player key: keys map to exactly one publisher.
+- Reach the internal SRT listener from off-host: it binds loopback only, and the
+  hook rejects any loopback peer whose port is not a live SRTLA group. A local
+  process with a stolen stream id is still refused.
+- Learn whether a stream exists from `/stats`: a wrong key and an unknown stream
+  both answer 404.
+- Recover a key from the database: API and stats keys are stored as SHA-256, and
+  stream passphrases are encrypted with ChaCha20-Poly1305 under a key file.
+- Find a key in a log: every request path is stripped of its query string before a
+  log line or metric label is written.
+- Grow memory without bound: the SRTLA group, link, pending-group and rate-source
+  tables are all capped, and the registration rate is enforced per source IP.
+
+### Explicit non-goals
+
+- SRTLA has no authentication or encryption of its own. It never had; SRT's own
+  encryption rides through unchanged.
+- The server does not defend against a denial of service that saturates the link.
+  Rate limits bound the *work* per request, not the bytes on the wire.
+- A compromised operator account can do anything an operator can do.
+
+## Implementation rules that the tests enforce
+
+- `#![forbid(unsafe_code)]` in `crates/srtla` and `crates/server`. All FFI is in
+  `crates/srt` and `crates/srt-sys`.
+- No `unwrap`/`expect` on external input. The SRTLA parser is a pure function over
+  a byte slice and is fuzzed.
+- Constant-time comparison for every credential: group ids, API keys, stats keys.
+- Passphrases are encrypted at rest; a passphrase without a key file is refused
+  rather than stored in clear.
+- Fail closed on configuration or database errors: exit 78, never a fallback path.
+
+## Dependency policy
+
+`deny.toml` denies copyleft licences the project cannot ship under, unknown
+registries, and the known-wrong libsrt bindings. Advisories are never ignored; a
+finding that cannot be fixed becomes a documented, time-boxed exception with an
+owner. See `LICENSING.md` and `deny.toml`.
+
+## Disclosure
+
+Fixes ship in a patch release with a note in `CHANGELOG.md`. Credit is given unless
+you ask otherwise.

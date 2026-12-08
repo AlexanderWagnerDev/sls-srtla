@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Build script for `srt-sys`.
+//!
+//! Two modes:
+//! * `vendored` (default): choose a C++ compiler and run CMake over
+//!   `third_party/srt`. Patches from `srt-patches/series` are applied to a copy
+//!   in `OUT_DIR` so the vendor tree stays pristine.
+//! * `system-libsrt`: find libsrt through pkg-config and compile `abi/probe.c`
+//!   against it, comparing the reported layout with the values the Rust side
+//!   asserts. A fork with extra socket options (`SRTO_SRTLA = 120`) is rejected by
+//!   `srt`/`server` at runtime; the probe catches ABI
+//!   mismatches at build time.
+//!
+//! Every failure path is a hard error with an actionable message: a build that
+//! silently links the wrong libsrt is worse than a build that refuses to start.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SRT_VERSION_VALUE: u32 = 0x0105_07;
+
+fn main() {
+    println!("cargo:rerun-if-changed=abi/probe.c");
+    println!("cargo:rerun-if-changed=../../srt-patches/series");
+    println!("cargo:rerun-if-env-changed=SRT_SYS_FORCE_SYSTEM");
+    println!("cargo:rerun-if-env-changed=SRT_SYS_CMAKE_ARGS");
+    println!("cargo:rustc-check-cfg=cfg(srt_vendored)");
+
+    let vendored = env::var_os("CARGO_FEATURE_VENDORED").is_some();
+    let system = env::var_os("CARGO_FEATURE_SYSTEM_LIBSRT").is_some();
+
+    match (vendored, system) {
+        (true, true) => panic!(
+            "srt-sys: features `vendored` and `system-libsrt` are mutually exclusive; \
+             pick one (default is `vendored`)"
+        ),
+        (false, false) => panic!("srt-sys: one of `vendored` or `system-libsrt` must be enabled"),
+        (false, true) => build_system(),
+        (true, false) => build_vendored(),
+    }
+}
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+}
+
+fn workspace_root() -> PathBuf {
+    // crates/srt-sys -> crates -> <root>
+    manifest_dir()
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/srt-sys has a grandparent")
+        .to_path_buf()
+}
+
+/// Pick a C++ compiler that can build libsrt. On MSVC the toolchain must come
+/// from a developer prompt; CMake finds it through the environment.
+fn require_cxx(what: &str) {
+    let candidates: &[(&str, &[&str])] = &[
+        ("c++", &["--version"]),
+        ("g++", &["--version"]),
+        ("clang++", &["--version"]),
+    ];
+    let found = candidates.iter().any(|(program, args)| {
+        Command::new(program)
+            .args(*args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    });
+    if !found && env::var_os("CXX").is_none() && !cfg!(target_env = "msvc") {
+        panic!(
+            "srt-sys: no C++ compiler found for {what}. Install g++/clang++ or set CXX. \
+             libsrt is C++; a pure Rust build is not possible (ADR-0002)."
+        );
+    }
+}
+
+fn apply_patches(src: &Path, dst: &Path) {
+    let series = workspace_root().join("srt-patches").join("series");
+    let Ok(text) = fs::read_to_string(&series) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let patch = workspace_root().join("srt-patches").join(line);
+        println!("cargo:rerun-if-changed={}", patch.display());
+        let status = Command::new("git")
+            .arg("apply")
+            .arg("--check")
+            .arg(&patch)
+            .current_dir(dst)
+            .status()
+            .expect("git is required to apply srt-patches");
+        assert!(
+            status.success(),
+            "srt-patches: {} does not apply cleanly",
+            line
+        );
+        let status = Command::new("git")
+            .arg("apply")
+            .arg(&patch)
+            .current_dir(dst)
+            .status()
+            .expect("git is required to apply srt-patches");
+        assert!(status.success(), "srt-patches: failed to apply {}", line);
+    }
+    let _ = src;
+}
+
+fn build_vendored() {
+    println!("cargo:rustc-cfg=srt_vendored");
+    require_cxx("the vendored build");
+
+    let root = workspace_root();
+    let src = root.join("third_party").join("srt");
+    assert!(
+        src.join("CMakeLists.txt").is_file(),
+        "srt-sys: vendored libsrt missing at {}. The tree is part of the repository \
+         (third_party/srt); check the checkout.",
+        src.display()
+    );
+    assert!(
+        src.join("srtcore").join("srt.h").is_file(),
+        "srt-sys: {}/srtcore/srt.h missing; the vendor tree is incomplete",
+        src.display()
+    );
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let dst = out.join("srt-src");
+    if !dst.join("srtcore").join("srt.h").is_file() {
+        copy_tree(&src, &dst).expect("copy vendored libsrt into OUT_DIR");
+        // Generated by CMake, but the header includes it. Write a placeholder so
+        // the probe and any editor work before the first CMake run.
+        let version_h = dst.join("srtcore").join("version.h");
+        if !version_h.exists() {
+            fs::write(&version_h, "#pragma once\n#define SRT_VERSION_MAJOR 1\n#define SRT_VERSION_MINOR 5\n#define SRT_VERSION_PATCH 7\n#define SRT_VERSION_STRING \"1.5.7\"\n")
+                .expect("write version.h placeholder");
+        }
+    }
+    apply_patches(&src, &dst);
+
+    let mut cfg = cmake::Config::new(&dst);
+    cfg.define("ENABLE_APPS", "OFF")
+        .define("ENABLE_EXAMPLES", "OFF")
+        .define("ENABLE_TESTING", "OFF")
+        .define("ENABLE_UNITTESTS", "OFF")
+        .define("ENABLE_SHARED", "OFF")
+        .define("ENABLE_STATIC", "ON")
+        .define("ENABLE_ENCRYPTION", "ON")
+        .define("USE_ENCLIB", "openssl-evp")
+        .define("ENABLE_BONDING", "OFF")
+        .define("ENABLE_LOGGING", "ON")
+        .define("ENABLE_HEAVY_LOGGING", "OFF")
+        .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
+        .define("CMAKE_CXX_STANDARD", "11")
+        .define("ENABLE_CXX11", "ON")
+        // Debug/profile builds of the *Rust* code should not drag a debug libsrt.
+        .profile(if env::var("PROFILE").as_deref() == Ok("release") {
+            "Release"
+        } else {
+            "RelWithDebInfo"
+        });
+    if let Ok(extra) = env::var("SRT_SYS_CMAKE_ARGS") {
+        for arg in extra.split_whitespace() {
+            if let Some((k, v)) = arg.split_once('=') {
+                cfg.define(k.trim_start_matches("-D"), v);
+            }
+        }
+    }
+
+    let dst_out = cfg.build();
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dst_out.join("lib").display()
+    );
+    println!("cargo:rustc-link-lib=static=srt");
+    link_cxx_runtime();
+    link_openssl();
+    // Probe the *installed* headers: CMake generates version.h during the build,
+    // so the source tree alone is not a complete include set.
+    let installed_include = dst_out.join("include").join("srt");
+    assert!(
+        installed_include.join("srt.h").is_file(),
+        "srt-sys: CMake install produced no headers at {}",
+        installed_include.display()
+    );
+    probe_compiled(&installed_include, &installed_include, "vendored");
+}
+
+fn link_cxx_runtime() {
+    // libsrt is C++; the final link needs the C++ runtime. rustc does not add
+    // it for a `links = "srt"` crate, so name it per target. Both `stdc++` and
+    // `c++` are found by the linker's default search path whenever a C++
+    // compiler exists, which the vendored build already requires.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    match target_os.as_str() {
+        "macos" | "ios" | "tvos" | "watchos" => println!("cargo:rustc-link-lib=c++"),
+        // glibc, musl, android and the BSDs all ship libstdc++ with g++.
+        _ => println!("cargo:rustc-link-lib=stdc++"),
+    }
+}
+
+fn link_openssl() {
+    // libsrt with USE_ENCLIB=openssl-evp calls OpenSSL's EVP API directly, so the
+    // final link needs libcrypto/libssl even though no Rust code calls OpenSSL.
+    // The plan allows this: `deny.toml` bans `openssl-sys` (a Rust dependency on
+    // OpenSSL) but libsrt's own native dependency is MPL-compatible and expected.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if std::env::var_os("SRT_SYS_NO_OPENSSL").is_some() {
+        return;
+    }
+    match target_os.as_str() {
+        "macos" | "ios" => {
+            // Homebrew or the system provider; both expose libcrypto.
+            if let Ok(out) = Command::new("brew")
+                .arg("--prefix")
+                .arg("openssl@3")
+                .output()
+            {
+                if out.status.success() {
+                    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    println!("cargo:rustc-link-search=native={prefix}/lib");
+                }
+            }
+            println!("cargo:rustc-link-lib=crypto");
+        }
+        _ => {
+            println!("cargo:rustc-link-lib=crypto");
+            println!("cargo:rustc-link-lib=ssl");
+        }
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), &to)?;
+        }
+        // Symlinks in the vendor tree are irrelevant for the library build.
+    }
+    Ok(())
+}
+
+fn build_system() {
+    println!("cargo:rustc-cfg=srt_system");
+
+    #[cfg(feature = "system-libsrt")]
+    let lib = pkg_config::Config::new()
+        .atleast_version("1.5.0")
+        .probe("srt")
+        .unwrap_or_else(|e| {
+            panic!(
+                "srt-sys: pkg-config could not find libsrt >= 1.5.0 ({e}). \
+                 Install libsrt-dev/libsrt-devel or build with the default `vendored` feature."
+            )
+        });
+
+    #[cfg(not(feature = "system-libsrt"))]
+    unreachable!("build_system is only called with the system-libsrt feature");
+
+    #[cfg(feature = "system-libsrt")]
+    {
+        let include = lib
+            .include_paths
+            .iter()
+            .find(|p| p.join("srt.h").is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "srt-sys: pkg-config reported include paths {:?} but none contains srt.h",
+                    lib.include_paths
+                )
+            });
+        probe_compiled(include, include, "system");
+    }
+}
+
+/// Compile `abi/probe.c` against the headers actually in use and compare the
+/// reported layout with the constants this crate asserts. Also pins the version.
+fn probe_compiled(include_dir: &Path, include_root: &Path, what: &str) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let src = manifest_dir().join("abi").join("probe.c");
+    let exe = out.join(format!("abi-probe-{what}"));
+
+    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let mut cmd = Command::new(&cc);
+    cmd.arg("-I")
+        .arg(include_dir)
+        .arg("-I")
+        .arg(include_root)
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe);
+    println!("cargo:rerun-if-changed={}", src.display());
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("srt-sys: cannot run C compiler `{cc}` for the ABI probe: {e}"));
+    assert!(
+        status.success(),
+        "srt-sys: the ABI probe did not compile against {}. Headers are unusable.",
+        include_dir.display()
+    );
+
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|e| panic!("srt-sys: ABI probe did not run: {e}"));
+    assert!(
+        output.status.success(),
+        "srt-sys: ABI probe exited with failure"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    let fact = |key: &str| -> usize {
+        text.lines()
+            .find_map(|l| {
+                let mut it = l.split_whitespace();
+                if it.next() == Some(key) && it.next() == Some("CBytePerfMon") {
+                    it.next()
+                } else if l.starts_with(key) {
+                    l.split_whitespace().last()
+                } else {
+                    None
+                }
+            })
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("srt-sys: ABI probe did not report `{key}`:\n{text}"))
+    };
+
+    let version_line = text
+        .lines()
+        .find(|l| l.starts_with("version "))
+        .unwrap_or_else(|| panic!("srt-sys: ABI probe did not report the version:\n{text}"));
+    let version = u32::from_str_radix(version_line.trim_start_matches("version "), 16)
+        .expect("srt-sys: ABI probe printed a non-hex version");
+    assert_eq!(
+        version, SRT_VERSION_VALUE,
+        "srt-sys: incompatible libsrt version {version:#08x}, expected {SRT_VERSION_VALUE:#08x} \
+         (Haivision v1.5.7). A fork or a different release is on the include path."
+    );
+
+    assert_eq!(
+        fact("sizeof SRT_TRACEBSTATS"),
+        496,
+        "srt-sys: SRT_TRACEBSTATS size mismatch ({what}); this is not unmodified libsrt 1.5.x"
+    );
+    assert_eq!(
+        fact("sizeof SRT_MSGCTRL"),
+        48,
+        "srt-sys: SRT_MSGCTRL size mismatch ({what})"
+    );
+}

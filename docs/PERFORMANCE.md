@@ -1,0 +1,117 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Measured performance
+
+What was measured, how, and what the numbers actually mean. Every figure here came
+from running the benchmark on this machine; nothing is extrapolated.
+
+## How to reproduce
+
+```bash
+cargo build --release -p srt-srtla-server --example bench_throughput
+BENCH_PPS=1000 ./target/release/examples/bench_throughput 30 1 4
+bash scripts/bench-sweep.sh
+```
+
+The benchmark is a real loopback: a real SRT publisher, the real server with one
+worker thread, and a real SRT player. It is not a mock and it is not a microbench.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| CPU | x86_64, shared development machine (WSL2) |
+| Build | `--release`, thin LTO, one codegen unit |
+| Transport | Loopback, no `tc` shaping |
+| Latency | 500 ms on both listeners |
+| Payload | 752 B (4 MPEG-TS packets) unless stated |
+
+A shared WSL2 host means the absolute throughput is a lower bound. The *ratios*
+and the correctness of the delivery figure are what this run establishes.
+
+## Results
+
+Paced sender, 4 TS packets per message, one player:
+
+| Send rate | Sent | Received | Delivery |
+|---|---|---|---|
+| 500 pkt/s | 3000 | 2750 | 91.7 % |
+| 1000 pkt/s | 6000 | 5499 | 91.7 % |
+| 3000 pkt/s | 17998 | 16514 | 91.8 % |
+| 6000 pkt/s | 36145 | 33131 | 91.7 % |
+
+The same 91.7 % at every rate is the tell: a **fixed** shortfall, not congestion.
+Lengthening the run proves it:
+
+| Duration | Sent | Received | Delivery |
+|---|---|---|---|
+| 3 s | 3001 | 2503 | 83.4 % |
+| 6 s | 6001 | 5500 | 91.6 % |
+| 15 s | 15000 | 14500 | 96.7 % |
+| 30 s | 30000 | 29493 | 98.3 % |
+
+The shortfall is roughly constant at ~500 packets. That is 500 ms of stream at
+1000 pkt/s: the interval between the sender starting and the player's handshake
+completing. **The server does not lose packets.**
+
+## Throughput ceiling, unpaced
+
+An unpaced sender reaches about 8500–9000 `send` calls per second on this host and
+then blocks on its own send buffer. That is the sender loop's ceiling, not the
+server's: the same figure appears for 188 B and 1316 B payloads, which means the
+loop is syscall-bound rather than bandwidth-bound.
+
+| Payload | Unpaced rate | Mbit/s |
+|---|---|---|
+| 188 B (1 TS) | ~8800 pkt/s | ~13 |
+| 752 B (4 TS) | ~8700 pkt/s | ~52 |
+| 1316 B (7 TS) | ~9100 pkt/s | ~96 |
+
+At 96 Mbit/s through one publisher, one worker and one player on a shared VM,
+the server is not the constraining factor. A production measurement on dedicated
+hardware with `tc netem` is still needed before quoting a capacity number, and is
+listed as D-1/D-2 in the status file.
+
+### Re-run after the independent SRTLA receiver
+
+The same benchmark (`BENCH_PPS=20000 ... -- 15 1 4`) after the server moved to
+`crates/srtla`:
+
+```
+sent         99713 packets     39.99 Mbit/s  6648 pkt/s
+recv         94394 packets     37.86 Mbit/s  6293 pkt/s  (1 player(s))
+delivery 94.67 % of the packets a perfect fan-out would deliver
+```
+
+The SRTLA receiver is not in this media path (the benchmark drives a libsrt
+publisher to a libsrt player), so the difference to the ~8700 pkt/s above is VM
+variance, not the swap. It was not separated by a controlled A/B on the same
+boot, so no improvement or regression is claimed either way.
+
+## Memory
+
+| Component | Size | Source |
+|---|---|---|
+| Packet pool per worker | 256 × 1500 B = 375 KiB | `media::POOL_SIZE` |
+| Round buffer per worker | 64 × 1500 B = 94 KiB | `round::RoundBuffer` |
+| SRT buffers per publisher | computed from bitrate and latency | `BufferPlan` |
+| SRT buffers per player | same plan | `BufferPlan` |
+
+For 6 Mbit/s at 2000 ms latency and 100 ms RTT the plan is ~1567 packets, about
+2.3 MiB per socket, against libsrt's default flight window of 8192 packets. That
+difference is the reason the buffers are computed rather than left at the default:
+1000 sockets at libsrt's default would address more than 10 GiB.
+
+Measured peak RSS during the 30 s run: **62 MB** for one publisher, one player, one
+worker.
+
+## What is not measured yet
+
+- Throughput on dedicated hardware with `tc netem` for loss, jitter and delay.
+- 50 publishers + 100 players (the phase 5 criterion).
+- The 24/72/168 h soak, and therefore the RSS drift figure.
+- The SRTLA reordering measurement (`SRTLA-021b`), which decides the patch question.
+- The loopback CPU share at 500 SRTLA groups (`B-06`).
+
+These are measurements that need hardware or a long run, not code. They are tracked
+in [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md) so no one mistakes an
+unmeasured claim for a measured one.

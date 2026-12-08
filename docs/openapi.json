@@ -1,0 +1,379 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "srt-srtla-server",
+    "version": "0.1.0",
+    "description": "SRT streaming server with SRTLA link-aggregation ingest. `/api/v1` is bearer-authenticated; `/stats` is the SLS-compatible route NOALBS reads and uses a per-stream stats key.",
+    "license": { "name": "MIT", "identifier": "MIT" }
+  },
+  "servers": [{ "url": "http://127.0.0.1:8080" }],
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer", "description": "An `ak_` API key, stored as SHA-256 hex." }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem response.",
+        "required": ["type", "title", "status", "detail"],
+        "properties": {
+          "type": { "type": "string" },
+          "title": { "type": "string" },
+          "status": { "type": "integer" },
+          "detail": { "type": "string" }
+        }
+      },
+      "Stream": {
+        "type": "object",
+        "required": ["id", "publisher_key", "stats_key_hint", "takeover", "active", "player_keys", "state", "players"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "publisher_key": { "type": "string", "description": "One opaque token, e.g. `live_hsgif789`." },
+          "name": { "type": ["string", "null"] },
+          "description": { "type": ["string", "null"] },
+          "stats_key_hint": { "type": "string" },
+          "max_bitrate_kbps": { "type": ["integer", "null"], "format": "int32" },
+          "max_players": { "type": ["integer", "null"] },
+          "takeover": { "type": "integer", "enum": [0, 1, 2] },
+          "active": { "type": "boolean" },
+          "player_keys": { "type": "array", "items": { "type": "string" } },
+          "state": { "type": "string", "enum": ["reserved", "live", "draining", "gone"] },
+          "players": { "type": "integer" }
+        }
+      },
+      "CreatedStream": {
+        "type": "object",
+        "required": ["id", "publisher_key", "stats_key", "player_keys"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "publisher_key": { "type": "string" },
+          "stats_key": { "type": "string", "description": "Shown exactly once." },
+          "player_keys": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "CreateStream": {
+        "type": "object",
+        "properties": {
+          "publisher_key": { "type": "string", "description": "Omit to have one generated. Must be one token; a `/` is rejected." },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "max_bitrate_kbps": { "type": "integer", "format": "int32" },
+          "max_players": { "type": "integer" },
+          "takeover": { "type": "integer", "enum": [0, 1, 2] },
+          "passphrase": { "type": "string", "description": "Stored encrypted per stream. Does not gate the handshake; see `ingest.passphrase`." },
+          "player_keys": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "required": ["schema", "publisher_key", "state", "players"],
+        "properties": {
+          "schema": { "type": "string", "const": "stats.v1" },
+          "publisher_key": { "type": "string" },
+          "state": { "type": "string" },
+          "players": { "type": "integer" },
+          "uptime_s": { "type": "integer" },
+          "links": {
+            "type": ["array", "null"],
+            "description": "Per-link SRTLA statistics; `null` for a plain SRT publisher.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "address": { "type": "string" },
+                "rtt_ms": { "type": ["number", "null"] },
+                "jitter_ms": { "type": ["number", "null"] },
+                "owd_rel_ms": { "type": ["number", "null"] },
+                "bandwidth_kbps": { "type": ["number", "null"] },
+                "packets_received": { "type": "integer" },
+                "reordered": { "type": "integer" },
+                "stale": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      },
+      "SlsStats": {
+        "type": "object",
+        "required": ["status", "publishers"],
+        "properties": {
+          "status": { "type": "string", "const": "ok" },
+          "message": { "type": "string" },
+          "publishers": { "type": "object", "additionalProperties": { "type": "object" } }
+        }
+      },
+      "ApiKeyView": {
+        "type": "object",
+        "required": ["id", "name", "permissions", "active"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "name": { "type": "string" },
+          "permissions": { "type": "string", "enum": ["read", "write", "admin"] },
+          "active": { "type": "boolean" },
+          "last_used": { "type": ["string", "null"] }
+        }
+      },
+      "Webhook": {
+        "type": "object",
+        "required": ["id", "url", "events", "active"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "url": { "type": "string", "description": "Plain `http://`; no TLS client is linked in." },
+          "events": { "type": "array", "items": { "type": "string" } },
+          "active": { "type": "boolean" }
+        }
+      },
+      "ServerInfo": { "type": "object", "additionalProperties": true }
+    },
+    "responses": {
+      "Problem": {
+        "description": "An RFC 9457 problem response.",
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      }
+    }
+  },
+  "security": [],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "summary": "Liveness and schema version. 503 while draining.",
+        "security": [],
+        "responses": { "200": { "description": "Healthy." }, "503": { "description": "Draining." } }
+      }
+    },
+    "/readyz": {
+      "get": { "summary": "Readiness.", "security": [], "responses": { "200": { "description": "Ready." } } }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus text metrics.",
+        "security": [],
+        "responses": { "200": { "description": "Metrics.", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/stats": {
+      "get": {
+        "summary": "SLS-compatible stats for the stream that owns the key.",
+        "security": [],
+        "parameters": [
+          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" }, "description": "The per-stream stats key." }
+        ],
+        "responses": {
+          "200": {
+            "description": "One publisher, SLS field names.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SlsStats" } } }
+          },
+          "404": { "description": "Unknown key. 404, never 401: a 401 would confirm a publisher." }
+        }
+      }
+    },
+    "/stats/{publisher}": {
+      "get": {
+        "summary": "The same body when the path names the publisher that owns the key.",
+        "security": [],
+        "parameters": [
+          { "name": "publisher", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "One publisher." }, "404": { "description": "Wrong publisher or key." } }
+      }
+    },
+    "/api/v1/server": {
+      "get": {
+        "summary": "Version, libsrt version, uptime and effective limits.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": { "description": "Server info.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServerInfo" } } } },
+          "401": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/streams": {
+      "get": {
+        "summary": "Every active stream with its runtime state.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": { "description": "Streams.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Stream" } } } } },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" }
+        }
+      },
+      "post": {
+        "summary": "Create a stream. The stats key is returned once.",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateStream" } } }
+        },
+        "responses": {
+          "201": { "description": "Created.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreatedStream" } } } },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/streams/{id}": {
+      "get": {
+        "summary": "One stream.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": {
+          "200": { "description": "Stream.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Stream" } } } },
+          "404": { "$ref": "#/components/responses/Problem" }
+        }
+      },
+      "patch": {
+        "summary": "Change selected fields; `null` clears one.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": {
+          "200": { "description": "Updated." },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" }
+        }
+      },
+      "delete": {
+        "summary": "Delete a stream and its player keys.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": { "204": { "description": "Deleted." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/streams/{id}/players": {
+      "post": {
+        "summary": "Add player keys to a stream.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": {
+          "200": { "description": "Player keys added." },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/streams/{id}/rotate-stats-key": {
+      "post": {
+        "summary": "Replace the stats key; the old one stops working.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": {
+          "200": { "description": "New key, shown once." },
+          "404": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/sessions": {
+      "get": {
+        "summary": "Connected publishers and players.",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Sessions." }, "401": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "get": {
+        "summary": "One session.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": { "200": { "description": "Session." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/sessions/{id}/kick": {
+      "post": {
+        "summary": "Disconnect a publisher.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": { "200": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/sessions/{id}/players/{player}/kick": {
+      "post": {
+        "summary": "Disconnect one player.",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } },
+          { "name": "player", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/stats": {
+      "get": {
+        "summary": "`stats.v1` for every stream.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": { "description": "Stats.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Stats" } } } } },
+          "401": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "summary": "This document, embedded in the binary.",
+        "security": [],
+        "responses": { "200": { "description": "OpenAPI 3.1 document." } }
+      }
+    },
+    "/api/v1/stats/{publisher}": {
+      "get": {
+        "summary": "`stats.v1` for one stream.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "publisher", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Stats.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Stats" } } } },
+          "404": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/api-keys": {
+      "get": {
+        "summary": "API keys. The keys themselves are never listed.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": { "description": "Keys.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ApiKeyView" } } } } },
+          "403": { "$ref": "#/components/responses/Problem" }
+        }
+      },
+      "post": {
+        "summary": "Create an API key; it is returned once.",
+        "security": [{ "bearer": [] }],
+        "responses": { "201": { "description": "Created." }, "403": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/api-keys/{id}": {
+      "delete": {
+        "summary": "Delete an API key.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": { "204": { "description": "Deleted." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    },
+    "/api/v1/webhooks": {
+      "get": {
+        "summary": "Registered webhooks.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": { "description": "Webhooks.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Webhook" } } } } }
+        }
+      },
+      "post": {
+        "summary": "Register a webhook. Plain `http://` only.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "201": { "description": "Created." },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/api/v1/webhooks/{id}": {
+      "delete": {
+        "summary": "Delete a webhook.",
+        "security": [{ "bearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+        "responses": { "204": { "description": "Deleted." }, "404": { "$ref": "#/components/responses/Problem" } }
+      }
+    }
+  }
+}

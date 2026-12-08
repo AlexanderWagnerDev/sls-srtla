@@ -1,0 +1,222 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Operations
+
+## Deployment shape
+
+One container, four ports:
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| 4000 | TCP | Players. |
+| 4001 | TCP | Publishers. |
+| 5000 | UDP | SRTLA. |
+| 8080 | TCP | HTTP API. Bind it to loopback and expose it through a proxy. |
+
+The image is `scratch` with one static binary, runs as UID 3001, and mounts
+`/var/lib/sls` so an existing SLS database is found and imported.
+
+### The volume must be owned by UID 3001
+
+The image runs as UID 3001 so an existing `/var/lib/sls` keeps its ownership. A
+**fresh named volume is owned by root**, so the first run cannot write the
+database or the key file and exits 78 with `Permission denied`.
+
+Hand the volume over once:
+
+```bash
+docker volume create srt-data
+docker run --rm --user 0 -v srt-data:/var/lib/sls alpine:3.20 \
+  chown -R 3001:3001 /var/lib/sls
+```
+
+A bind mount already owned by UID 3001 needs no extra step. `scripts/container-test.sh`
+does exactly this and is what CI runs.
+
+### The image has no shell
+
+`scratch` has no `sh`, so `docker exec … sh` fails by design and a Dockerfile
+`HEALTHCHECK` cannot run. Probe `/healthz` from the orchestrator or a reverse
+proxy instead.
+
+
+## First start
+
+1. The database is opened. A missing file, a missing directory or a corrupt file
+   aborts with exit 78. Set `database.create_if_missing = true` only when you
+   really are creating the database.
+2. An existing SLS `streams.db` is backed up and imported once. The import marker
+   in `schema_meta` prevents a second run.
+3. If no API key exists, an admin key is generated and printed to stderr **once**.
+   Set `database.admin_key_file` to read it from a Docker secret instead.
+4. Listeners bind, then the API starts.
+
+Record the admin key. It is not recoverable from the database.
+
+## Required tuning
+
+### Sender side
+
+SRTLA needs the sender to spread packets over links and to tolerate reordering.
+Two settings matter:
+
+- `lossmaxttl` between 10 and 50. BELABOX calls this mandatory: too small and the
+  link aggregation collapses onto one link, too large and retransmissions arrive
+  too late.
+- `latency` large enough to cover link skew plus a retransmission. 2000 ms is the
+  usual starting point for mobile uplinks.
+
+The server sets `SRTO_LOSSMAXTTL` on its side too (`ingest.loss_max_ttl`), but the
+sender's own setting is what governs its NAK behaviour.
+
+### Kernel buffers
+
+The public SRTLA socket needs a large receive buffer or bursts are dropped in the
+kernel before the receiver ever sees them:
+
+```
+net.core.rmem_max = 16777216
+net.core.rmem_default = 4194304
+```
+
+The server cannot set `SO_RCVBUF` itself (the crate forbids `unsafe`), so this is a
+host or container setting. Verify with
+`ss -unm 'sport = :5000'` and look at the receive queue.
+
+### File descriptors
+
+Each publisher, each player and each SRTLA group uses descriptors. With the
+defaults (256 publishers, 1024 players, 4096 groups) the theoretical maximum is
+about 5400. Set the container limit to at least twice your expected load:
+
+```yaml
+ulimits:
+  nofile:
+    soft: 16384
+    hard: 16384
+```
+
+## Webhooks
+
+Webhook delivery is plain HTTP only. The build has no TLS client, so the API
+rejects an `https://` URL instead of accepting a subscription that could never
+deliver. When TLS is required, run a small relay on loopback that terminates it:
+
+```
+srt-srtla-server  →  http://127.0.0.1:9000/hook  →  relay (TLS)  →  https endpoint
+```
+
+Delivery carries `X-Timestamp` and `X-Signature: sha256=<hex>` over
+`"<timestamp>.<body>"`. Verify the signature and reject a timestamp older than a
+minute; the timestamp is covered by the HMAC precisely so a replay fails.
+
+Retry schedule: 1, 2, 4, 8 seconds, five attempts. The queue is bounded, and events
+are dropped and counted (`srt_webhook_events_dropped_total`) rather than growing
+the process. Delivery is best effort by design: a notification must never block a
+handshake or an API response.
+
+## Monitoring
+`GET /metrics` exposes:
+
+- `srt_server_up`, `srt_server_uptime_seconds`, `srt_server_draining`
+- `srt_streams`, `srt_streams_live`, `srt_streams_configured`, `srt_players`
+- `srt_stream_bytes_received_total{stream}`, `srt_stream_packets_dropped_total{stream}`
+- `srtla_groups`, `srtla_links`
+- `srtla_datagrams_total`, `srtla_bad_length_total`, `srtla_too_large_total`,
+  `srtla_rate_limited_total`, `srtla_unregistered_total`,
+  `srtla_data_forwarded_total`, `srtla_acks_sent_total`, `srtla_keepalives_total`
+
+Suggested alerts:
+
+| Condition | Meaning |
+|---|---|
+| `srt_server_draining == 1` for more than a minute | The shutdown is stuck. |
+| `srt_server_up == 0` | The process is gone. |
+| `rate(srtla_unregistered_total[5m]) > 10` | Something is sending to the SRTLA port without registering. Usually a misconfigured sender, sometimes a scan. |
+| `rate(srtla_bad_length_total[5m]) > 0` | A peer disagrees about the protocol, or something is probing. |
+| `srt_stream_packets_dropped_total` rising | A worker is behind; check CPU. |
+
+`GET /healthz` is for liveness, `GET /readyz` for readiness. Readiness requires
+the database to answer, so a degraded database takes the instance out of rotation
+instead of failing requests.
+
+## Logging
+
+`RUST_LOG` selects the level; the default is `info`. Useful values:
+
+```
+RUST_LOG=info                       # normal operation
+RUST_LOG=server=debug               # stream and link transitions
+RUST_LOG=server=debug,libsrt=debug  # libsrt internals, very loud
+RUST_LOG=server::worker=trace       # per-socket detail
+```
+
+Keys are never logged. A stats key in a URL is stripped before the line is
+written, so `GET /stats?key=sk_…` appears as `GET /stats`.
+
+## Troubleshooting
+
+### A publisher is rejected
+
+The SRT rejection reason carries an HTTP-like status:
+
+| Status | Cause |
+|---|---|
+| 401 | No stream id. |
+| 403 | Unknown publisher key, inactive stream, or a player key used on the ingest port. |
+| 404 | A player asked for a stream that is not live. |
+| 409 | A second publisher with the same key from a different IP, with `takeover = never` or `same_ip`. |
+| 429 | The stream limit, the player limit or the brute-force ban. |
+| 503 | A passphrase is configured but the encryption key is missing. |
+
+### Players connect but see no picture
+
+1. Is the stream `live`? `GET /api/v1/sessions`.
+2. Is the player's key in the stream's `player_keys`?
+3. Is the publisher actually sending? `srt_stream_bytes_received_total{stream}`.
+4. Is the player being evicted for being slow? Check the logs for
+   "disconnecting a slow player" and the player's `packets_dropped`.
+
+### SRTLA links register but traffic goes over one link
+
+This is the `lossmaxttl` symptom. Raise the sender's `lossmaxttl` and its
+`latency`. Also confirm the receiver's ACKs reach the sender: a middlebox dropping
+UDP in the return direction looks exactly like this.
+
+### "publisher closed before the worker took it" in the log
+
+A sender disconnected between the handshake and the worker taking the socket. It is
+a debug line, not an error, and it exists so the stream does not stay marked live.
+
+### Startup exits 78
+
+That is `EX_CONFIG`: the configuration or the database is unusable. The message on
+stderr names the file and the problem. Common causes:
+
+- `database.path` points at a directory that is not mounted.
+- `database.create_if_missing` is off and the file is absent.
+- Two listeners share an address.
+- A duration is written `10` instead of `"10s"`, or with an unknown unit.
+
+## Backup and restore
+
+The database and the passphrase key belong together:
+
+```
+/var/lib/sls/streams.db
+/var/lib/sls/streams.key
+```
+
+Use SQLite's own backup (`sqlite3 streams.db ".backup copy.db"`) or stop the
+server; a plain file copy while it runs is not consistent because of the WAL. The
+server checkpoints the WAL on shutdown, so a copy after a clean stop is safe.
+
+## Graceful shutdown
+
+`SIGTERM` starts the drain:
+
+1. `/healthz` and `/readyz` report `draining`.
+2. Listeners stop accepting.
+3. Clients get `server.shutdown_grace` (10 s default).
+4. Sockets close, the SRTLA map clears, the WAL checkpoints, exit 0.
+5. A second `SIGTERM` is not needed: the process exits by itself. Set the
+   container's stop timeout above the grace period plus a margin.

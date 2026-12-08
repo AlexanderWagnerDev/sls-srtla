@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+[package]
+name = "srt-sys"
+description = "Raw, hand-written FFI bindings and the CMake build for Haivision libsrt 1.5.x"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+authors.workspace = true
+repository.workspace = true
+links = "srt"
+build = "build.rs"
+
+[features]
+default = ["vendored"]
+# Build the vendored tree under third_party/srt with CMake. Default for Docker
+# and release binaries, so a fork of libsrt can never be picked up by accident.
+vendored = ["dep:cmake"]
+# Link a system libsrt via pkg-config and verify its ABI with a C probe.
+system-libsrt = ["dep:pkg-config"]
+# Encryption is required by the plan (SRTO_PASSPHRASE per stream).
+encryption = []
+
+[dependencies]
+
+[build-dependencies]
+cmake = { version = "0.1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

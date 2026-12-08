@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Migration and startup behaviour: the one-way SLS import, fail-closed opening,
+//! the export shape the API returns, and the constraints that must never be
+//! silently weakened.
+//!
+//! The SLS fixture is built with SQL, byte for byte as SLS 1.5.2 ships it, so the
+//! importer is tested against the real schema rather than a guess.
+
+use rusqlite::Connection;
+use server::db::{DbError, Permissions, Store};
+
+/// Create an SLS 1.5.2 `streams.db` as `SLSDatabase.cpp` does.
+fn sls_fixture(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE stream_ids (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             publisher TEXT NOT NULL,
+             player TEXT NOT NULL UNIQUE,
+             description TEXT,
+             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+             UNIQUE(publisher, player)
+         );
+         CREATE TABLE api_keys (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             key_hash TEXT UNIQUE NOT NULL,
+             name TEXT NOT NULL,
+             permissions TEXT NOT NULL,
+             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+             last_used DATETIME,
+             active BOOLEAN DEFAULT 1
+         );
+         INSERT INTO stream_ids (publisher, player, description) VALUES
+             ('publish/live/feed1', 'play/feed1', 'main feed'),
+             ('publish/live/feed1', 'play/feed1-low', 'low latency'),
+             ('publish/live/feed2', 'play/feed2', NULL);",
+    )
+    .unwrap();
+    // SLS stores the SHA-256 hex of the key.
+    conn.execute(
+        "INSERT INTO api_keys (key_hash, name, permissions, active) VALUES (?1, 'panel', 'admin', 1)",
+        [server::secret::hash_key("ak_sls_existing")],
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_sls_database_is_imported_once_and_only_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+
+    let (store, report) = Store::open(&path, false, true, true, None).unwrap();
+    assert!(report.existed);
+    assert!(report.imported_sls);
+    assert_eq!(report.streams, 2, "two publishers");
+    assert_eq!(report.api_keys, 1);
+    assert!(
+        report.backup.is_some(),
+        "a backup must exist before the import"
+    );
+    assert!(report.backup.as_ref().unwrap().exists());
+
+    let snapshot = store.snapshot();
+    // Players are grouped under their publisher, not duplicated. Publisher keys are
+    // reissued as tokens; the SLS publisher string becomes the stream name so the
+    // operator can map the old sender configuration to the new key.
+    let all = snapshot.streams();
+    let feed1 = all
+        .iter()
+        .find(|s| s.name.as_deref() == Some("publish/live/feed1"))
+        .expect("feed1, found by its old SLS publisher string");
+    assert!(
+        feed1.publisher_key.starts_with("live_"),
+        "{}",
+        feed1.publisher_key
+    );
+    assert!(
+        !feed1.publisher_key.contains('/'),
+        "{}",
+        feed1.publisher_key
+    );
+    assert_eq!(feed1.player_keys.len(), 2);
+    assert!(feed1.has_player("play/feed1"));
+    assert_eq!(feed1.description.as_deref(), Some("main feed"));
+    let feed2 = all
+        .iter()
+        .find(|s| s.name.as_deref() == Some("publish/live/feed2"))
+        .expect("feed2, found by its old SLS publisher string");
+    assert_ne!(feed1.publisher_key, feed2.publisher_key);
+    assert_eq!(feed2.player_keys, vec!["play/feed2".to_string()]);
+    assert_eq!(feed2.description, None);
+
+    // The imported API key keeps working: the hash was carried over verbatim.
+    assert_eq!(report.api_keys, 1);
+    let hash = server::secret::hash_key("ak_sls_existing");
+    assert!(
+        snapshot.api_key(&hash).is_some(),
+        "the SLS key must survive the import"
+    );
+    assert!(snapshot.api_key(&hash).unwrap().permissions == Permissions::Admin);
+
+    // The SLS tables are still present and untouched: the import only reads.
+    let conn = Connection::open(&path).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM stream_ids", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 3, "the source rows must not be modified");
+
+    drop(conn);
+    drop(store);
+
+    // A second open must not import again.
+    let (store2, report2) = Store::open(&path, false, true, true, None).unwrap();
+    assert!(
+        !report2.imported_sls,
+        "the import marker must prevent a second run"
+    );
+    assert_eq!(store2.snapshot().len(), 2);
+}
+
+#[test]
+fn a_missing_database_is_refused_when_creation_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.db");
+    match Store::open(&path, false, false, false, None) {
+        Err(DbError::Missing { path: p }) => assert_eq!(p, path),
+        other => panic!("expected Missing, got {other:?}"),
+    }
+    assert!(!path.exists(), "the refused open must not create the file");
+}
+
+#[test]
+fn a_missing_directory_is_refused_even_with_creation_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-such-dir").join("streams.db");
+    // Without the directory, creation must fail: it is more often a mount problem
+    // than a first start, which is exactly the SLS failure this design avoids.
+    assert!(Store::open(&path, true, false, false, None).is_err());
+}
+
+#[test]
+fn a_corrupt_database_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("corrupt.db");
+    std::fs::write(&path, b"this is not a sqlite database, not even close").unwrap();
+    let result = Store::open(&path, true, false, false, None);
+    assert!(result.is_err(), "a corrupt file must not open");
+}
+
+#[test]
+fn a_schema_newer_than_the_binary_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.db");
+    {
+        let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 999).unwrap();
+    }
+    match Store::open(&path, true, false, false, None) {
+        Err(DbError::TooNew { found, expected }) => {
+            assert_eq!(found, 999);
+            assert_eq!(expected, server::db::SCHEMA_VERSION);
+        }
+        other => panic!("expected TooNew, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_first_start_generates_exactly_one_admin_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh.db");
+    let (store, report) = Store::open(&path, true, false, false, None).unwrap();
+    let key = report
+        .admin_key
+        .expect("a fresh database must produce an admin key");
+    assert!(key.plaintext.starts_with("ak_"));
+    // The key works immediately, without a restart.
+    let hash = server::secret::hash_key(&key.plaintext);
+    assert!(store.snapshot().api_key(&hash).is_some());
+
+    // Reopening must not mint another one.
+    drop(store);
+    let (_store2, report2) = Store::open(&path, true, false, false, None).unwrap();
+    assert!(report2.admin_key.is_none());
+}
+
+#[test]
+fn an_admin_key_file_is_used_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.db");
+    let keyfile = dir.path().join("admin.key");
+    std::fs::write(&keyfile, "ak_from_a_docker_secret_1234567890\n").unwrap();
+    let (store, report) = Store::open(&path, true, false, false, Some(&keyfile)).unwrap();
+    let key = report.admin_key.unwrap();
+    assert_eq!(
+        key.plaintext, "ak_from_a_docker_secret_1234567890",
+        "the file wins"
+    );
+    let hash = server::secret::hash_key(&key.plaintext);
+    assert!(store.snapshot().api_key(&hash).is_some());
+}
+
+#[test]
+fn a_short_admin_key_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.db");
+    let keyfile = dir.path().join("admin.key");
+    std::fs::write(&keyfile, "short\n").unwrap();
+    assert!(Store::open(&path, true, false, false, Some(&keyfile)).is_err());
+}
+
+#[test]
+fn streams_players_and_keys_roundtrip_through_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crud.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+
+    let (id, stats) = store
+        .create_stream(
+            "live_roundtrip",
+            Some("Feed A"),
+            Some("description"),
+            Some(8000),
+            Some(4),
+            2,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(stats.plaintext.starts_with("sk_"));
+    assert_eq!(stats.hash_hex.len(), 64);
+
+    store
+        .set_player_keys(id, &["p1".into(), "p2".into()])
+        .unwrap();
+    let snapshot = store.snapshot();
+    let stream = snapshot.stream_by_publisher("live_roundtrip").unwrap();
+    assert_eq!(stream.player_keys.len(), 2);
+    assert_eq!(stream.max_bitrate_kbps, Some(8000));
+    assert_eq!(stream.max_players, Some(4));
+    assert_eq!(stream.takeover, 2);
+
+    // The stats key hash resolves to the stream.
+    assert_eq!(snapshot.stats_stream_id(&stats.hash_hex), Some(id));
+    // A different key does not.
+    assert_eq!(
+        snapshot.stats_stream_id(&server::secret::hash_key("sk_other")),
+        None
+    );
+
+    // Rotation invalidates the old key and returns a new one.
+    let rotated = store.rotate_stats_key(id).unwrap();
+    assert_ne!(rotated.hash_hex, stats.hash_hex);
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.stats_stream_id(&rotated.hash_hex), Some(id));
+    assert_eq!(snapshot.stats_stream_id(&stats.hash_hex), None);
+
+    // Deleting a stream removes it from the snapshot and frees the player keys.
+    store.delete_stream(id).unwrap();
+    let snapshot = store.snapshot();
+    assert!(snapshot.stream_by_publisher("live_roundtrip").is_none());
+    assert!(snapshot.stream_by_player("p1").is_none());
+}
+
+#[test]
+fn a_duplicate_publisher_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("d.db"), true, false, false, None).unwrap();
+    store
+        .create_stream("dup", None, None, None, None, 1, None, None)
+        .unwrap();
+    assert!(
+        store
+            .create_stream("dup", None, None, None, None, 1, None, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_passphrase_is_required_to_be_encrypted_not_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    // A passphrase without a SecretBox must fail rather than store it in clear.
+    let result = store.create_stream(
+        "live_passphrase",
+        None,
+        None,
+        None,
+        None,
+        1,
+        Some("hunter2"),
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "a passphrase must not be stored unencrypted"
+    );
+    let conn = Connection::open(&path).unwrap();
+    let plain: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT passphrase_enc FROM streams WHERE publisher_key = 'live_passphrase'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(plain.is_none(), "no row should have been written");
+}
+
+#[test]
+fn access_logs_are_written_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    for _ in 0..5 {
+        store
+            .log_access(None, "/api/v1/streams", "GET", Some("127.0.0.1"), 200)
+            .unwrap();
+    }
+    assert_eq!(
+        store.prune_access_logs(0).unwrap(),
+        0,
+        "retention 0 keeps everything"
+    );
+    // Everything is newer than 0 days, so a positive retention removes nothing yet.
+    assert_eq!(store.prune_access_logs(30).unwrap(), 0);
+    // A zero-day window would remove everything but is treated as "keep forever".
+    let conn = Connection::open(&path).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM access_logs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 5);
+}
+
+#[test]
+fn the_webhook_secret_is_encrypted_at_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wh.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let id = store
+        .create_webhook(
+            "https://example.invalid/hook",
+            &["stream.live".to_string()],
+            Some("hmac-secret"),
+        )
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let stored: Vec<u8> = conn
+        .query_row("SELECT secret_enc FROM webhooks WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        !stored.windows(11).any(|w| w == b"hmac-secret"),
+        "the secret must be encrypted"
+    );
+
+    let list = store.list_webhooks().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].events, vec!["stream.live".to_string()]);
+
+    let for_event = store
+        .webhooks_for(server::webhooks::EventKind::StreamLive)
+        .unwrap();
+    assert_eq!(for_event.len(), 1);
+    assert_eq!(for_event[0].1.as_deref(), Some(b"hmac-secret".as_slice()));
+
+    assert!(
+        store
+            .webhooks_for(server::webhooks::EventKind::StreamOffline)
+            .unwrap()
+            .is_empty()
+    );
+
+    store.delete_webhook(id).unwrap();
+    assert!(store.list_webhooks().unwrap().is_empty());
+}
+
+#[test]
+fn an_api_key_can_be_created_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("k.db"), true, false, false, None).unwrap();
+    let key = store.create_api_key("ci", Permissions::Read).unwrap();
+    let hash = server::secret::hash_key(&key.plaintext);
+    let record = store.snapshot().api_key(&hash).cloned().unwrap();
+    assert_eq!(record.permissions, Permissions::Read);
+    store.delete_api_key(record.id).unwrap();
+    assert!(store.snapshot().api_key(&hash).is_none());
+}

@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! `stats.v1`: honest, versioned statistics.
+//!
+//! Rules from `STATISTICS.md` that the code enforces:
+//!
+//! 1. Only measured values are reported as measurements. Estimates carry an
+//!    `_est` suffix and the method that produced them.
+//! 2. A value that cannot be determined is `null`, never `0`.
+//! 3. A frozen value from a dead link is never reported as current: the link
+//!    carries `state` and `stale`.
+//! 4. Rates use fixed sliding windows on a monotonic clock.
+//!
+//! The schema is versioned by the `schema` field and only ever gains fields.
+
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// Schema identifier.
+pub const SCHEMA: &str = "stats.v1";
+
+/// One stream's live statistics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StreamStats {
+    /// Always `stats.v1`.
+    pub schema: String,
+    pub publisher: String,
+    pub stream_id: i64,
+    /// Payload bitrate over the last window, in kbit/s.
+    pub bitrate_kbps: Option<u64>,
+    /// Total received throughput including duplicates, in kbit/s.
+    pub throughput_kbps: Option<u64>,
+    pub pkt_loss_total: u64,
+    /// Loss rate over the last five seconds, in percent.
+    pub pkt_loss_rate: Option<f64>,
+    pub pkt_dropped_total: u64,
+    pub pkt_retrans_total: u64,
+    pub pkt_reorder_distance: u64,
+    pub rtt_ms: Option<f64>,
+    pub latency_ms: u32,
+    pub buffer_ms: Option<u32>,
+    pub uptime_s: u64,
+    pub players: u32,
+    pub state: String,
+    /// Whether the publisher is currently connected.
+    pub publisher_connected: bool,
+    /// Link statistics for an SRTLA publisher; `None` for plain SRT.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<LinkStats>>,
+    /// A derived health value in 0.0..=1.0; `null` when it cannot be computed.
+    pub health: Option<f64>,
+}
+
+/// One SRTLA link.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkStats {
+    /// Stable 8-hex identifier, never the address.
+    pub link_id: String,
+    pub state: String,
+    /// True when the values are frozen because the link stopped delivering.
+    pub stale: bool,
+    pub age_ms: u64,
+    pub uptime_s: u64,
+    pub throughput_kbps: Option<u64>,
+    pub unique_kbps: Option<u64>,
+    /// Share of the total unique bitrate in percent.
+    pub share_pct: Option<f64>,
+    pub dup_pkts: u64,
+    pub retrans_pkts: u64,
+    pub jitter_ms: Option<f64>,
+    /// Relative one-way delay against the fastest link. Never a RTT.
+    pub owd_rel_ms: Option<f64>,
+    /// Round-trip estimate from ACK/ACKACK pairing, if samples exist.
+    pub rtt_est_ms: Option<f64>,
+    pub rtt_est_method: Option<String>,
+}
+
+/// The SLS-compatible subset that NOALBS reads (`DATABASE-AUTH-API.md` §3.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SlsStats {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub publishers: serde_json::Map<String, serde_json::Value>,
+}
+
+impl SlsStats {
+    /// The "not streaming" body SLS itself sends.
+    #[must_use]
+    pub fn offline() -> Self {
+        Self {
+            status: "ok".into(),
+            message: Some("Publisher is currently not streaming".into()),
+            publishers: serde_json::Map::new(),
+        }
+    }
+}
+
+/// Convert a stream snapshot into the SLS shape NOALBS expects.
+///
+/// The publisher name is the stream id NOALBS has in its `publisher` field, and
+/// the values are camelCase because that is what the adapter deserialises.
+#[must_use]
+pub fn to_sls(stats: &StreamStats) -> SlsStats {
+    if !stats.publisher_connected {
+        return SlsStats::offline();
+    }
+    let bitrate = stats.bitrate_kbps.unwrap_or(0);
+    let mbps_recv = stats.bitrate_kbps.map(|v| (v as f64) / 1000.0);
+    let mut publisher = serde_json::Map::new();
+    publisher.insert("bitrate".into(), serde_json::json!(bitrate));
+    publisher.insert("pktRcvLoss".into(), serde_json::json!(stats.pkt_loss_total));
+    publisher.insert(
+        "pktRcvDrop".into(),
+        serde_json::json!(stats.pkt_dropped_total),
+    );
+    publisher.insert("bytesRcvLoss".into(), serde_json::json!(0u64));
+    publisher.insert("bytesRcvDrop".into(), serde_json::json!(0u64));
+    publisher.insert(
+        "mbpsRecvRate".into(),
+        match mbps_recv {
+            Some(v) => serde_json::json!(v),
+            None => serde_json::Value::Null,
+        },
+    );
+    publisher.insert(
+        "rtt".into(),
+        stats
+            .rtt_ms
+            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
+    );
+    publisher.insert(
+        "msRcvBuf".into(),
+        serde_json::json!(stats.buffer_ms.unwrap_or(0)),
+    );
+    publisher.insert(
+        "mbpsBandwidth".into(),
+        stats.throughput_kbps.map_or(serde_json::Value::Null, |v| {
+            serde_json::json!(v as f64 / 1000.0)
+        }),
+    );
+    publisher.insert(
+        "throughput".into(),
+        serde_json::json!(stats.throughput_kbps.unwrap_or(0)),
+    );
+    publisher.insert("uptime".into(), serde_json::json!(stats.uptime_s));
+    publisher.insert("latency".into(), serde_json::json!(stats.latency_ms));
+    publisher.insert("status".into(), serde_json::json!("ok"));
+    let mut publishers = serde_json::Map::new();
+    publishers.insert(
+        stats.publisher.clone(),
+        serde_json::Value::Object(publisher),
+    );
+    SlsStats {
+        status: "ok".into(),
+        message: None,
+        publishers,
+    }
+}
+
+/// A fixed-window rate over byte or packet counters.
+///
+/// `push` is called once per second with the cumulative counter value; the rate is
+/// the delta across the window divided by its length in seconds.
+#[derive(Debug, Clone)]
+pub struct RateWindow {
+    samples: VecDeque<(Instant, u64)>,
+    window: Duration,
+}
+
+impl RateWindow {
+    /// Window length, default 5 s if zero is given.
+    #[must_use]
+    pub fn new(window: Duration) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(8),
+            window: if window.is_zero() {
+                Duration::from_secs(5)
+            } else {
+                window
+            },
+        }
+    }
+
+    /// Add a cumulative counter value.
+    pub fn push(&mut self, now: Instant, cumulative: u64) {
+        self.samples.push_back((now, cumulative));
+        while let Some((at, _)) = self.samples.front() {
+            if now.saturating_duration_since(*at) > self.window {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Rate in units per second over the window.
+    ///
+    /// `None` until at least two samples spanning 500 ms exist: reporting a rate
+    /// from a single sample would be a guess, and the schema forbids guesses
+    /// without the `_est` suffix.
+    #[must_use]
+    pub fn rate(&self) -> Option<f64> {
+        let (first_at, first) = self.samples.front()?;
+        let (last_at, last) = self.samples.back()?;
+        let secs = last_at.saturating_duration_since(*first_at).as_secs_f64();
+        if secs < 0.5 || self.samples.len() < 2 {
+            return None;
+        }
+        let delta = last.saturating_sub(*first);
+        Some(delta as f64 / secs)
+    }
+
+    /// Bytes per second as kbit/s.
+    #[must_use]
+    pub fn kbps(&self) -> Option<u64> {
+        self.rate().map(|v| (v * 8.0 / 1000.0) as u64)
+    }
+}
+
+/// Aggregate counters the media path publishes lock-free.
+#[derive(Debug, Default)]
+pub struct StreamCounters {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub packets: std::sync::atomic::AtomicU64,
+    pub packets_dropped: std::sync::atomic::AtomicU64,
+    pub packets_lost: std::sync::atomic::AtomicU64,
+    pub packets_retransmitted: std::sync::atomic::AtomicU64,
+}
+
+impl StreamCounters {
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[must_use]
+    pub fn packets(&self) -> u64 {
+        self.packets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Derive a health value from measurable signals.
+///
+/// The weightings are a policy, not a measurement, so the result is documented as
+/// derived: high packet loss and a large buffer occupancy lower it, and a
+/// disconnected publisher yields `None` rather than a misleading number.
+#[must_use]
+pub fn health(loss_rate_pct: Option<f64>, buffer_ms: Option<u32>, latency_ms: u32) -> Option<f64> {
+    let loss = loss_rate_pct?;
+    let mut score = 1.0 - (loss / 10.0).clamp(0.0, 1.0);
+    if let Some(buffer) = buffer_ms {
+        if latency_ms > 0 {
+            let occupancy = f64::from(buffer) / f64::from(latency_ms);
+            score -= occupancy.clamp(0.0, 1.0) * 0.5;
+        }
+    }
+    Some(score.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_is_unknown_until_the_window_has_two_samples() {
+        let mut w = RateWindow::new(Duration::from_secs(5));
+        let t0 = Instant::now();
+        w.push(t0, 0);
+        assert_eq!(w.rate(), None);
+        w.push(t0, 100);
+        assert_eq!(w.rate(), None, "a single instant is not a window");
+        w.push(t0 + Duration::from_secs(1), 1000);
+        let r = w.rate().unwrap();
+        assert!((r - 1000.0).abs() < 1e-6, "{r}");
+    }
+
+    #[test]
+    fn kbps_converts_bytes_per_second() {
+        let mut w = RateWindow::new(Duration::from_secs(5));
+        let t0 = Instant::now();
+        w.push(t0, 0);
+        w.push(t0 + Duration::from_secs(2), 250_000);
+        // 125000 B/s = 1000 kbit/s
+        assert_eq!(w.kbps(), Some(1000));
+    }
+
+    #[test]
+    fn old_samples_leave_the_window() {
+        let mut w = RateWindow::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+        w.push(t0, 0);
+        w.push(t0 + Duration::from_secs(10), 100);
+        // Only the newest sample remains, so no rate is known.
+        assert_eq!(w.rate(), None);
+    }
+
+    #[test]
+    fn sls_output_has_the_shape_noalbs_indexes() {
+        let stats = StreamStats {
+            schema: SCHEMA.into(),
+            publisher: "live_feed1".into(),
+            stream_id: 1,
+            bitrate_kbps: Some(1700),
+            throughput_kbps: Some(1800),
+            pkt_loss_total: 2,
+            pkt_loss_rate: Some(0.1),
+            pkt_dropped_total: 0,
+            pkt_retrans_total: 4,
+            pkt_reorder_distance: 0,
+            rtt_ms: Some(41.2),
+            latency_ms: 2000,
+            buffer_ms: Some(120),
+            uptime_s: 68,
+            players: 1,
+            state: "live".into(),
+            publisher_connected: true,
+            links: None,
+            health: Some(0.9),
+        };
+        let v = serde_json::to_value(to_sls(&stats)).unwrap();
+        assert_eq!(v["status"], "ok");
+        let p = &v["publishers"]["live_feed1"];
+        assert_eq!(p["bitrate"], 1700);
+        assert_eq!(p["pktRcvLoss"], 2);
+        assert_eq!(p["msRcvBuf"], 120);
+        assert_eq!(p["rtt"], 41.2);
+        // camelCase is what the NOALBS adapter deserialises.
+        assert!(p.get("bytesRcvDrop").is_some());
+    }
+
+    #[test]
+    fn an_offline_stream_uses_the_sls_message() {
+        let stats = StreamStats {
+            schema: SCHEMA.into(),
+            publisher: "x".into(),
+            stream_id: 1,
+            bitrate_kbps: None,
+            throughput_kbps: None,
+            pkt_loss_total: 0,
+            pkt_loss_rate: None,
+            pkt_dropped_total: 0,
+            pkt_retrans_total: 0,
+            pkt_reorder_distance: 0,
+            rtt_ms: None,
+            latency_ms: 2000,
+            buffer_ms: None,
+            uptime_s: 0,
+            players: 0,
+            state: "gone".into(),
+            publisher_connected: false,
+            links: None,
+            health: None,
+        };
+        let sls = to_sls(&stats);
+        assert!(sls.publishers.is_empty());
+        assert_eq!(sls.status, "ok");
+        assert!(sls.message.is_some());
+    }
+
+    #[test]
+    fn unknown_values_stay_null_not_zero() {
+        let stats = StreamStats {
+            schema: SCHEMA.into(),
+            publisher: "x".into(),
+            stream_id: 1,
+            bitrate_kbps: None,
+            throughput_kbps: None,
+            pkt_loss_total: 0,
+            pkt_loss_rate: None,
+            pkt_dropped_total: 0,
+            pkt_retrans_total: 0,
+            pkt_reorder_distance: 0,
+            rtt_ms: None,
+            latency_ms: 2000,
+            buffer_ms: None,
+            uptime_s: 0,
+            players: 0,
+            state: "live".into(),
+            publisher_connected: true,
+            links: None,
+            health: None,
+        };
+        let v = serde_json::to_value(&stats).unwrap();
+        assert!(v["bitrate_kbps"].is_null());
+        assert!(v["rtt_ms"].is_null());
+        assert!(v["health"].is_null());
+    }
+
+    #[test]
+    fn health_degrades_with_loss_and_buffer_pressure() {
+        assert_eq!(health(None, None, 2000), None);
+        let clean = health(Some(0.0), Some(0), 2000).unwrap();
+        let lossy = health(Some(8.0), Some(0), 2000).unwrap();
+        let buffered = health(Some(0.0), Some(2000), 2000).unwrap();
+        assert!(clean > lossy);
+        assert!(clean > buffered);
+        assert!((0.0..=1.0).contains(&lossy));
+    }
+
+    #[test]
+    fn link_stats_serialise_with_a_string_id_and_stale_flag() {
+        let link = LinkStats {
+            link_id: "0a1b2c3d".into(),
+            state: "active".into(),
+            stale: false,
+            age_ms: 12,
+            uptime_s: 60,
+            throughput_kbps: Some(1000),
+            unique_kbps: Some(900),
+            share_pct: Some(50.0),
+            dup_pkts: 0,
+            retrans_pkts: 3,
+            jitter_ms: Some(0.4),
+            owd_rel_ms: Some(0.0),
+            rtt_est_ms: Some(42.0),
+            rtt_est_method: Some("ackack".into()),
+        };
+        let v = serde_json::to_value(&link).unwrap();
+        assert_eq!(v["link_id"], "0a1b2c3d");
+        assert_eq!(v["rtt_est_method"], "ackack");
+        assert_eq!(v["stale"], false);
+    }
+}

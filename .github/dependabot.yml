@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# Version updates are handled by Renovate (renovate.json); Dependabot runs security updates only.
+# Directories follow docs/planning/REPOSITORY-STRUCTURE.md; entries for directories that do not exist yet
+# only log "dependency file not found" until the files are added.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
+  - package-ecosystem: docker-compose
+    directory: /examples/docker-compose
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0

@@ -1,0 +1,63 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Implementation status
+
+What works, what is verified by running, and what is still open. The honest
+short version: the server works and is tested on real sockets; measurement on
+dedicated hardware is not done.
+
+## Components
+
+| Component | State | Evidence |
+|---|---|---|
+| `srt-sys` and `srt` | done | vendored libsrt 1.5.7, ABI probe, RAII wrapper |
+| `srtla` receiver | done | 88 tests: unit, proptest, UDP loopback (IPv4 and IPv6) |
+| SRTLA in the server | done | interop with `irlserver/srtla_send`, 2 links, media to a player |
+| SRT ingest and egress | done | end-to-end tests through libsrt |
+| Publisher gates | done | rule-by-rule tests |
+| Media worker, fan-out, slow player | done | unit and end-to-end |
+| Registry, takeover, limits | done | unit tests |
+| SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
+| Auth, keys, brute force | done | unit tests |
+| API v1, SLS stats, metrics | done | API tests |
+| Webhooks | done | delivered to a real endpoint with a verifiable signature |
+| Docker image | done | container smoke test in CI |
+| Protocol conformance | done | scripted probe with assertions |
+
+## Verified by running
+
+- A real encoder publishes through `srtla_send` into the server and a real
+  player receives the media.
+- The SRTLA handshake answers REG2/REG3/REG_NGP/REG_ERR as specified and the
+  keepalive is echoed byte for byte.
+- Under 0, 5, 10, 20 and 30 % uplink loss the player still receives its stream;
+  SRT retransmits.
+- A short soak (10 min) showed a 1.5 % RSS drift.
+- The loss test and the conformance probe run in CI.
+
+## Open work
+
+| ID | Item | Why it matters |
+|---|---|---|
+| D-1 | Reordering measurement | decides whether an SRT patch is needed |
+| D-2 | Loopback CPU share at 500 SRTLA groups | scaling evidence |
+| D-4 | NOALBS end to end with the real binary | proves the SLS stats route against the real consumer |
+| D-5 | 168 h soak | long-term stability |
+| D-8 | Throughput on dedicated hardware with `tc netem` | the numbers so far are from a shared VM |
+| D-9 | TSan run | needs a nightly libsrt build |
+| D-10 | `srtla-cluster` control API | a later phase |
+| D-11 | SLS panel endpoints (`/api/stream-ids`, `/api/keys`) | the panel format is not documented publicly |
+| D-12 | Link jitter, one-way delay, share and unique bitrate | the receiver reports what it measures, not more |
+
+Nothing in this list is a placeholder in shipped code: each item is either a
+measurement that needs hardware, a check that needs another binary, or a
+feature scheduled for later.
+
+## How to resume
+
+```bash
+bash scripts/verify-all.sh          # every CI gate, locally
+cargo test --workspace
+cargo build --release --bin srt-srtla-server
+bash scripts/smoke-test.sh target/release/srt-srtla-server
+bash scripts/conformance-check.sh target/release/srt-srtla-server
+```

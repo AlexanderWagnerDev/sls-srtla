@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# Interop with the real client apps.
+#
+# These jobs run on self-hosted machines, so they never run on pull_request:
+# a fork's code would execute on the owner's hardware.
+#
+# What they can and cannot prove:
+# - Android jobs install the app on an emulator, drive its UI adaptively
+#   (scripts/android-app-stream.py) and assert that a publisher actually
+#   arrived at the SRTLA server running on the host. The assertion is the test.
+#   The UI script is best-effort: an app whose wording it cannot find fails the
+#   job with its UI dump, logcat and server log as artifacts.
+# - The Moblin job builds the real iOS app and runs its Xcode unit tests on the
+#   simulator. It does not test Moblin's SRTLA sender against this server:
+#   that sender is not a standalone binary, and a harness inside a third-party
+#   app cannot be verified from the agent's machine.
+#
+# The app packages are not in this repository: they are third-party, closed
+# binaries that must not be redistributed. Put them on the runner (or a path it
+# can read) and set the repository variable IRL_APP_DIR to that directory:
+#
+#   IRL+Pro_3.5.23_APKPure.xapk
+#   IRLwhatever-v2-2.0.0-alpha.19.apk
+name: app interop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "research/**"]
+  # Weekly check against Moblin's latest main. Pinned commits keep the gate
+  # reproducible; this job is the early warning when upstream moves.
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  android-app-smoke:
+    name: Android app smoke (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: irl-pro
+            package: IRL+Pro_3.5.23_APKPure.xapk
+            kind: xapk
+          - app: irlwhatever
+            package: IRLwhatever-v2-2.0.0-alpha.19.apk
+            kind: apk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The runner needs KVM and an Android SDK
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is missing: the emulator would be unusably slow"
+            exit 1
+          fi
+          if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "::error::set ANDROID_HOME on this runner (sdkmanager, platform-tools)"
+            exit 1
+          fi
+          command -v adb >/dev/null || { echo "::error::adb not on PATH"; exit 1; }
+          unzip -v >/dev/null || { echo "::error::unzip is required"; exit 1; }
+      - name: Stage the app package
+        id: stage
+        env:
+          APP_DIR: ${{ vars.IRL_APP_DIR }}
+        run: |
+          dir=${APP_DIR:-$HOME/irl-apps}
+          src="$dir/${{ matrix.package }}"
+          if [ ! -f "$src" ]; then
+            echo "::warning::$src not found; set the repository variable IRL_APP_DIR. Skipping."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cp "$src" .
+          echo "found=true" >> "$GITHUB_OUTPUT"
+      - name: Build the server
+        run: cargo build --release --bin srt-srtla-server
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        if: steps.stage.outputs.found == 'true'
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          # Runs on the host, with adb available. android-interop.sh starts the
+          # server, installs the app, drives its UI and asserts that a publisher
+          # actually arrived - the assertion is the test.
+          script: |
+            bash scripts/android-interop.sh \
+              target/release/srt-srtla-server \
+              "${{ matrix.package }}" \
+              "${{ matrix.kind }}" \
+              "artifacts/${{ matrix.app }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.stage.outputs.found == 'true'
+        with:
+          name: android-${{ matrix.app }}
+          path: artifacts/${{ matrix.app }}
+
+  moblin-appium:
+    name: Moblin publishes to the SRTLA server (Appium)
+    # Manual only, and allowed to fail: Moblin's dependency VRMKit does not
+    # compile with the runner's Swift ("invalid conversion from throwing
+    # function ..."), which is upstream of this project. A permanently red
+    # check on every push would hide real failures.
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # checkout, not a bare `git clone`: it works on the self-hosted runner
+      # (a direct clone there failed with exit 128), and it pins the commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eerimoq/moblin
+          ref: 696fce63dbde99e86b70fec0a4237e03b163a948
+          path: moblin
+      - name: Build Moblin for the simulator
+        run: |
+          cd moblin
+          # Its README, step 4: the project expects a user xcconfig that is not
+          # under version control. Without it the build fails (exit 65).
+          cp User.template.xcconfig Config/User.xcconfig
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+          xcodebuild -project Moblin.xcodeproj -scheme Moblin \
+            -destination 'generic/platform=iOS Simulator' -configuration Debug \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Boot a simulator
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\([0-9A-F-]{36}\)' | grep -oE '[0-9A-F-]{36}')
+          if [ -z "$UDID" ]; then
+            echo "::error::no iPhone simulator is available"
+            xcrun simctl list devices available | head -30
+            exit 1
+          fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          echo "SIMULATOR_UDID=$UDID" >> "$GITHUB_ENV"
+      - name: Install the server build tools
+        run: brew install cmake ninja pkg-config openssl@3
+      - name: Build the server
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          cargo build --release --bin srt-srtla-server
+      - name: Install Appium and its XCUITest driver
+        run: |
+          npm install -g appium
+          appium driver install xcuitest
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install Appium-Python-Client
+          echo "VENV_PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+      - name: Drive Moblin and assert that the server sees a publisher
+        run: |
+          set -euo pipefail
+          APP=$(find moblin/build -name 'Moblin.app' -maxdepth 6 | head -1)
+          test -n "$APP" || { echo "::error::Moblin.app not found"; exit 1; }
+          BUNDLE=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
+          echo "app $APP, bundle $BUNDLE"
+          for perm in camera microphone photos; do
+            xcrun simctl privacy "$SIMULATOR_UDID" grant "$perm" "$BUNDLE" || true
+          done
+          xcrun simctl install "$SIMULATOR_UDID" "$APP"
+
+          WORK=$(mktemp -d)
+          read -r API SRTLA <<< "$(python3 - <<'PY'
+          import socket
+          socks, ports = [], []
+          for _ in range(2):
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0))
+              socks.append(s); ports.append(s.getsockname()[1])
+          print(*ports)
+          PY
+          )"
+          cat > "$WORK/c.toml" <<EOF
+          [ingest]
+          listen = "0.0.0.0:4001"
+          [egress]
+          listen = "0.0.0.0:4000"
+          [srtla]
+          enabled = true
+          listen = "0.0.0.0:$SRTLA"
+          [api]
+          listen = "127.0.0.1:$API"
+          [database]
+          path = "$WORK/s.db"
+          create_if_missing = true
+          EOF
+          target/release/srt-srtla-server --config "$WORK/c.toml" > "$WORK/srv.log" 2>&1 &
+          SRV=$!
+          trap 'kill -9 $SRV 2>/dev/null || true; kill -9 $APPIUM 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+          ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/srv.log" | head -1)
+          KEY=$(curl -fsS -X POST "http://127.0.0.1:$API/api/v1/streams" \
+            -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+            -d '{"name":"moblin"}' | sed -n 's/.*"publisher_key":"\([^"]*\)".*/\1/p')
+          echo "stream key $KEY, SRTLA on $SRTLA"
+
+          appium --port 4723 > "$WORK/appium.log" 2>&1 &
+          APPIUM=$!
+          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:4723/status >/dev/null 2>&1 && break; sleep 1; done
+
+          "$VENV_PY" scripts/moblin-app-stream.py "$APP" "$KEY" "$SRTLA" artifacts/moblin || true
+
+          LIVE=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" | grep -q '"state":"live"'; then
+              LIVE=1; break
+            fi
+            sleep 1
+          done
+          mkdir -p artifacts/moblin
+          cp "$WORK/srv.log" "$WORK/appium.log" artifacts/moblin/ 2>/dev/null || true
+          if [ "$LIVE" -eq 1 ]; then
+            echo "ok: Moblin published to the SRTLA server"
+          else
+            echo "::error::Moblin did not publish; see artifacts/moblin"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: moblin-appium
+          path: artifacts/moblin
+
+  moblin-build:
+    name: Moblin build (macOS, Xcode)
+    # Manual only, and allowed to fail: see the Appium job. The failure is in
+    # VRMKit, one of Moblin's dependencies, not in anything this repository
+    # controls.
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # checkout, not a bare `git clone`: it works on the self-hosted runner.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eerimoq/moblin
+          ref: 696fce63dbde99e86b70fec0a4237e03b163a948
+          path: moblin
+      - name: Resolve Swift packages
+        run: |
+          cd moblin
+          # Its README, step 4: a user xcconfig that is not in version control.
+          cp User.template.xcconfig Config/User.xcconfig
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+      - name: Build for the iOS simulator
+        run: |
+          cd moblin
+          # No code signing on a simulator build; the scheme is the app's own.
+          xcodebuild -project Moblin.xcodeproj -scheme Moblin \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug CODE_SIGNING_ALLOWED=NO build
+      - name: Run the Xcode unit tests (MoblinTests)
+        run: |
+          cd moblin
+          # Moblin's full test suite (tests/README.md) is device-based and needs
+          # mediamtx, ffmpeg-full, tesseract and a configured device; that is not
+          # a CI job. The Xcode unit tests are what runs here. A scheme without a
+          # test action fails loudly instead of pretending to pass.
+          UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\(([0-9A-F-]{36})\)' | grep -oE '[0-9A-F-]{36}')
+          if [ -z "$UDID" ]; then
+            echo "::error::no iPhone simulator is available"
+            xcrun simctl list devices available | head -30
+            exit 1
+          fi
+          echo "simulator: $UDID"
+          xcodebuild test -project Moblin.xcodeproj -scheme Moblin \
+            -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO
+      - name: What this job proved
+        run: |
+          {
+            echo "### Moblin"
+            echo ""
+            echo "- Cloned at the pinned commit, built, and the Xcode unit tests ran on the simulator."
+            echo "- Not tested: Moblin's SRTLA sender against this server. That needs a harness inside Moblin's app (its sender is not a standalone binary), which cannot be verified from the agent's machine."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Early warning only: the same build against Moblin's current main. It is
+  # allowed to fail, because upstream moving is not our bug. The pinned job above
+  # is the one that has to stay green.
+  moblin-latest:
+    name: Moblin latest main (warning only)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eerimoq/moblin
+          path: moblin
+      - name: Build the current main
+        run: |
+          cd moblin
+          git log --oneline -1
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+          xcodebuild -project Moblin.xcodeproj -scheme Moblin \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug CODE_SIGNING_ALLOWED=NO build
+      - name: Report
+        run: |
+          {
+            echo "### Moblin latest main"
+            echo ""
+            echo "- Built at $(cd moblin && git rev-parse --short HEAD)."
+            echo "- This job warns, it does not block: a failure here means upstream changed, not that this server broke."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "ignorePresets": ["group:monorepos", "group:recommended"],
+  "dependencyDashboard": { "enabled": true },
+  "dependencyDashboardApproval": false,
+  "vulnerabilityAlerts": { "enabled": true },
+  "osvVulnerabilityAlerts": true,
+  "baseBranchPatterns": [
+    "$default",
+    "/^release\\//",
+    "/^maintenance\\//",
+    "/^stable\\//",
+    "/^feature\\//"
+  ],
+  "minimumReleaseAge": null,
+  "prCreation": "immediate",
+  "prHourlyLimit": 0,
+  "lockFileMaintenance": {
+    "enabled": true
+  },
+  "git-submodules": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "Haivision libsrt submodule (MPL-2.0): needs native CI and license review before merge",
+      "matchManagers": ["git-submodules"],
+      "groupName": "libsrt",
+      "labels": ["dependencies", "libsrt", "needs-license-review"],
+      "prBodyNotes": [
+        "libsrt is linked statically. Before merging: run the native CI (ABI probe, layout asserts, patches in `srt-patches/`) and check the upstream changelog.",
+        "The submodule must point to an official Haivision/srt release, never to a fork."
+      ]
+    },
+    {
+      "description": "Rust crates: a new version can change the license",
+      "matchManagers": ["cargo"],
+      "prBodyNotes": [
+        "Check that `cargo deny check` passes: a new crate version can change its license or add dependencies."
+      ]
+    }
+  ]
+}

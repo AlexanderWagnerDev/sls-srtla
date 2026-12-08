@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# Expected ABI of unmodified Haivision libsrt 1.5.7.
+# Generated from `abi/probe.c` on 2026-12-07.
+# A `system-libsrt` build whose probe prints different numbers is rejected;
+# the known SRTLA-enabled fork is caught by this and by SRTO_FORK_PROBE at runtime.
+version = 0x010507
+sun = "899348d8318eb9a3c5a5b6ec43c4a1114288773a"
+source_tar_sha256 = "017cd1e437ef2073a4dd10ddf7b55e86bc3d6ebac0393d13bd22f6a57055d32b"
+
+[sizes]
+CBytePerfMon = 496
+SRT_TRACEBSTATS = 496
+SRT_MSGCTRL = 48
+SRT_SOCKSTATUS = 4
+SRTSOCKET = 4
+SRT_SOCKOPT = 4
+SRT_KM_STATE = 4
+
+[offsets.CBytePerfMon]
+msTimeStamp = 0
+pktSentTotal = 8
+pktRecvTotal = 16
+pktSndLossTotal = 24
+pktRcvLossTotal = 28
+pktRetransTotal = 32
+pktRcvDropTotal = 68
+byteRecvTotal = 88
+byteRcvLossTotal = 96
+byteRcvDropTotal = 120
+pktRcvRetrans = 164
+pktReorderDistance = 208
+msRTT = 328
+mbpsBandwidth = 336
+mbpsRecvRate = 192
+msRcvBuf = 388
+msRcvTsbPdDelay = 392
+pktRcvBuf = 380
+byteRcvBuf = 384
+pktRecvUniqueTotal = 440
+byteRecvUniqueTotal = 456
+pktRcvDrop = 236
+byteRcvDrop = 288
