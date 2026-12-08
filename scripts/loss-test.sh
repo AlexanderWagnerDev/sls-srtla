@@ -6,7 +6,7 @@
 set -uo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SERVER=${SERVER:-$HOME/target-srt/release/srt-srtla-server}
+SERVER=${SERVER:-$HOME/target-srt/release/sls-srtla}
 SENDER=${SENDER:-$HOME/interop/srtla_send/target/release/srtla_send}
 PROXY=$ROOT/scripts/loss_proxy.py
 # Relative by default: CI checks the repository out somewhere else than the

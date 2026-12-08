@@ -46,8 +46,8 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     RUSTFLAGS="--remap-path-prefix=/src=." \
     CARGO_NET_OFFLINE=true
 
-RUN cargo build --release --locked --bin srt-srtla-server \
-    && strip target/release/srt-srtla-server
+RUN cargo build --release --locked --bin sls-srtla \
+    && strip target/release/sls-srtla
 
 # Runtime stage: no shell, no package manager, one non-root user.
 FROM scratch
@@ -56,18 +56,18 @@ FROM scratch
 # `scratch` works. TLS roots are not needed by the server itself; a webhook to an
 # https endpoint would need them, which is why the image ships the CA bundle.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=build /src/target/release/srt-srtla-server /usr/local/bin/srt-srtla-server
+COPY --from=build /src/target/release/sls-srtla /usr/local/bin/sls-srtla
 
 # UID 3001 matches the SLS deployment this replaces, so an existing
 # `/var/lib/sls` volume keeps its ownership.
 USER 3001:3001
 
 ENV RUST_LOG=info \
-    SRTSRV_CONFIG=/etc/srt-srtla-server/config.toml
+    SLS_CONFIG=/etc/sls-srtla/config.toml
 
 EXPOSE 4000/tcp 4001/tcp 5000/udp 8080/tcp
 
 # No HEALTHCHECK: the container runtime probes `/healthz` itself, and `scratch` has
 # no shell to run one from.
 
-ENTRYPOINT ["/usr/local/bin/srt-srtla-server"]
+ENTRYPOINT ["/usr/local/bin/sls-srtla"]

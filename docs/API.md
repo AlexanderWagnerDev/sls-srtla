@@ -100,7 +100,7 @@ configure the listener: the SRT passphrase is one secret per listening port
 (`ingest.passphrase`), because libsrt does the key exchange before a stream is known.
 A value here is therefore accepted and preserved for compatibility with an imported
 SLS database, but it does not gate the handshake. Use `ingest.passphrase` or
-`SRTSRV_INGEST_PASSPHRASE` for that.
+`SLS_INGEST_PASSPHRASE` for that.
 
 ```json
 {"id":1,"publisher_key":"live_hsgif789",

@@ -11,7 +11,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-IMAGE=${IMAGE:-srt-srtla-server:smoke}
+IMAGE=${IMAGE:-sls-srtla:smoke}
 VOLUME=${VOLUME:-srt-smoke-data}
 NAME=srt-smoke
 PORT_API=18081
@@ -64,11 +64,11 @@ EOF
 
 echo "== start"
 docker run -d --name "$NAME" \
-  -v "$WORK/config.toml:/etc/srt-srtla-server/config.toml:ro" \
+  -v "$WORK/config.toml:/etc/sls-srtla/config.toml:ro" \
   -v "$VOLUME:/data" \
   -p "127.0.0.1:$PORT_API:8080" \
   -p 14000:4000 -p 14001:4001 -p 15000:5000/udp \
-  "$IMAGE" --config /etc/srt-srtla-server/config.toml >/dev/null
+  "$IMAGE" --config /etc/sls-srtla/config.toml >/dev/null
 
 for _ in $(seq 1 100); do
   if curl -fsS "http://127.0.0.1:$PORT_API/healthz" >/dev/null 2>&1; then break; fi

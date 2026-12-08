@@ -17,7 +17,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 authors = ["Alexander Wagner"]
-repository = "https://github.com/AlexanderWagnerDev/srt-srtla-server"
+repository = "https://github.com/AlexanderWagnerDev/sls-srtla"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -96,7 +96,7 @@ pub struct IngestConfig {
     ///
     /// This is a **listener-wide** secret, because libsrt performs the key
     /// exchange on the listening socket: every stream on this port shares it. The
-    /// environment variable `SRTSRV_INGEST_PASSPHRASE` overrides it, which keeps
+    /// environment variable `SLS_INGEST_PASSPHRASE` overrides it, which keeps
     /// the secret out of the configuration file.
     pub passphrase: Option<String>,
     /// Peer idle timeout; 0 leaves libsrt's default.
@@ -109,7 +109,7 @@ impl IngestConfig {
     /// The effective passphrase, with the environment taking precedence.
     #[must_use]
     pub fn effective_passphrase(&self) -> Option<String> {
-        std::env::var("SRTSRV_INGEST_PASSPHRASE")
+        std::env::var("SLS_INGEST_PASSPHRASE")
             .ok()
             .filter(|v| !v.is_empty())
             .or_else(|| self.passphrase.clone())

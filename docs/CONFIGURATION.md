@@ -7,7 +7,7 @@ Unknown keys are rejected, so a typo is an error and not a silent default.
 Validate without starting:
 
 ```bash
-srt-srtla-server --config srt-srtla-server.toml --check
+sls-srtla --config sls-srtla.toml --check
 ```
 
 Durations are written as strings: `"500ms"`, `"10s"`, `"2m"`, `"1h"`. A bare
@@ -77,7 +77,7 @@ publishing conventions without a database migration.
 
 | Flag | Meaning |
 |---|---|
-| `-c`, `--config <PATH>` | Configuration file. Env: `SRTSRV_CONFIG`. |
+| `-c`, `--config <PATH>` | Configuration file. Env: `SLS_CONFIG`. |
 | `--dev` | Development defaults: create the database, bind loopback, admin key on stderr. |
 | `--check` | Validate the file and the database, then exit. Exit 78 on failure. |
 | `--print-config` | Print the effective configuration and exit. |
@@ -87,7 +87,7 @@ publishing conventions without a database migration.
 ## Migrating `sls.conf`
 
 ```bash
-srt-srtla-server --sls-config /etc/sls/sls.conf > srt-srtla-server.toml
+sls-srtla --sls-config /etc/sls/sls.conf > sls-srtla.toml
 ```
 
 Stdout is the TOML, stderr is the report: what was applied, what was deliberately
@@ -119,7 +119,7 @@ It is never a partial start.
 | `peer_idle_timeout_ms` | unset | `SRTO_PEERIDLETIMEO`. Unset leaves libsrt's default. |
 | `max_streams` | `256` | Concurrent publishers. |
 
-`SRTSRV_INGEST_PASSPHRASE` overrides `ingest.passphrase`, so the secret can come
+`SLS_INGEST_PASSPHRASE` overrides `ingest.passphrase`, so the secret can come
 from a container secret instead of the configuration file.
 
 ### Passphrase scope

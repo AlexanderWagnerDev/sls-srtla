@@ -57,7 +57,7 @@ feature scheduled for later.
 ```bash
 bash scripts/verify-all.sh          # every CI gate, locally
 cargo test --workspace
-cargo build --release --bin srt-srtla-server
-bash scripts/smoke-test.sh target/release/srt-srtla-server
-bash scripts/conformance-check.sh target/release/srt-srtla-server
+cargo build --release --bin sls-srtla
+bash scripts/smoke-test.sh target/release/sls-srtla
+bash scripts/conformance-check.sh target/release/sls-srtla
 ```

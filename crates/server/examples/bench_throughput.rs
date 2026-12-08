@@ -13,7 +13,7 @@
 //! measures nothing about a media server.
 //!
 //! ```text
-//! cargo run --release -p srt-srtla-server --example bench_throughput -- 5 1 4
+//! cargo run --release -p sls-srtla --example bench_throughput -- 5 1 4
 //! ```
 //!
 //! Arguments: seconds, player count, payload size in TS packets (1 packet = 188 B).
@@ -78,7 +78,7 @@ fn main() -> std::process::ExitCode {
     let ts_packets: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let payload_len = ts_packets * 188;
 
-    println!("== srt-srtla-server throughput benchmark");
+    println!("== sls-srtla throughput benchmark");
     println!("   duration {seconds}s, {players} player(s), {payload_len} B/packet");
 
     let dir = match tempfile::tempdir() {

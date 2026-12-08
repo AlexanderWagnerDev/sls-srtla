@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "srt-srtla-server",
+    "title": "sls-srtla",
     "version": "0.1.0",
     "description": "SRT streaming server with SRTLA link-aggregation ingest. `/api/v1` is bearer-authenticated; `/stats` is the SLS-compatible route NOALBS reads and uses a per-stream stats key.",
     "license": { "name": "MIT", "identifier": "MIT" }

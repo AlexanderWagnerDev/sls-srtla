@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 [package]
-name = "srt-srtla-server"
+name = "sls-srtla"
 description = "SRT streaming server with SRTLA link-aggregation ingest"
 version.workspace = true
 edition.workspace = true
@@ -9,14 +9,14 @@ rust-version.workspace = true
 license = "MIT"
 authors.workspace = true
 repository.workspace = true
-default-run = "srt-srtla-server"
+default-run = "sls-srtla"
 
 [lib]
 name = "server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "srt-srtla-server"
+name = "sls-srtla"
 path = "src/main.rs"
 
 [dependencies]

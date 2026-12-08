@@ -5,7 +5,7 @@
 # Protocol conformance: start the server, probe it over real UDP, assert the
 # rules. This is the black-box evidence turned into a regression gate.
 #
-# Usage: scripts/conformance-check.sh <path-to-srt-srtla-server>
+# Usage: scripts/conformance-check.sh <path-to-sls-srtla>
 set -uo pipefail
 SERVER=${1:?usage: conformance-check.sh <server-binary>}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

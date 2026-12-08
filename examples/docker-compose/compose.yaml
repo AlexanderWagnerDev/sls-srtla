@@ -8,7 +8,7 @@
 # exactly once. In production, mount a key file and set admin_key_file instead.
 services:
   server:
-    image: ghcr.io/alexanderwagnerdev/srt-srtla-server:latest
+    image: ghcr.io/alexanderwagnerdev/sls-srtla:latest
     restart: unless-stopped
     ports:
       - "4000:4000/tcp"   # players
@@ -18,10 +18,10 @@ services:
     volumes:
       # Same path and UID as SLS, so an existing streams.db is found and imported.
       - sls-data:/var/lib/sls
-      - ./config.toml:/etc/srt-srtla-server/config.toml:ro
+      - ./config.toml:/etc/sls-srtla/config.toml:ro
     environment:
       RUST_LOG: info
-      SRTSRV_CONFIG: /etc/srt-srtla-server/config.toml
+      SLS_CONFIG: /etc/sls-srtla/config.toml
     # The image is scratch: no shell, no package manager.
     # The server reads and writes one SQLite file; no capabilities are needed.
     read_only: true

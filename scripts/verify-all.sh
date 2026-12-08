@@ -29,8 +29,8 @@ step "doc tests" cargo test --workspace --doc
 step "docs match the code" bash scripts/docs-check.sh
 step "workflows are valid and pinned" python3 scripts/yaml-check.py
 step "cargo-deny (licenses, bans, sources)" cargo deny check licenses bans sources
-step "release build" cargo build --release --bin srt-srtla-server
-step "smoke test (real binary)" bash scripts/smoke-test.sh "$CARGO_TARGET_DIR/release/srt-srtla-server"
+step "release build" cargo build --release --bin sls-srtla
+step "smoke test (real binary)" bash scripts/smoke-test.sh "$CARGO_TARGET_DIR/release/sls-srtla"
 
 echo
 if [ "$fail" -ne 0 ]; then

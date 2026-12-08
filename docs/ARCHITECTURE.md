@@ -9,7 +9,7 @@ what the code actually does. Where they differ, the difference is named.
 One process, one binary. Two planes with no shared runtime:
 
 ```
-┌─ srt-srtla-server ────────────────────────────────────────────────┐
+┌─ sls-srtla ────────────────────────────────────────────────┐
 │ CONTROL PLANE (Tokio, 2 threads)                                  │
 │  HTTP (axum)  Auth (ArcSwap)  SQLite writer (mutex)  Webhooks     │
 └───────────────────┬──────────────────────────────────────────────┘
