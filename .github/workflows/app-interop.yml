@@ -20,7 +20,8 @@
 # The app packages are not in this repository: they are third-party, closed
 # binaries that must not be redistributed. Three ways to provide them:
 # - put them on the runner (or a path it can read) and set IRL_APP_DIR, or
-# - set IRL_APPS_URL to a directory URL that serves the files, or
+# - set IRL_APPS_URL (repository variable or secret) to a directory URL or a
+#   direct file URL, or
 # - host them as release assets in a private repository and set IRL_APPS_REPO
 #   plus the secret IRL_APPS_TOKEN (contents: read).
 #
@@ -62,7 +63,7 @@ jobs:
           APP_DIR: ${{ vars.IRL_APP_DIR }}
           APPS_REPO: ${{ vars.IRL_APPS_REPO }}
           APPS_TOKEN: ${{ secrets.IRL_APPS_TOKEN }}
-          APPS_URL: ${{ vars.IRL_APPS_URL }}
+          APPS_URL: ${{ vars.IRL_APPS_URL || secrets.IRL_APPS_URL }}
         run: |
           dir=${APP_DIR:-$HOME/irl-apps}
           src="$dir/${{ matrix.package }}"
@@ -73,11 +74,17 @@ jobs:
             GH_TOKEN="$APPS_TOKEN" gh release download \
               --repo "$APPS_REPO" --pattern "${{ matrix.package }}" --dir "$dir"
           fi
-          # Or a plain download URL: IRL_APPS_URL is the directory that holds
-          # the files, the package name is appended.
+          # Or a plain download URL. A URL that already names the package is
+          # used as is (a direct link); otherwise it is a directory and the
+          # package name is appended.
           if [ ! -f "$src" ] && [ -n "$APPS_URL" ]; then
             mkdir -p "$dir"
-            curl -fL --retry 3 -A "sls-srtla-ci" -o "$src" "$APPS_URL/${{ matrix.package }}"
+            url="$APPS_URL"
+            case "$url" in
+              *"${{ matrix.package }}") ;;
+              *) url="$url/${{ matrix.package }}" ;;
+            esac
+            curl -fL --retry 3 -A "sls-srtla-ci" -o "$src" "$url"
           fi
           if [ ! -f "$src" ]; then
             echo "::error::$src not found; set IRL_APP_DIR, IRL_APPS_URL or IRL_APPS_REPO + IRL_APPS_TOKEN."
