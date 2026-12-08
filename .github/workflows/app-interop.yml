@@ -53,18 +53,6 @@ jobs:
             kind: apk
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The runner needs KVM and an Android SDK
-        run: |
-          if [ ! -e /dev/kvm ]; then
-            echo "::error::/dev/kvm is missing: the emulator would be unusably slow"
-            exit 1
-          fi
-          if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
-            echo "::error::set ANDROID_HOME on this runner (sdkmanager, platform-tools)"
-            exit 1
-          fi
-          command -v adb >/dev/null || { echo "::error::adb not on PATH"; exit 1; }
-          unzip -v >/dev/null || { echo "::error::unzip is required"; exit 1; }
       - name: Stage the app package
         id: stage
         env:
@@ -79,7 +67,40 @@ jobs:
           fi
           cp "$src" .
           echo "found=true" >> "$GITHUB_OUTPUT"
+      - name: The runner needs KVM and an Android SDK
+        if: steps.stage.outputs.found == 'true'
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is missing: the emulator would be unusably slow"
+            exit 1
+          fi
+          # GitHub-hosted runners ship /dev/kvm without access for the runner user.
+          if [ ! -w /dev/kvm ] && sudo -n true 2>/dev/null; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+          if [ -z "$sdk" ]; then
+            echo "::error::set ANDROID_HOME on this runner (sdkmanager, platform-tools)"
+            exit 1
+          fi
+          # The SDK is installed, but platform-tools is not always on PATH
+          # (GitHub-hosted Ubuntu images set ANDROID_HOME only).
+          if ! command -v adb >/dev/null && [ -x "$sdk/platform-tools/adb" ]; then
+            echo "$sdk/platform-tools" >> "$GITHUB_PATH"
+            export PATH="$sdk/platform-tools:$PATH"
+          fi
+          command -v adb >/dev/null || { echo "::error::adb not on PATH"; exit 1; }
+          unzip -v >/dev/null || { echo "::error::unzip is required"; exit 1; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.stage.outputs.found == 'true'
+      - name: Install native dependencies
+        if: steps.stage.outputs.found == 'true' && runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - name: Build the server
+        if: steps.stage.outputs.found == 'true'
         run: cargo build --release --bin sls-srtla
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         if: steps.stage.outputs.found == 'true'
