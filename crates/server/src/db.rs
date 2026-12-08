@@ -231,6 +231,117 @@ pub struct OpenReport {
     pub admin_key: Option<GeneratedKey>,
 }
 
+/// What `--check` found. It never changes the database.
+#[derive(Debug, Default)]
+pub struct CheckReport {
+    /// The file was missing and `create_if_missing` is on.
+    pub would_create: bool,
+    /// Streams in this server's schema, when it exists.
+    pub streams: usize,
+    /// API keys in this server's schema, when it exists.
+    pub api_keys: usize,
+    /// The one-way SLS import already ran.
+    pub imported_sls: bool,
+    /// Starting would import the SLS tables now.
+    pub sls_import_pending: bool,
+    /// Publishers and API keys the import would carry over.
+    pub sls_publishers: usize,
+    pub sls_api_keys: usize,
+}
+
+/// Inspect a database without creating, migrating or importing anything.
+///
+/// [`Store::open`] performs the one-way SLS import and mints the admin key, so
+/// `--check` must not use it. This function only reads.
+///
+/// # Errors
+/// Same conditions as [`Store::open`]: a missing file (unless it would be
+/// created), corruption, or a schema newer than this binary.
+pub fn check(
+    path: &Path,
+    create_if_missing: bool,
+    import_sls: bool,
+) -> Result<CheckReport, DbError> {
+    if !path.exists() {
+        if create_if_missing {
+            return Ok(CheckReport {
+                would_create: true,
+                ..CheckReport::default()
+            });
+        }
+        return Err(DbError::Missing {
+            path: path.to_path_buf(),
+        });
+    }
+
+    // Read-only first. A WAL database whose -shm is gone needs a read-write
+    // handle; SQLite then recreates the index file, but no data is written.
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .or_else(|_| Connection::open(path))
+    .map_err(|source| DbError::Open {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let integrity: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(DbError::Corrupt(integrity));
+    }
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version > SCHEMA_VERSION {
+        return Err(DbError::TooNew {
+            found: user_version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    let count = |table: &str| -> Result<usize, rusqlite::Error> {
+        if table_exists(&conn, table)? {
+            let n: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            Ok(n as usize)
+        } else {
+            Ok(0)
+        }
+    };
+
+    let imported_sls = if table_exists(&conn, "schema_meta")? {
+        conn.query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            params![IMPORT_MARKER],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some()
+    } else {
+        false
+    };
+    let sls_import_pending =
+        import_sls && table_exists(&conn, "stream_ids")? && !imported_sls && user_version == 0;
+
+    let mut report = CheckReport {
+        would_create: false,
+        streams: count("streams")?,
+        api_keys: count("api_keys")?,
+        imported_sls,
+        sls_import_pending,
+        sls_publishers: 0,
+        sls_api_keys: 0,
+    };
+    if sls_import_pending {
+        report.sls_publishers = conn.query_row(
+            "SELECT COUNT(DISTINCT publisher) FROM stream_ids",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        report.sls_api_keys = count("api_keys")?;
+    }
+    Ok(report)
+}
+
 /// The store: one connection behind a mutex, plus a swappable snapshot.
 #[derive(Debug)]
 pub struct Store {
@@ -352,7 +463,7 @@ impl Store {
         }
 
         // First start with no API key at all: generate an admin key and show it
-        // once. A configured key file wins, so containers can inject a secret.
+        // once. A configured key file wins, so the service manager can inject a secret.
         let api_key_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get(0))?;
         if api_key_count == 0 {
@@ -1024,17 +1135,29 @@ fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error>
         // One stream per publisher string. The map replaces a query per row and
         // keeps the grouping local to this one-shot import.
         let mut by_publisher: HashMap<String, i64> = HashMap::new();
+        // A publisher id that is already a valid token is kept, so existing
+        // senders need no reconfiguration. Only paths and ids with reserved
+        // characters are reissued.
+        let mut used_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for row in rows {
             let (publisher, player, description) = row?;
             let stream_id = match by_publisher.get(&publisher) {
                 Some(id) => *id,
                 None => {
-                    let key = secret::generate_stream_key(secret::StreamKeyKind::Publisher)
-                        .map_err(|_| {
-                            rusqlite::Error::InvalidParameterName(
-                                "no CSPRNG for the imported publisher key".into(),
-                            )
-                        })?;
+                    let key = if secret::validate_stream_key(&publisher).is_ok()
+                        && !used_keys.contains(&publisher)
+                    {
+                        publisher.clone()
+                    } else {
+                        secret::generate_stream_key(secret::StreamKeyKind::Publisher).map_err(
+                            |_| {
+                                rusqlite::Error::InvalidParameterName(
+                                    "no CSPRNG for the imported publisher key".into(),
+                                )
+                            },
+                        )?
+                    };
+                    used_keys.insert(key.clone());
                     let stats = secret::generate_key(STATS_PREFIX).map_err(|_| {
                         rusqlite::Error::InvalidParameterName(
                             "no CSPRNG for the imported stats key".into(),
@@ -1076,6 +1199,20 @@ fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error>
                  SELECT {hash_col}, name, COALESCE(permissions, 'read'), COALESCE(active, 1), last_used FROM api_keys"
             );
             keys = conn.execute(&sql, [])?;
+            // An unknown permission string would silently become `read` in the
+            // snapshot; say so instead of letting a panel key lose its rights.
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT COALESCE(permissions, 'read') FROM api_keys")?;
+            let values = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for value in values {
+                let value = value?;
+                if Permissions::parse(&value).is_none() {
+                    tracing::warn!(
+                        permissions = %value,
+                        "unknown SLS permission; that API key gets read access"
+                    );
+                }
+            }
         }
     }
     Ok((streams, keys))

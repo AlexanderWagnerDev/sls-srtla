@@ -159,6 +159,91 @@ pub fn to_sls(stats: &StreamStats) -> SlsStats {
     }
 }
 
+/// The OpenIRL default stats shape, the one NOALBS' `OpenIRL` adapter reads.
+///
+/// Same fields as OpenIRL's `create_json_stats_for_publisher`: a top-level
+/// `publisher` object (absent while offline) with the SRT counters and, for a
+/// bonded publisher, one entry per link under `peers`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenIrlStats {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Absent means offline: that is how the NOALBS adapter detects it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<OpenIrlPublisher>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenIrlPublisher {
+    pub dropped_pkts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt: Option<f64>,
+    pub buffer: u32,
+    pub bitrate: u64,
+    pub throughput: u64,
+    pub uptime: u64,
+    pub latency: u16,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<OpenIrlPeer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenIrlPeer {
+    pub connection_id: String,
+    pub bitrate: u64,
+    pub throughput: u64,
+    pub jitter: f64,
+    pub uptime: u64,
+}
+
+impl OpenIrlStats {
+    /// The offline body. NOALBS returns `None` when `publisher` is absent.
+    #[must_use]
+    pub fn offline() -> Self {
+        Self {
+            status: "ok".into(),
+            message: Some("Publisher is currently not streaming".into()),
+            publisher: None,
+        }
+    }
+}
+
+/// Convert a stream snapshot into the OpenIRL default shape.
+#[must_use]
+pub fn to_openirl(stats: &StreamStats) -> OpenIrlStats {
+    if !stats.publisher_connected {
+        return OpenIrlStats::offline();
+    }
+    let peers = stats
+        .links
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|l| OpenIrlPeer {
+            connection_id: l.link_id.clone(),
+            bitrate: l.unique_kbps.or(l.throughput_kbps).unwrap_or(0),
+            throughput: l.throughput_kbps.unwrap_or(0),
+            jitter: l.jitter_ms.unwrap_or(0.0),
+            uptime: l.uptime_s,
+        })
+        .collect();
+    OpenIrlStats {
+        status: "ok".into(),
+        message: None,
+        publisher: Some(OpenIrlPublisher {
+            dropped_pkts: stats.pkt_dropped_total,
+            rtt: stats.rtt_ms,
+            buffer: stats.buffer_ms.unwrap_or(0),
+            bitrate: stats.bitrate_kbps.unwrap_or(0),
+            throughput: stats.throughput_kbps.unwrap_or(0),
+            uptime: stats.uptime_s,
+            latency: u16::try_from(stats.latency_ms).unwrap_or(u16::MAX),
+            peers,
+        }),
+    }
+}
+
 /// A fixed-window rate over byte or packet counters.
 ///
 /// `push` is called once per second with the cumulative counter value; the rate is
@@ -327,6 +412,62 @@ mod tests {
         assert_eq!(p["rtt"], 41.2);
         // camelCase is what the NOALBS adapter deserialises.
         assert!(p.get("bytesRcvDrop").is_some());
+    }
+
+    #[test]
+    fn openirl_output_has_the_shape_noalbs_openirl_adapter_indexes() {
+        let stats = StreamStats {
+            schema: SCHEMA.into(),
+            publisher: "live_feed1".into(),
+            stream_id: 1,
+            bitrate_kbps: Some(1700),
+            throughput_kbps: Some(1800),
+            pkt_loss_total: 2,
+            pkt_loss_rate: Some(0.1),
+            pkt_dropped_total: 3,
+            pkt_retrans_total: 4,
+            pkt_reorder_distance: 0,
+            rtt_ms: Some(41.2),
+            latency_ms: 2000,
+            buffer_ms: Some(120),
+            uptime_s: 68,
+            players: 1,
+            state: "live".into(),
+            publisher_connected: true,
+            links: Some(vec![LinkStats {
+                link_id: "0a1b2c3d".into(),
+                state: "active".into(),
+                stale: false,
+                age_ms: 12,
+                uptime_s: 60,
+                throughput_kbps: Some(1000),
+                unique_kbps: Some(900),
+                share_pct: Some(50.0),
+                dup_pkts: 0,
+                retrans_pkts: 3,
+                jitter_ms: Some(0.4),
+                owd_rel_ms: Some(0.0),
+                rtt_est_ms: Some(42.0),
+                rtt_est_method: Some("ackack".into()),
+            }]),
+            health: Some(0.9),
+        };
+        let v = serde_json::to_value(to_openirl(&stats)).unwrap();
+        assert_eq!(v["status"], "ok");
+        let p = &v["publisher"];
+        assert_eq!(p["bitrate"], 1700);
+        assert_eq!(p["dropped_pkts"], 3);
+        assert_eq!(p["buffer"], 120);
+        assert_eq!(p["latency"], 2000);
+        assert_eq!(p["peers"][0]["connection_id"], "0a1b2c3d");
+        assert_eq!(p["peers"][0]["bitrate"], 900);
+        assert_eq!(p["peers"][0]["throughput"], 1000);
+
+        // Offline: no publisher object, which is what the adapter detects.
+        let mut offline = stats;
+        offline.publisher_connected = false;
+        let v = serde_json::to_value(to_openirl(&offline)).unwrap();
+        assert!(v.get("publisher").is_none());
     }
 
     #[test]

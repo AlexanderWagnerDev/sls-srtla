@@ -7,12 +7,23 @@ format. Everything else is this server's own API.
 
 ## Before you start
 
-1. **Copy the database.** Even though the import backs up first, take your own copy
-   of `streams.db`. The import is one-way.
-2. **Note the SLS version.** The importer handles the 1.5.2 schema: `stream_ids`,
+1. **Stop the old server.** One process must own the database while it is
+   imported.
+2. **Copy the database.** Even though the import backs up first, take your own copy
+   of `streams.db`. The import is one-way. For a container:
+   `docker cp <container>:/var/lib/sls/streams.db .` (copy the whole directory if it
+   contains a `streams.key` from an earlier sls-srtla run).
+3. **Note the SLS version.** The importer handles the 1.5.2 schema: `stream_ids`,
    `api_keys`, `access_logs`.
-3. **Plan the reverse proxy.** The API defaults to `127.0.0.1:8080`. If your panel
-   reaches SLS on a public port, point it at the proxy, not directly at the API.
+4. **The API port.** It listens on `0.0.0.0:8080` by default, like SLS, so a
+   panel or NOALBS in another container can reach it. Firewall the port or put a
+   reverse proxy in front.
+
+## `--check` is not a dry run
+
+`--check` opens the database with the configured import settings. It performs the
+one-way import, writes the backup and generates the admin key when none exists.
+Take your copy first, and capture stderr: the admin key is printed only there.
 
 ## What the import does
 
@@ -23,7 +34,7 @@ On first start, when `database.path` names an existing SLS database and
 |---|---|
 | 1 | `streams.db.bak-<unix seconds>` is written next to the database using SQLite's online backup API. |
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
-| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row with a **newly generated token key**; the old publisher string is stored as the stream `name`, and its players become `player_keys` rows, carried over unchanged. |
+| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
 | 4 | `api_keys` rows are copied with their SHA-256 hex unchanged, so **existing API keys keep working**. |
 | 5 | Each imported stream gets a new per-stream `stats_key`. |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
@@ -43,12 +54,16 @@ server reads and writes its own schema.
 
 | SLS | This server |
 |---|---|
-| Publisher stream ids | Reissued as `live_…` tokens; the old string becomes the stream name |
+| Publisher stream ids | Kept when they are already a valid token; paths are reissued as `live_…` tokens, and the old string becomes the stream name |
 | `/stats/{player}` | `/stats?key=<stats_key>` — the stats key, not the player key |
 | `/stats` without auth | 404 without a valid key |
 | `publishers["live"]` | `publishers["<publisher key>"]` |
 | `sls.conf` | a TOML file; `sls-srtla --sls-config sls.conf` translates the settings. Streams are not in `sls.conf` and stay an explicit API step. |
 | Panel endpoints (`/api/stream-ids`, `/api/keys`) | `/api/v1/streams`, `/api/v1/api-keys` |
+
+The existing slspanel talks to the SLS endpoints. Those are not implemented
+(D-11), so the panel stops working against this server until it is pointed at the
+new API.
 | Falls back to `/tmp/streams.db` on a database error | exits 78 |
 
 The `/stats` difference is deliberate and documented in [`API.md`](API.md): a
@@ -95,16 +110,18 @@ operation.
 
 ## Checklist
 
-- [ ] Copy of `streams.db` taken.
+- [ ] Copy of `streams.db` taken, old server stopped.
 - [ ] `sls-srtla --sls-config /etc/sls/sls.conf > sls-srtla.toml`
       run; the stderr report reviewed.
 - [ ] `database.path` points at the existing database.
 - [ ] `database.create_if_missing` is off.
 - [ ] `database.import_sls` is on.
-- [ ] Admin key recorded, or `database.admin_key_file` configured.
+- [ ] Admin key recorded from the `--check`/first-start output, or
+      `database.admin_key_file` configured.
 - [ ] `sls-srtla --config … --check` passes and reports the expected stream
       and key counts.
-- [ ] First start logged "imported the SLS database into the server schema".
+- [ ] The import logged "imported the SLS database into the server schema"
+      (during `--check` or the first start).
 - [ ] New publisher keys read from `GET /api/v1/streams`; the `name` is the old SLS
       string and `publisher_key` is the new token.
 - [ ] One sender reconfigured with its `live_…` key connects; one player plays with

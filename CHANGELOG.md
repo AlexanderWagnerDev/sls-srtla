@@ -53,9 +53,8 @@ First working implementation. Pre-release: see
   protocol rules.
 - `scripts/verify-all.sh`: every local gate in one command.
 - CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`,
-  protocol conformance, loss resilience, Miri, fuzzing, SBOM, REUSE,
-  `cargo-deny` and the container image.
-- Docker image on `scratch`, UID 3001, static binary.
+  protocol conformance, loss resilience, Miri, fuzzing, SBOM, REUSE and
+  `cargo-deny`.
 
 ### Known gaps
 

@@ -58,9 +58,10 @@ inside an SRT stream id:
 ### Migrating from SLS
 
 An SLS database stores `stream_ids(publisher, player)` pairs. The import groups the
-players under each publisher and reissues the **publisher key as a token**. The old
-SLS publisher string becomes the stream `name`, so `GET /api/v1/streams` shows which
-new key belongs to which old sender configuration.
+players under each publisher. A publisher id that is already a valid token is kept;
+a path is reissued as a token. The old SLS publisher string is stored as the stream
+`name`, so `GET /api/v1/streams` shows which key belongs to which old sender
+configuration.
 
 Player keys and API-key hashes are carried over unchanged.
 
@@ -120,15 +121,15 @@ It is never a partial start.
 | `max_streams` | `256` | Concurrent publishers. |
 
 `SLS_INGEST_PASSPHRASE` overrides `ingest.passphrase`, so the secret can come
-from a container secret instead of the configuration file.
+from the environment instead of the configuration file.
 
 ### Passphrase scope
 
-`streams.passphrase` exists in the schema **only** for imported SLS databases, which
-carry a per-stream value. It is stored encrypted and can be read back through the
-API, but it is not applied to the listener: libsrt performs the key exchange on the
-listening socket, before a stream is known. Enforcing a different passphrase per
+`streams.passphrase` is stored per stream, encrypted, and can be read back through
+the API, but it is not applied to the listener: libsrt performs the key exchange on
+the listening socket, before a stream is known. Enforcing a different passphrase per
 stream would need one listener per stream, which is not how this server binds ports.
+The SLS 1.5.2 schema has no passphrase column, so an import carries none.
 
 Verified by `crates/server/tests/passphrase.rs`: the configured passphrase accepts a
 matching caller and rejects a wrong one and an unencrypted one.
@@ -178,7 +179,7 @@ to parse, so nothing is silently ignored.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `listen` | `"127.0.0.1:8080"` | Loopback by default: expose through a reverse proxy. |
+| `listen` | `"0.0.0.0:8080"` | Every interface, matching SLS. Firewall it or expose it through a reverse proxy. |
 | `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
 | `rate_limit_stats` | `120` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
 | `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
@@ -227,7 +228,7 @@ has a route the document does not describe.
 | `import_sls` | `true` | Import an existing SLS database once. |
 | `backup_before_import` | `true` | Write `streams.db.bak-<ts>` before importing. |
 | `access_log_retention_days` | `30` | `0` keeps logs forever. |
-| `admin_key_file` | unset | Read the admin key from a file instead of generating one. For Docker secrets. |
+| `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. |
 
 The passphrase encryption key lives next to the database: `streams.db` →
 `streams.key`, created with mode `0600` on first use. Back it up with the database.
@@ -236,7 +237,7 @@ The passphrase encryption key lives next to the database: `streams.db` →
 
 | Key | Default | Meaning |
 |---|---|---|
-| `shutdown_grace` | `"10s"` | Time between SIGTERM and closing SRT sockets. Keep below the container stop timeout. Maximum 120 s. |
+| `shutdown_grace` | `"10s"` | Time between SIGTERM and closing SRT sockets. Keep below the service manager's stop timeout. Maximum 120 s. |
 | `worker_threads` | `0` | SRT worker threads. `0` means one per CPU, capped at 16. Maximum 64. |
 | `control_threads` | `2` | Tokio worker threads for HTTP, DB and webhooks. |
 | `publisher_exit_delay` | `"10s"` | How long players stay connected after their publisher leaves, so a reconnect is seamless. |

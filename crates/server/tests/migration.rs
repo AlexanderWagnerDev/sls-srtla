@@ -35,7 +35,8 @@ fn sls_fixture(path: &std::path::Path) {
          INSERT INTO stream_ids (publisher, player, description) VALUES
              ('publish/live/feed1', 'play/feed1', 'main feed'),
              ('publish/live/feed1', 'play/feed1-low', 'low latency'),
-             ('publish/live/feed2', 'play/feed2', NULL);",
+             ('publish/live/feed2', 'play/feed2', NULL),
+             ('live_existing_token', 'play/token', NULL);",
     )
     .unwrap();
     // SLS stores the SHA-256 hex of the key.
@@ -55,7 +56,7 @@ fn an_sls_database_is_imported_once_and_only_read() {
     let (store, report) = Store::open(&path, false, true, true, None).unwrap();
     assert!(report.existed);
     assert!(report.imported_sls);
-    assert_eq!(report.streams, 2, "two publishers");
+    assert_eq!(report.streams, 3, "three publishers");
     assert_eq!(report.api_keys, 1);
     assert!(
         report.backup.is_some(),
@@ -92,6 +93,13 @@ fn an_sls_database_is_imported_once_and_only_read() {
     assert_ne!(feed1.publisher_key, feed2.publisher_key);
     assert_eq!(feed2.player_keys, vec!["play/feed2".to_string()]);
     assert_eq!(feed2.description, None);
+    // A publisher id that is already a valid token is kept: the sender needs no
+    // reconfiguration. Only paths are reissued.
+    let token = all
+        .iter()
+        .find(|s| s.name.as_deref() == Some("live_existing_token"))
+        .expect("the token publisher");
+    assert_eq!(token.publisher_key, "live_existing_token");
 
     // The imported API key keeps working: the hash was carried over verbatim.
     assert_eq!(report.api_keys, 1);
@@ -107,7 +115,7 @@ fn an_sls_database_is_imported_once_and_only_read() {
     let rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM stream_ids", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(rows, 3, "the source rows must not be modified");
+    assert_eq!(rows, 4, "the source rows must not be modified");
 
     drop(conn);
     drop(store);
@@ -118,7 +126,7 @@ fn an_sls_database_is_imported_once_and_only_read() {
         !report2.imported_sls,
         "the import marker must prevent a second run"
     );
-    assert_eq!(store2.snapshot().len(), 2);
+    assert_eq!(store2.snapshot().len(), 3);
 }
 
 #[test]
@@ -390,4 +398,54 @@ fn an_api_key_can_be_created_and_deleted() {
     assert_eq!(record.permissions, Permissions::Read);
     store.delete_api_key(record.id).unwrap();
     assert!(store.snapshot().api_key(&hash).is_none());
+}
+
+#[test]
+fn check_reads_and_never_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+
+    let report = server::db::check(&path, false, true).unwrap();
+    assert!(report.sls_import_pending);
+    assert_eq!(report.sls_publishers, 3);
+    assert_eq!(report.sls_api_keys, 1);
+    assert!(!report.imported_sls);
+
+    // Nothing was imported or migrated, no backup and no key file was written.
+    let conn = Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 0, "check must not migrate");
+    let own_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('schema_meta', 'streams', 'player_keys')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(own_tables, 0, "check must not create the server schema");
+    drop(conn);
+
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains(".bak-")), "{names:?}");
+    assert!(!names.contains(&"streams.key".to_string()), "{names:?}");
+}
+
+#[test]
+fn check_reports_a_missing_database_without_creating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.db");
+    assert!(matches!(
+        server::db::check(&path, false, true),
+        Err(DbError::Missing { .. })
+    ));
+    assert!(!path.exists());
+    assert!(server::db::check(&path, true, true).unwrap().would_create);
+    assert!(!path.exists(), "check must not create the file");
 }

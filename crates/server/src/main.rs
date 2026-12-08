@@ -79,6 +79,40 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
+    if cli.check {
+        // Check means check: this path must not import, migrate or mint a key.
+        match server::db::check(
+            &config.database.path,
+            config.database.create_if_missing,
+            config.database.import_sls,
+        ) {
+            Ok(report) => {
+                if report.would_create {
+                    println!(
+                        "configuration is usable; {} does not exist and would be created",
+                        config.database.path.display()
+                    );
+                } else {
+                    println!(
+                        "configuration and database are usable ({} streams, {} api keys)",
+                        report.streams, report.api_keys
+                    );
+                    if report.sls_import_pending {
+                        println!(
+                            "SLS import pending: {} publishers, {} api keys; nothing was changed",
+                            report.sls_publishers, report.sls_api_keys
+                        );
+                    }
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("sls-srtla: {e}");
+                return std::process::ExitCode::from(EXIT_CONFIG);
+            }
+        }
+    }
+
     let secret_path = config.database.path.with_extension("key");
     let secrets = if config.ingest.allow_unencrypted {
         // A passphrase can still be configured per stream, so the key must exist.
@@ -126,14 +160,6 @@ fn main() -> std::process::ExitCode {
         // Printed exactly once, on stderr, never logged again.
         eprintln!("sls-srtla: generated admin API key: {}", key.plaintext);
         eprintln!("sls-srtla: store it now; it is not shown again");
-    }
-
-    if cli.check {
-        println!(
-            "configuration and database are usable ({} streams, {} api keys)",
-            report.streams, report.api_keys
-        );
-        return std::process::ExitCode::SUCCESS;
     }
 
     let auth = Arc::new(Auth::new(
@@ -391,8 +417,8 @@ fn install_signals(tx: std::sync::mpsc::Sender<Signal>) {
 
 #[cfg(not(unix))]
 fn install_signals(tx: std::sync::mpsc::Sender<Signal>) {
-    // Windows has no SIGTERM. Ctrl-C is delivered as an interrupt; a container
-    // supervisor sends a console event which Rust surfaces the same way.
+    // Windows has no SIGTERM. Ctrl-C is delivered as an interrupt; a service
+    // wrapper sends a console event which Rust surfaces the same way.
     if let Err(e) = ctrlc_lite(Arc::new(move || {
         let _ = tx.send(Signal::Stop);
     })) {

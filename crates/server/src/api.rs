@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Alexander Wagner
-//! HTTP API: `/api/v1`, the SLS-compatible `/stats`, health and metrics.
+//! HTTP API: `/api/v1`, the `/stats` route, health and metrics.
 //!
 //! Two shapes live here on purpose (`DATABASE-AUTH-API.md` §3):
 //!
 //! * `/api/v1/...` is the server's own REST API, bearer-authenticated, with
 //!   RFC 9457 problem responses.
-//! * `/stats?key=<stats_key>` is the single SLS-compatible route NOALBS needs. It
-//!   answers 404 for anything but a valid key, because a 401 would confirm that a
-//!   publisher exists.
+//! * `/stats?key=<stats_key>` answers in this server's own `stats.v1` by default,
+//!   or in the SLS (`&slsstats`) and OpenIRL (`&openirlstats`) shapes NOALBS reads.
+//!   It answers 404 for anything but a valid key, because a 401 would confirm
+//!   that a publisher exists.
 //!
 //! Everything is built from `axum` extractors; no handler touches the database
 //! directly except through the store's methods, which serialise writes.
@@ -456,6 +457,34 @@ async fn metrics(State(state): State<ApiState>) -> Response {
 #[derive(Debug, Deserialize)]
 struct StatsQuery {
     key: Option<String>,
+    /// `&openirlstats`: answer in the OpenIRL default shape.
+    openirlstats: Option<String>,
+    /// `&slsstats`: answer in the SLS classic shape.
+    slsstats: Option<String>,
+}
+
+impl StatsQuery {
+    /// SLS format when requested; it wins if both flags are given.
+    fn wants_sls(&self) -> bool {
+        self.slsstats.is_some()
+    }
+
+    /// OpenIRL format when requested and SLS was not.
+    fn wants_openirl(&self) -> bool {
+        self.openirlstats.is_some() && !self.wants_sls()
+    }
+}
+
+/// The stats body in the requested shape. Without a flag it is `stats.v1`, this
+/// server's own format, so a stats client can be written against it.
+fn stats_body(stats: &stats::StreamStats, query: &StatsQuery) -> Response {
+    if query.wants_sls() {
+        (StatusCode::OK, Json(stats::to_sls(stats))).into_response()
+    } else if query.wants_openirl() {
+        (StatusCode::OK, Json(stats::to_openirl(stats))).into_response()
+    } else {
+        (StatusCode::OK, Json(stats)).into_response()
+    }
 }
 
 /// `GET /stats?key=<stats_key>`: exactly one publisher, SLS field names.
@@ -472,7 +501,7 @@ async fn sls_stats(
     if !state.shared.api_runtime.load().require_stats_key {
         return (StatusCode::OK, Json(all_publishers_sls(&state.shared))).into_response();
     }
-    let Some(key) = query.key else {
+    let Some(key) = &query.key else {
         // No key is indistinguishable from a wrong key: 404, never 401.
         return (
             StatusCode::NOT_FOUND,
@@ -480,7 +509,7 @@ async fn sls_stats(
         )
             .into_response();
     };
-    let Some(stream) = state.shared.auth.stats(&key, ip, Instant::now()) else {
+    let Some(stream) = state.shared.auth.stats(key, ip, Instant::now()) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "error"})),
@@ -488,7 +517,7 @@ async fn sls_stats(
             .into_response();
     };
     let stats = stream_stats(&state.shared, &stream);
-    (StatusCode::OK, Json(stats::to_sls(&stats))).into_response()
+    stats_body(&stats, &query)
 }
 
 /// `GET /stats/{publisher}?key=<stats_key>`: the same body when the path names the
@@ -501,14 +530,14 @@ async fn sls_stats_for(
     Query(query): Query<StatsQuery>,
 ) -> Response {
     let ip = state.client_ip(&conn, &headers);
-    let Some(key) = query.key else {
+    let Some(key) = &query.key else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "error"})),
         )
             .into_response();
     };
-    let Some(stream) = state.shared.auth.stats(&key, ip, Instant::now()) else {
+    let Some(stream) = state.shared.auth.stats(key, ip, Instant::now()) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "error"})),
@@ -524,7 +553,7 @@ async fn sls_stats_for(
             .into_response();
     }
     let stats = stream_stats(&state.shared, &stream);
-    (StatusCode::OK, Json(stats::to_sls(&stats))).into_response()
+    stats_body(&stats, &query)
 }
 
 /// Build a `stats.v1` snapshot for one stream.
@@ -1704,7 +1733,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = call(
+        let (status, body) = call(
             &app,
             with_conn(Request::builder().uri(format!("/stats?key={key}"))),
         )
@@ -1714,6 +1743,27 @@ mod tests {
             StatusCode::OK,
             "the key-only form must work as well"
         );
+        // No flag: this server's own format, the one a new adapter would read.
+        assert!(body.contains("\"schema\":\"stats.v1\""), "{body}");
+
+        // Format selection: the OpenIRL shape has no `publishers` map, the SLS
+        // shape (the default) does. The stream is offline here, so OpenIRL
+        // answers the offline message instead of a publisher object.
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={key}&openirlstats"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("not streaming"), "{body}");
+        assert!(!body.contains("\"publishers\""), "{body}");
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={key}&slsstats"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("\"publishers\""), "{body}");
     }
 
     #[tokio::test]

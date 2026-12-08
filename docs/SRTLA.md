@@ -85,13 +85,12 @@ reports must not steer the receiver.
 
 | Limit | Default | Enforced as |
 |---|---|---|
-| Links per group | 16 | A REG2 beyond it gets REG_ERR. |
-| Groups | 4096 | A REG1 beyond it gets REG_ERR. |
-| Pending groups per IP | 4 | A REG1 beyond it gets REG_ERR. |
-| Registrations per IP per second | 4, burst 4 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). |
+| Links per group | 32 | A REG2 beyond it gets REG_ERR. |
+| Groups | 1024 | A REG1 beyond it gets REG_ERR. |
+| Pending groups per IP | 1 | A new REG1 replaces the pending group of that source. |
+| Registrations per IP per second | 8, burst 16 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). |
 | Link timeout | 10 s | Minimum 4 s; a lower value is rejected at startup. |
 | Group timeout | 10 s | Same. |
-| Datagram size | 1500 | Larger datagrams are counted and dropped. |
 
 ## Statistics
 
@@ -124,6 +123,6 @@ Two things the receiver cannot measure and does not pretend to:
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` | 2 tests: a two-link sender through the server, and a local process refused |
 
-The interop tests against BELABOX `srtla_send`, irlserver and CERALIVE are not
-written yet; they need those binaries in a container and are listed as D-3 in
-[`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md).
+The interop test against `irlserver/srtla_send` runs in CI
+(`scripts/interop-srtla-send.sh`). BELABOX `srtla_send` and CERALIVE are not
+covered yet; Moblin's sender is not a standalone binary and is not tested directly.
