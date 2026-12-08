@@ -193,8 +193,7 @@ jobs:
           # resolved checkout; it fails loudly if the line is gone. SPM may
           # leave the checkout read-only.
           chmod -R u+w build/SourcePackages/checkouts/VRMKit
-          python3 ../scripts/patch-moblin-vrmkit.py \
-            build/SourcePackages/checkouts/VRMKit/Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift
+          python3 ../scripts/patch-moblin-vrmkit.py build/SourcePackages/checkouts/VRMKit
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
