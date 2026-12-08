@@ -18,8 +18,9 @@
 #   app cannot be verified from the agent's machine.
 #
 # The app packages are not in this repository: they are third-party, closed
-# binaries that must not be redistributed. Two ways to provide them:
+# binaries that must not be redistributed. Three ways to provide them:
 # - put them on the runner (or a path it can read) and set IRL_APP_DIR, or
+# - set IRL_APPS_URL to a directory URL that serves the files, or
 # - host them as release assets in a private repository and set IRL_APPS_REPO
 #   plus the secret IRL_APPS_TOKEN (contents: read).
 #
@@ -61,6 +62,7 @@ jobs:
           APP_DIR: ${{ vars.IRL_APP_DIR }}
           APPS_REPO: ${{ vars.IRL_APPS_REPO }}
           APPS_TOKEN: ${{ secrets.IRL_APPS_TOKEN }}
+          APPS_URL: ${{ vars.IRL_APPS_URL }}
         run: |
           dir=${APP_DIR:-$HOME/irl-apps}
           src="$dir/${{ matrix.package }}"
@@ -71,8 +73,14 @@ jobs:
             GH_TOKEN="$APPS_TOKEN" gh release download \
               --repo "$APPS_REPO" --pattern "${{ matrix.package }}" --dir "$dir"
           fi
+          # Or a plain download URL: IRL_APPS_URL is the directory that holds
+          # the files, the package name is appended.
+          if [ ! -f "$src" ] && [ -n "$APPS_URL" ]; then
+            mkdir -p "$dir"
+            curl -fL --retry 3 -A "sls-srtla-ci" -o "$src" "$APPS_URL/${{ matrix.package }}"
+          fi
           if [ ! -f "$src" ]; then
-            echo "::warning::$src not found; set IRL_APP_DIR or IRL_APPS_REPO + IRL_APPS_TOKEN. Skipping."
+            echo "::warning::$src not found; set IRL_APP_DIR, IRL_APPS_URL or IRL_APPS_REPO + IRL_APPS_TOKEN. Skipping."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -170,6 +178,11 @@ jobs:
           # under version control. Without it the build fails (exit 65).
           cp User.template.xcconfig Config/User.xcconfig
           xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+          # The pinned VRMKit does not compile with the runner's Swift:
+          # Optional.map is ambiguous with SwiftUI's Gesture.map. Patch the
+          # resolved checkout; it fails loudly if the line is gone.
+          python3 ../scripts/patch-moblin-vrmkit.py \
+            build/SourcePackages/checkouts/VRMKit/Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
