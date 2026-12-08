@@ -187,7 +187,8 @@ jobs:
             build/SourcePackages/checkouts/VRMKit/Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
       - name: Boot a simulator
         run: |
           UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\([0-9A-F-]{36}\)' | grep -oE '[0-9A-F-]{36}')
@@ -294,7 +295,7 @@ jobs:
             if [ "${LIVE:-0}" = "1" ]; then
               echo "- Result: **published** to the SRTLA server."
             else
-              echo "- Result: **did not publish** (allowed to fail, see the job log and the artifact)."
+              echo "- Result: **did not publish** (see the job log and the artifact)."
             fi
             echo "- Artifact: \`moblin-appium\` (server and Appium logs)."
           } >> "$GITHUB_STEP_SUMMARY"
