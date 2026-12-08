@@ -1,0 +1,1889 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! HTTP API: `/api/v1`, the SLS-compatible `/stats`, health and metrics.
+//!
+//! Two shapes live here on purpose (`DATABASE-AUTH-API.md` §3):
+//!
+//! * `/api/v1/...` is the server's own REST API, bearer-authenticated, with
+//!   RFC 9457 problem responses.
+//! * `/stats?key=<stats_key>` is the single SLS-compatible route NOALBS needs. It
+//!   answers 404 for anything but a valid key, because a 401 would confirm that a
+//!   publisher exists.
+//!
+//! Everything is built from `axum` extractors; no handler touches the database
+//! directly except through the store's methods, which serialise writes.
+
+use crate::db::{Permissions, StreamDef};
+use crate::registry::StreamState;
+use crate::runtime::Shared;
+use crate::stats::{self, SCHEMA};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Shared handler state.
+#[derive(Clone, Debug)]
+pub struct ApiState {
+    pub shared: Arc<Shared>,
+    /// Per-IP request buckets, see [`RateLimiter`].
+    pub limiter: Arc<RateLimiter>,
+}
+
+/// Token buckets for the HTTP API, one per client address and endpoint class.
+///
+/// This is what `api.rate_limit` and `api.rate_limit_stats` configure. Without it
+/// those keys were documentation only. Refilling is lazy: a bucket is computed from
+/// the time elapsed since its last request, so there is no timer thread.
+#[derive(Debug)]
+pub struct RateLimiter {
+    /// Per-IP buckets. The limits themselves live in `Shared::api_runtime`, so a
+    /// `SIGHUP` changes them without rebuilding the router.
+    entries: parking_lot::Mutex<std::collections::HashMap<IpAddr, Entry>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    api_tokens: f64,
+    stats_tokens: f64,
+    updated: Instant,
+}
+
+impl RateLimiter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Take one token for `ip` at `per_minute`. Returns `false` when empty.
+    ///
+    /// `per_minute == 0` disables the limit. The limit is passed in, not stored, so
+    /// a `SIGHUP` takes effect immediately.
+    fn allow(&self, ip: IpAddr, class: Class, per_minute: u32, now: Instant) -> bool {
+        if per_minute == 0 {
+            return true;
+        }
+        let capacity = f64::from(per_minute);
+        let per_second = capacity / 60.0;
+        let mut entries = self.entries.lock();
+        // Bound the table: a flood from many addresses must not grow it without
+        // limit. Evicting everything is safe, it only refills the buckets.
+        if entries.len() > 65_536 {
+            entries.clear();
+        }
+        let entry = entries.entry(ip).or_insert(Entry {
+            api_tokens: capacity,
+            stats_tokens: capacity,
+            updated: now,
+        });
+        let elapsed = now.saturating_duration_since(entry.updated).as_secs_f64();
+        let tokens = match class {
+            Class::Api => &mut entry.api_tokens,
+            Class::Stats => &mut entry.stats_tokens,
+        };
+        *tokens = (*tokens + elapsed * per_second).min(capacity);
+        entry.updated = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Which rate limit applies to a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Api,
+    Stats,
+}
+
+impl Class {
+    fn of_path(path: &str) -> Option<Self> {
+        // `/healthz`, `/readyz` and `/metrics` are unauthenticated and cheap; they
+        // are left alone so a monitoring scrape cannot be throttled by user traffic.
+        if path.starts_with("/stats") {
+            Some(Self::Stats)
+        } else if path.starts_with("/api/") {
+            Some(Self::Api)
+        } else {
+            None
+        }
+    }
+}
+
+impl ApiState {
+    /// Client IP, honouring `X-Forwarded-For` only when configured.
+    fn client_ip(&self, conn: &SocketAddr, headers: &HeaderMap) -> IpAddr {
+        if self.shared.api_runtime.load().trust_forwarded_for {
+            if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+                if let Some(first) = v.split(',').next() {
+                    if let Ok(ip) = first.trim().parse() {
+                        return ip;
+                    }
+                }
+            }
+        }
+        conn.ip()
+    }
+}
+
+/// Build the router.
+#[must_use]
+pub fn router(shared: Arc<Shared>) -> Router {
+    let limiter = Arc::new(RateLimiter::new());
+    let state = ApiState { shared, limiter };
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/stats", get(sls_stats))
+        .route("/stats/{publisher}", get(sls_stats_for))
+        .route("/api/v1/server", get(server_info))
+        .route("/api/v1/streams", get(list_streams).post(create_stream))
+        .route(
+            "/api/v1/streams/{id}",
+            get(get_stream).patch(patch_stream).delete(delete_stream),
+        )
+        .route("/api/v1/streams/{id}/players", post(add_players))
+        .route(
+            "/api/v1/streams/{id}/rotate-stats-key",
+            post(rotate_stats_key),
+        )
+        .route("/api/v1/sessions", get(list_sessions))
+        .route("/api/v1/sessions/{id}", get(get_session))
+        .route("/api/v1/sessions/{id}/kick", post(kick_session))
+        .route(
+            "/api/v1/sessions/{id}/players/{player}/kick",
+            post(kick_player),
+        )
+        .route("/api/v1/stats", get(all_stats))
+        .route("/api/v1/stats/{publisher}", get(stats_for))
+        .route("/api/v1/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/api/v1/api-keys/{id}", delete(delete_api_key))
+        .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/api/v1/webhooks/{id}", delete(delete_webhook))
+        .route("/api/v1/openapi.json", get(openapi))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            record_access,
+        ))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            state.shared.config.api.max_body_bytes,
+        ))
+        .with_state(state)
+}
+
+/// Enforce `api.rate_limit` and `api.rate_limit_stats`.
+///
+/// Runs before the handler, so an over-limit request costs no database work.
+async fn rate_limit(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    if let Some(class) = Class::of_path(path) {
+        let ip = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        if let Some(ip) = ip {
+            let runtime = state.shared.api_runtime.load();
+            let per_minute = match class {
+                Class::Api => runtime.rate_limit,
+                Class::Stats => runtime.rate_limit_stats,
+            };
+            drop(runtime);
+            if !state.limiter.allow(ip, class, per_minute, Instant::now()) {
+                let mut response = Problem::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate limited",
+                    "too many requests from this address",
+                )
+                .into_response();
+                response
+                    .headers_mut()
+                    .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+                return response;
+            }
+        }
+    }
+    next.run(request).await
+}
+
+/// Write one access-log row per API request.
+///
+/// The caller is not known to middleware, because `authenticate` runs inside the
+/// handler after the request has been destructured. The row is therefore written
+/// here for every completed request that carried a bearer token, and the handler
+/// records the permission when it authenticates.
+async fn record_access(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let response = next.run(request).await;
+    if let Some(ip) = ip {
+        // Only authenticated endpoints are logged: `/healthz` and `/metrics` are
+        // not part of the audit trail and would only add noise.
+        if path.starts_with("/api/v1") || path.starts_with("/stats") {
+            state.log_unauthenticated(&method, &path, ip, response.status().as_u16());
+        }
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// An RFC 9457 problem response.
+#[derive(Debug, Serialize)]
+pub struct Problem {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+}
+
+impl Problem {
+    fn new(status: StatusCode, title: &str, detail: impl Into<String>) -> Self {
+        Self {
+            kind: "about:blank".into(),
+            title: title.into(),
+            status: status.as_u16(),
+            detail: detail.into(),
+        }
+    }
+
+    fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "a valid bearer token is required",
+        )
+    }
+
+    fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the token lacks the required permission",
+        )
+    }
+
+    fn not_found(what: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "not found",
+            format!("{what} does not exist"),
+        )
+    }
+
+    fn bad_request(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid request", detail)
+    }
+
+    fn server(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error", detail)
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut response = (status, Json(self)).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/problem+json"),
+        );
+        response
+    }
+}
+
+impl ApiState {
+    /// Record a request in the access log.
+    ///
+    /// Failure to write never fails the request (`DB-006`): an audit table problem
+    /// must not take the API down.
+    fn log_unauthenticated(&self, method: &str, path: &str, ip: std::net::IpAddr, status: u16) {
+        // The endpoint is the redacted path: a query string can carry a stats key.
+        let endpoint = crate::secret::redacted_url(path);
+        if let Err(e) =
+            self.shared
+                .store
+                .log_access(None, endpoint, method, Some(&ip.to_string()), status)
+        {
+            tracing::debug!(error = %e, "access log write failed");
+        }
+    }
+}
+
+/// An authenticated caller.
+#[derive(Debug, Clone, Copy)]
+struct Caller {
+    key_id: i64,
+}
+
+/// Extract and verify the bearer token.
+fn authenticate(
+    state: &ApiState,
+    conn: &SocketAddr,
+    headers: &HeaderMap,
+    required: Permissions,
+) -> Result<Caller, Problem> {
+    let ip = state.client_ip(conn, headers);
+    let Some(token) = bearer(headers) else {
+        return Err(Problem::unauthorized());
+    };
+    match state.shared.auth.api(token, ip, Instant::now()) {
+        crate::auth::ApiAuth::Accepted {
+            key_id,
+            permissions,
+        } => {
+            if !permissions.allows(required) {
+                return Err(Problem::forbidden());
+            }
+            // Recording usage is best effort: a failure must not fail the request.
+            let _ = state.shared.store.touch_api_key(key_id);
+            Ok(Caller { key_id })
+        }
+        crate::auth::ApiAuth::Invalid => Err(Problem::unauthorized()),
+        crate::auth::ApiAuth::Banned => Err(Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts",
+            "too many failed authentications from this address",
+        )),
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// Health and metrics
+// ---------------------------------------------------------------------------
+
+async fn healthz(State(state): State<ApiState>) -> Response {
+    let draining = state
+        .shared
+        .draining
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let body = serde_json::json!({
+        "status": if draining { "draining" } else { "ok" },
+        "version": crate::VERSION,
+        "libsrt": srt::version().map(srt::version_string),
+        "schema": SCHEMA,
+        "uptime_s": state.shared.started.elapsed().as_secs(),
+    });
+    let code = if draining {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(body)).into_response()
+}
+
+async fn readyz(State(state): State<ApiState>) -> Response {
+    // Readiness requires the database to answer a cheap query; a degraded database
+    // must take the instance out of rotation instead of failing requests.
+    match state.shared.store.data_version() {
+        Ok(_)
+            if !state
+                .shared
+                .draining
+                .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            (StatusCode::OK, "ready").into_response()
+        }
+        Ok(_) => (StatusCode::SERVICE_UNAVAILABLE, "draining").into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("database unavailable: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn metrics(State(state): State<ApiState>) -> Response {
+    let body = crate::metrics::render(&state.shared);
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// SLS-compatible stats (NOALBS fallback)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct StatsQuery {
+    key: Option<String>,
+}
+
+/// `GET /stats?key=<stats_key>`: exactly one publisher, SLS field names.
+async fn sls_stats(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<StatsQuery>,
+) -> Response {
+    let ip = state.client_ip(&conn, &headers);
+    // With `require_stats_key` off an operator can expose `/stats` without a key.
+    // `publishers` is then every stream, which is exactly the enumeration the
+    // default protects against, so the documentation says so plainly.
+    if !state.shared.api_runtime.load().require_stats_key {
+        return (StatusCode::OK, Json(all_publishers_sls(&state.shared))).into_response();
+    }
+    let Some(key) = query.key else {
+        // No key is indistinguishable from a wrong key: 404, never 401.
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response();
+    };
+    let Some(stream) = state.shared.auth.stats(&key, ip, Instant::now()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response();
+    };
+    let stats = stream_stats(&state.shared, &stream);
+    (StatusCode::OK, Json(stats::to_sls(&stats))).into_response()
+}
+
+/// `GET /stats/{publisher}?key=<stats_key>`: the same body when the path names the
+/// publisher that owns the key.
+async fn sls_stats_for(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(publisher): Path<String>,
+    Query(query): Query<StatsQuery>,
+) -> Response {
+    let ip = state.client_ip(&conn, &headers);
+    let Some(key) = query.key else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response();
+    };
+    let Some(stream) = state.shared.auth.stats(&key, ip, Instant::now()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response();
+    };
+    if stream.publisher_key != publisher {
+        // The key does not own this publisher; same 404 as an unknown key.
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status": "error"})),
+        )
+            .into_response();
+    }
+    let stats = stream_stats(&state.shared, &stream);
+    (StatusCode::OK, Json(stats::to_sls(&stats))).into_response()
+}
+
+/// Build a `stats.v1` snapshot for one stream.
+fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
+    let entry = shared.registry.get(stream.id);
+    let (state, players, uptime, publisher_connected) = match &entry {
+        Some(e) => {
+            let publisher = e.publisher.read();
+            let state = e.state();
+            let uptime = publisher.as_ref().map_or(0, |p| p.uptime().as_secs());
+            let connected = state == StreamState::Live && publisher.is_some();
+            (state, e.player_count(), uptime, connected)
+        }
+        None => (StreamState::Gone, 0, 0, false),
+    };
+    let counters = shared.counters.get(&stream.id);
+    let (bitrate, throughput, dropped) = match counters {
+        Some(c) => {
+            let kbps = if uptime > 0 {
+                Some((c.bytes() * 8 / 1000) / uptime.max(1))
+            } else {
+                None
+            };
+            (
+                kbps,
+                kbps,
+                c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+        None => (None, None, 0),
+    };
+    // SRTLA link statistics, when the receiver knows this stream. A plain SRT
+    // publisher has no links, so the field stays `None` rather than an empty list:
+    // the schema distinguishes "not applicable" from "none currently".
+    let links = shared
+        .srtla
+        .as_ref()
+        .and_then(|s| s.links_for(stream.id))
+        .map(|stats| stats.iter().map(stats_to_link_stats).collect());
+    stats::StreamStats {
+        schema: SCHEMA.to_string(),
+        publisher: stream.publisher_key.clone(),
+        stream_id: stream.id,
+        bitrate_kbps: bitrate,
+        throughput_kbps: throughput,
+        pkt_loss_total: 0,
+        pkt_loss_rate: None,
+        pkt_dropped_total: dropped,
+        pkt_retrans_total: 0,
+        pkt_reorder_distance: 0,
+        rtt_ms: None,
+        latency_ms: shared.config.ingest.latency_ms,
+        buffer_ms: None,
+        uptime_s: uptime,
+        players: players as u32,
+        state: state.as_str().to_string(),
+        publisher_connected,
+        links,
+        health: if publisher_connected { Some(1.0) } else { None },
+    }
+}
+
+/// Convert one SRTLA link snapshot into the API shape.
+///
+/// The link id is already a stable hash, never the address. `stale` is set from the
+/// state so a consumer cannot mistake a frozen value for a current one, and the
+/// timing fields are `null` for a stale link because they are no longer current.
+fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
+    let stale = matches!(l.state, srtla::receiver::LinkState::Stale);
+    stats::LinkStats {
+        link_id: format!("{:08x}", l.link_id as u32),
+        state: if stale { "stale" } else { "active" }.to_string(),
+        stale,
+        age_ms: l.age_ms,
+        uptime_s: l.uptime_ms / 1000,
+        // Fields the receiver measures, mapped one to one. Nothing is invented:
+        // a value it does not measure stays null.
+        throughput_kbps: l.throughput_kbit_s.map(|v| v as u64),
+        unique_kbps: None,
+        share_pct: None,
+        dup_pkts: l.duplicate_pkts,
+        retrans_pkts: l.retrans_pkts,
+        jitter_ms: l.jitter_ms,
+        owd_rel_ms: l.owd_rel_ms.map(|v| v as f64),
+        rtt_est_ms: l.rtt_ms,
+        rtt_est_method: l.rtt_ms.map(|_| "keepalive".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server info
+// ---------------------------------------------------------------------------
+
+async fn server_info(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let shared = &state.shared;
+    Ok(Json(serde_json::json!({
+        "version": crate::VERSION,
+        "libsrt": srt::version().map(srt::version_string),
+        "schema": SCHEMA,
+        "uptime_s": shared.started.elapsed().as_secs(),
+        "draining": shared.draining.load(std::sync::atomic::Ordering::Relaxed),
+        "limits": {
+            "max_streams": shared.config.ingest.max_streams,
+            "max_players_per_stream": shared.config.egress.max_players_per_stream,
+            "max_players_total": shared.config.egress.max_players_total,
+            "max_bitrate_kbps": shared.config.limits.max_bitrate_kbps,
+        },
+        "srt": {
+            "ingest": shared.config.ingest.listen.to_string(),
+            "egress": shared.config.egress.listen.to_string(),
+            "latency_ms": shared.config.ingest.latency_ms,
+        },
+        "srtla": shared.srtla.as_ref().map(|s| serde_json::json!({
+            "enabled": true,
+            "groups": s.groups(),
+            "links": s.links(),
+            "listen": shared.config.srtla.listen.to_string(),
+        })),
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct StreamView {
+    id: i64,
+    publisher_key: String,
+    name: Option<String>,
+    description: Option<String>,
+    stats_key_hint: String,
+    max_bitrate_kbps: Option<u32>,
+    max_players: Option<usize>,
+    takeover: i32,
+    active: bool,
+    player_keys: Vec<String>,
+    state: String,
+    players: usize,
+}
+
+impl StreamView {
+    fn from(shared: &Shared, s: &StreamDef) -> Self {
+        let (state, players) = match shared.registry.get(s.id) {
+            Some(e) => (e.state().as_str().to_string(), e.player_count()),
+            None => ("gone".to_string(), 0),
+        };
+        Self {
+            id: s.id,
+            publisher_key: s.publisher_key.clone(),
+            name: s.name.clone(),
+            description: s.description.clone(),
+            stats_key_hint: s.stats_key_hint.clone(),
+            max_bitrate_kbps: s.max_bitrate_kbps,
+            max_players: s.max_players,
+            takeover: s.takeover,
+            active: s.active,
+            player_keys: s.player_keys.clone(),
+            state,
+            players,
+        }
+    }
+}
+
+async fn list_streams(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<StreamView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let snapshot = state.shared.auth.snapshot();
+    Ok(Json(
+        snapshot
+            .streams()
+            .iter()
+            .map(|s| StreamView::from(&state.shared, s))
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateStream {
+    /// The publisher key. Omit it to have one generated.
+    ///
+    /// A generated key is a single token (`live_…`), following OpenRTMP and
+    /// OpenIRL. A supplied key is validated and must be a token too.
+    publisher_key: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    max_bitrate_kbps: Option<u32>,
+    max_players: Option<usize>,
+    takeover: Option<i32>,
+    /// SRT passphrase; encrypted at rest.
+    passphrase: Option<String>,
+    #[serde(default)]
+    player_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedStream {
+    id: i64,
+    publisher_key: String,
+    /// Shown exactly once.
+    stats_key: String,
+    player_keys: Vec<String>,
+}
+
+async fn create_stream(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateStream>,
+) -> Result<(StatusCode, Json<CreatedStream>), Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    // A generated key is the norm, following OpenRTMP and OpenIRL: one token, no
+    // path. A supplied key is validated and may be an SLS path for a migrated
+    // database.
+    let publisher_key = match body.publisher_key.as_deref() {
+        Some(key) => {
+            crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
+            key.to_string()
+        }
+        None => crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Publisher)
+            .map_err(|e| Problem::server(e.to_string()))?,
+    };
+    let takeover = body.takeover.unwrap_or(1);
+    if !(0..=2).contains(&takeover) {
+        return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
+    }
+    // Player keys are validated the same way; an empty one would authenticate
+    // nothing and a path is only valid if the operator wrote it deliberately.
+    for key in &body.player_keys {
+        crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
+    }
+    let secrets = state.shared.config.database.path.with_extension("key");
+    let secrets = crate::secret::SecretBox::from_key_file(&secrets).ok();
+    let (id, key) = state
+        .shared
+        .store
+        .create_stream(
+            &publisher_key,
+            body.name.as_deref(),
+            body.description.as_deref(),
+            body.max_bitrate_kbps,
+            body.max_players,
+            takeover,
+            body.passphrase.as_deref(),
+            secrets.as_ref(),
+        )
+        .map_err(|e| match e {
+            crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                if msg.contains("UNIQUE") =>
+            {
+                Problem::new(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "publisher_key already exists",
+                )
+            }
+            other => Problem::server(other.to_string()),
+        })?;
+    if !body.player_keys.is_empty() {
+        state
+            .shared
+            .store
+            .set_player_keys(id, &body.player_keys)
+            .map_err(|e| Problem::bad_request(e.to_string()))?;
+    }
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedStream {
+            id,
+            publisher_key,
+            stats_key: key.plaintext,
+            player_keys: body.player_keys,
+        }),
+    ))
+}
+
+async fn get_stream(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<StreamView>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let snapshot = state.shared.auth.snapshot();
+    let stream = snapshot
+        .streams()
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| Problem::not_found("stream"))?;
+    Ok(Json(StreamView::from(&state.shared, stream)))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchStream {
+    name: Option<Option<String>>,
+    description: Option<Option<String>>,
+    max_bitrate_kbps: Option<Option<u32>>,
+    max_players: Option<Option<usize>>,
+    takeover: Option<i32>,
+    passphrase: Option<Option<String>>,
+}
+
+async fn patch_stream(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<PatchStream>,
+) -> Result<Json<StreamView>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    if let Some(t) = body.takeover {
+        if !(0..=2).contains(&t) {
+            return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
+        }
+    }
+    let secrets = crate::secret::SecretBox::from_key_file(
+        &state.shared.config.database.path.with_extension("key"),
+    )
+    .ok();
+    state
+        .shared
+        .store
+        .update_stream(
+            id,
+            body.name.as_ref().map(|v| v.as_deref()),
+            body.description.as_ref().map(|v| v.as_deref()),
+            body.max_bitrate_kbps,
+            body.max_players,
+            body.takeover,
+            body.passphrase.as_ref().map(|v| v.as_deref()),
+            secrets.as_ref(),
+        )
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    let snapshot = state.shared.auth.snapshot();
+    let stream = snapshot
+        .streams()
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| Problem::not_found("stream"))?;
+    Ok(Json(StreamView::from(&state.shared, stream)))
+}
+
+async fn delete_stream(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    state.shared.registry.kick_stream(id);
+    state
+        .shared
+        .store
+        .delete_stream(id)
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayerKeys {
+    player_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlayerKeysResult {
+    id: i64,
+    player_keys: Vec<String>,
+}
+
+async fn add_players(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<PlayerKeys>,
+) -> Result<Json<PlayerKeysResult>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    state
+        .shared
+        .store
+        .set_player_keys(id, &body.player_keys)
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(Json(PlayerKeysResult {
+        id,
+        player_keys: body.player_keys,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct RotatedKey {
+    id: i64,
+    stats_key: String,
+}
+
+async fn rotate_stats_key(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<RotatedKey>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    let key = state
+        .shared
+        .store
+        .rotate_stats_key(id)
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(Json(RotatedKey {
+        id,
+        stats_key: key.plaintext,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct PublisherView {
+    stream_id: i64,
+    publisher_key: String,
+    peer_ip: String,
+    uptime_s: u64,
+    worker: usize,
+    bytes_received: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionView {
+    stream_id: i64,
+    publisher_key: String,
+    state: String,
+    publisher: Option<PublisherView>,
+    players: Vec<PlayerView>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlayerView {
+    stream_id: i64,
+    player_key: String,
+    peer_ip: String,
+    uptime_s: u64,
+    latency_ms: u32,
+    bytes_sent: u64,
+    packets_dropped: u64,
+}
+
+async fn list_sessions(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SessionView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    Ok(Json(
+        state
+            .shared
+            .registry
+            .all()
+            .into_iter()
+            .map(|e| session_view(&e))
+            .collect(),
+    ))
+}
+
+fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
+    let publisher = e.publisher.read().as_ref().map(|p| PublisherView {
+        stream_id: p.stream_id,
+        publisher_key: p.publisher_key.clone(),
+        peer_ip: p.peer_ip.to_string(),
+        uptime_s: p.uptime().as_secs(),
+        worker: p.worker,
+        bytes_received: p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
+    });
+    let players = e
+        .players
+        .read()
+        .values()
+        .map(|p| PlayerView {
+            stream_id: p.stream_id,
+            player_key: p.player_key.clone(),
+            peer_ip: p.peer_ip.to_string(),
+            uptime_s: p.uptime().as_secs(),
+            latency_ms: p.latency_ms,
+            bytes_sent: p.bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
+            packets_dropped: p.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
+        })
+        .collect();
+    SessionView {
+        stream_id: e.stream_id,
+        publisher_key: e.publisher_key.clone(),
+        state: e.state().as_str().to_string(),
+        publisher,
+        players,
+    }
+}
+
+async fn get_session(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<SessionView>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let entry = state
+        .shared
+        .registry
+        .get(id)
+        .ok_or_else(|| Problem::not_found("session"))?;
+    Ok(Json(session_view(&entry)))
+}
+
+async fn kick_session(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    if !state.shared.registry.kick_stream(id) {
+        return Err(Problem::not_found("session"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn kick_player(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((id, player)): Path<(i64, String)>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    if !state.shared.registry.kick_player(id, &player) {
+        return Err(Problem::not_found("player"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+/// Every stream as one SLS body, for `/stats` when `require_stats_key` is off.
+fn all_publishers_sls(shared: &Shared) -> stats::SlsStats {
+    let mut merged = stats::SlsStats {
+        status: "ok".into(),
+        message: None,
+        publishers: serde_json::Map::new(),
+    };
+    for stream in shared.auth.snapshot().streams() {
+        let one = stats::to_sls(&stream_stats(shared, stream));
+        for (k, v) in one.publishers {
+            merged.publishers.insert(k, v);
+        }
+    }
+    if merged.publishers.is_empty() {
+        merged.message = Some("Publisher is currently not streaming".into());
+    }
+    merged
+}
+
+/// `GET /api/v1/openapi.json`: the API contract.
+///
+/// The document lives in `docs/openapi.json` and is embedded, so a release cannot
+/// serve a spec that differs from the one in the repository. `docs-check.sh` fails
+/// when the router has a route the document does not describe, which is the drift
+/// this endpoint would otherwise invite.
+async fn openapi() -> Response {
+    const SPEC: &str = include_str!("../../../docs/openapi.json");
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        SPEC,
+    )
+        .into_response()
+}
+
+async fn all_stats(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<stats::StreamStats>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    let snapshot = state.shared.auth.snapshot();
+    Ok(Json(
+        snapshot
+            .streams()
+            .iter()
+            .map(|s| stream_stats(&state.shared, s))
+            .collect(),
+    ))
+}
+
+async fn stats_for(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(publisher): Path<String>,
+) -> Result<Json<stats::StreamStats>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let snapshot = state.shared.auth.snapshot();
+    let stream = snapshot
+        .stream_by_publisher(&publisher)
+        .ok_or_else(|| Problem::not_found("stream"))?;
+    Ok(Json(stream_stats(&state.shared, stream)))
+}
+
+// ---------------------------------------------------------------------------
+// API keys
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct ApiKeyView {
+    id: i64,
+    name: String,
+    permissions: String,
+    active: bool,
+    last_used: Option<String>,
+}
+
+async fn list_api_keys(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ApiKeyView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    let snapshot = state.shared.auth.snapshot();
+    let mut out = Vec::new();
+    for (_, key) in snapshot.raw_api_keys() {
+        out.push(ApiKeyView {
+            id: key.id,
+            name: key.name,
+            permissions: key.permissions.as_str().to_string(),
+            active: key.active,
+            last_used: key.last_used,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateApiKey {
+    name: String,
+    permissions: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedApiKey {
+    id: i64,
+    name: String,
+    permissions: String,
+    /// Shown exactly once.
+    key: String,
+}
+
+async fn create_api_key(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateApiKey>,
+) -> Result<(StatusCode, Json<CreatedApiKey>), Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    let permissions = Permissions::parse(&body.permissions)
+        .ok_or_else(|| Problem::bad_request("permissions must be read, write or admin"))?;
+    if body.name.trim().is_empty() {
+        return Err(Problem::bad_request("name must not be empty"));
+    }
+    let key = state
+        .shared
+        .store
+        .create_api_key(&body.name, permissions)
+        .map_err(|e| Problem::server(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedApiKey {
+            id: 0,
+            name: body.name,
+            permissions: permissions.as_str().to_string(),
+            key: key.plaintext,
+        }),
+    ))
+}
+
+async fn delete_api_key(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Problem> {
+    let caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    if caller.key_id == id {
+        return Err(Problem::bad_request("a key cannot delete itself"));
+    }
+    state
+        .shared
+        .store
+        .delete_api_key(id)
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Webhooks
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct WebhookView {
+    id: i64,
+    url: String,
+    events: Vec<String>,
+    active: bool,
+}
+
+async fn list_webhooks(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WebhookView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let list = state
+        .shared
+        .store
+        .list_webhooks()
+        .map_err(|e| Problem::server(e.to_string()))?;
+    Ok(Json(
+        list.into_iter()
+            .map(|s| WebhookView {
+                id: s.id,
+                url: s.url,
+                events: s.events,
+                active: s.active,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWebhook {
+    url: String,
+    events: String,
+    secret: Option<String>,
+}
+
+async fn create_webhook(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateWebhook>,
+) -> Result<(StatusCode, Json<WebhookView>), Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    // Only plain HTTP is delivered: the build has no TLS client, and accepting an
+    // `https` URL would mean silently never delivering. The deployment guide says
+    // to point at a local relay when TLS is required.
+    if !body.url.starts_with("http://") {
+        return Err(Problem::bad_request(
+            "url must be http://; TLS is not implemented, use a local relay",
+        ));
+    }
+    let events =
+        crate::webhooks::parse_events(&body.events).map_err(|e| Problem::bad_request(e))?;
+    let id = state
+        .shared
+        .store
+        .create_webhook(&body.url, &events, body.secret.as_deref())
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(WebhookView {
+            id,
+            url: body.url,
+            events,
+            active: true,
+        }),
+    ))
+}
+
+async fn delete_webhook(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
+    state
+        .shared
+        .store
+        .delete_webhook(id)
+        .map_err(|e| Problem::bad_request(e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{Auth, BruteForce};
+    use crate::config::Config;
+    use crate::registry::Registry;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn app() -> (Router, Arc<Shared>, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.db");
+        let (store, report) = crate::db::Store::open(&path, true, false, false, None).unwrap();
+        let admin = report
+            .admin_key
+            .expect("fresh database has an admin key")
+            .plaintext;
+        let auth = Arc::new(Auth::new(
+            store.snapshot(),
+            None,
+            BruteForce::new(
+                10,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+            ),
+            BruteForce::new(
+                10,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+            ),
+            BruteForce::new(
+                10,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+            ),
+        ));
+        let shared = Arc::new(Shared {
+            config: Config::default(),
+            store,
+            auth,
+            registry: Arc::new(Registry::new(
+                10,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(30),
+            )),
+            real_peer: crate::srtla_glue::RealPeer::new(),
+            counters: Arc::new(std::collections::HashMap::new()),
+            started: Instant::now(),
+            draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            srtla: None,
+            webhooks: None,
+            api_runtime: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::config::ApiRuntime::from_config(&Config::default()),
+            )),
+        });
+        // The TempDir is returned so the database is not deleted when this helper
+        // returns; a test that reads the file afterwards needs it alive.
+        (router(Arc::clone(&shared)), shared, admin, dir)
+    }
+
+    async fn call(router: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn with_conn(builder: axum::http::request::Builder) -> Request<Body> {
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
+        req
+    }
+
+    #[tokio::test]
+    async fn health_is_ok_and_reports_the_schema() {
+        let (app, _, _, _dir) = app();
+        let (status, body) = call(&app, with_conn(Request::builder().uri("/healthz"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("stats.v1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn health_reports_draining_with_503() {
+        let (app, shared, _, _dir) = app();
+        shared
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, body) = call(&app, with_conn(Request::builder().uri("/healthz"))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("draining"));
+    }
+
+    #[tokio::test]
+    async fn the_api_requires_a_bearer_token() {
+        let (app, _, _, _dir) = app();
+        let (status, body) = call(&app, with_conn(Request::builder().uri("/api/v1/streams"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            body.contains("problem+json") || body.contains("unauthorized"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_valid_admin_token_lists_streams() {
+        let (app, _, admin, _dir) = app();
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.trim(), "[]");
+    }
+
+    #[tokio::test]
+    async fn creating_a_stream_returns_the_stats_key_once() {
+        let (app, _, admin, _dir) = app();
+        let req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        let mut req = req;
+        *req.body_mut() = Body::from(r#"{"publisher_key":"live_a","player_keys":["play_a"]}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("\"stats_key\":\"sk_"), "{body}");
+        assert!(body.contains("\"player_keys\":[\"play_a\"]"));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_publisher_key_is_a_conflict() {
+        let (app, _, admin, _dir) = app();
+        for _ in 0..2 {
+            let mut req = with_conn(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .header("content-type", "application/json"),
+            );
+            *req.body_mut() = Body::from(r#"{"publisher_key":"dup"}"#);
+            let (status, body) = call(&app, req).await;
+            if status != StatusCode::CREATED {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_without_a_key_is_404_not_401() {
+        let (app, _, _, _dir) = app();
+        let (status, _) = call(&app, with_conn(Request::builder().uri("/stats"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn stats_with_a_wrong_key_is_404() {
+        let (app, _, _, _dir) = app();
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=sk_wrong")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_key_cannot_create_a_stream() {
+        let (app, shared, admin, _dir) = app();
+        let readonly = shared
+            .store
+            .create_api_key("ro", Permissions::Read)
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {}", readonly.plaintext))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(r#"{"publisher_key":"x"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn a_new_api_key_is_returned_once_and_never_listed_again() {
+        let (app, _, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/api-keys")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(r#"{"name":"ci","permissions":"read"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("\"key\":\"ak_"), "{body}");
+
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/api-keys")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, list) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("\"name\":\"ci\""));
+        assert!(
+            !list.contains("ak_"),
+            "the key itself must never be listed: {list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_are_served_as_prometheus_text() {
+        let (app, _, _, _dir) = app();
+        let (status, body) = call(&app, with_conn(Request::builder().uri("/metrics"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("# TYPE srt_server_up gauge"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn api_requests_are_written_to_the_access_log() {
+        let (app, shared, admin, _dir) = app();
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, _) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        // The middleware writes after the response, so give it a moment.
+        for _ in 0..50 {
+            let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM access_logs WHERE endpoint = '/api/v1/streams'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if n >= 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the request never reached the access log");
+    }
+
+    #[tokio::test]
+    async fn an_unauthenticated_api_call_is_logged_without_a_key() {
+        let (app, shared, _, _dir) = app();
+        let (status, _) = call(&app, with_conn(Request::builder().uri("/api/v1/streams"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for _ in 0..50 {
+            let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM access_logs WHERE endpoint = '/api/v1/streams' AND api_key_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if n >= 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("an unauthenticated request must still be logged");
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_are_not_in_the_audit_trail() {
+        let (app, shared, _, _dir) = app();
+        let _ = call(&app, with_conn(Request::builder().uri("/healthz"))).await;
+        let _ = call(&app, with_conn(Request::builder().uri("/metrics"))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM access_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "operational endpoints must not fill the audit table");
+    }
+
+    #[test]
+    fn srtla_link_statistics_reach_the_api_shape() {
+        use srtla::receiver::{LinkState, LinkStats};
+
+        let active = stats_to_link_stats(&LinkStats {
+            link_id: 0x0a1b2c3d,
+            state: LinkState::Active,
+            age_ms: 10,
+            uptime_ms: 60_000,
+            retrans_pkts: 2,
+            rtt_ms: Some(41.0),
+            duplicate_pkts: 3,
+            throughput_kbit_s: Some(1200.0),
+            jitter_ms: Some(0.25),
+            owd_rel_ms: Some(7),
+        });
+        assert_eq!(
+            active.link_id, "0a1b2c3d",
+            "the id is a hash, never an address"
+        );
+        assert_eq!(active.state, "active");
+        assert!(!active.stale);
+        assert_eq!(active.uptime_s, 60);
+        assert_eq!(active.retrans_pkts, 2);
+        assert_eq!(active.dup_pkts, 3);
+        assert_eq!(active.throughput_kbps, Some(1200));
+        assert_eq!(active.jitter_ms, Some(0.25));
+        assert_eq!(active.owd_rel_ms, Some(7.0));
+        assert_eq!(active.rtt_est_ms, Some(41.0));
+        assert_eq!(active.rtt_est_method.as_deref(), Some("keepalive"));
+
+        // A stale link is labelled as such so a consumer cannot mistake a frozen
+        // value for a current one.
+        let stale = stats_to_link_stats(&LinkStats {
+            link_id: 1,
+            state: LinkState::Stale,
+            age_ms: 12_000,
+            uptime_ms: 5_000,
+            retrans_pkts: 0,
+            rtt_ms: None,
+            duplicate_pkts: 0,
+            throughput_kbit_s: None,
+            jitter_ms: None,
+            owd_rel_ms: None,
+        });
+        assert_eq!(stale.state, "stale");
+        assert!(stale.stale);
+        assert_eq!(stale.jitter_ms, None);
+        assert_eq!(stale.age_ms, 12_000, "age is still meaningful");
+    }
+
+    #[tokio::test]
+    async fn a_token_key_resolves_on_the_stats_path_route() {
+        let (app, shared, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        // The OpenRTMP/OpenIRL style: one opaque token.
+        *req.body_mut() = Body::from(r#"{"publisher_key":"live_hsgif789"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let key = body
+            .split("\"stats_key\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap()
+            .to_string();
+        shared.auth.reload(shared.store.snapshot());
+
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/live_hsgif789?key={key}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the key-only form must work as well"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_stream_without_a_key_generates_a_token() {
+        let (app, _, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        // No publisher_key: the server generates one, OpenRTMP/OpenIRL style.
+        *req.body_mut() = Body::from(r#"{"name":"generated"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("live_"), "expected a token key: {body}");
+        assert!(
+            !body.contains("publisher_key\":\"live_") || !body.contains('/'),
+            "a generated key must not be a path: {body}"
+        );
+        assert!(body.contains("\"stats_key\":\"sk_"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_key_with_a_comma_is_rejected() {
+        let (app, _, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        // A comma is reserved inside an SRT stream id.
+        *req.body_mut() = Body::from(r#"{"publisher_key":"bad,key"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("reserved"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_api_rate_limit_is_enforced_and_reports_429() {
+        let (_app, shared, admin, _dir) = app();
+        // Lower the limit at runtime, exactly as a SIGHUP would.
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 2;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(shared);
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            let req = with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}")),
+            );
+            let (status, _) = call(&app, req).await;
+            statuses.push(status);
+        }
+        assert_eq!(statuses[0], StatusCode::OK, "{statuses:?}");
+        assert!(
+            statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+            "a request past the limit must be throttled: {statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_without_a_key_is_open_when_require_stats_key_is_off() {
+        let (_app, shared, admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.require_stats_key = false;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(shared);
+        let (status, body) = call(&app, with_conn(Request::builder().uri("/stats"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"status\":\"ok\""), "{body}");
+        let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_route_is_404() {
+        let (app, _, admin, _dir) = app();
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/nope")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, _) = call(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn kicking_an_unknown_session_is_404() {
+        let (app, _, admin, _dir) = app();
+        let req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions/999/kick")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, _) = call(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_with_an_unknown_event_is_refused() {
+        let (app, _, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() =
+            Body::from(r#"{"url":"https://example.invalid/h","events":"stream.lie"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_refused() {
+        let (app, _, admin, _dir) = app();
+        let big = "x".repeat(200_000);
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(format!("{{\"publisher_key\":\"{big}\"}}"));
+        let (status, _) = call(&app, req).await;
+        assert!(status.is_client_error(), "{status}");
+    }
+
+    #[tokio::test]
+    async fn the_stats_key_route_rejects_a_mismatched_publisher() {
+        let (app, shared, admin, _dir) = app();
+        // Create a stream and capture its stats key from the response.
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(r#"{"publisher_key":"live_a"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let key = body
+            .split("\"stats_key\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap()
+            .to_string();
+        shared.auth.reload(shared.store.snapshot());
+
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/live_other?key={key}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

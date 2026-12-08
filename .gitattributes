@@ -1,0 +1,16 @@
+# Shell scripts must stay LF even with core.autocrlf=true (Windows checkouts),
+# otherwise bash fails with "syntax error near unexpected token `$'do\r''".
+*.sh text eol=lf
+
+# Rust, TOML, YAML, JSON and Markdown: normalise on checkout, store LF.
+*.rs   text eol=lf
+*.toml text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+
+# Binary fixtures and captures.
+*.pcap  binary
+*.pcapng binary
+*.db    binary

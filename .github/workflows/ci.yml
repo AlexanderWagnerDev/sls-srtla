@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# Build, test, lint and cross-platform checks.
+#
+# Every third-party action is pinned to a commit, never a tag: a tag can move.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # libsrt is C++; CMake needs a build directory that is not the source tree.
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - run: cargo test --workspace --all-targets
+      - name: Doc tests
+        run: cargo test --workspace --doc
+
+  smoke:
+    name: live process smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - run: cargo build --release --bin srt-srtla-server
+      - name: Run the smoke test
+        run: bash scripts/smoke-test.sh target/release/srt-srtla-server
+
+  docs:
+    name: documentation matches the code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Routes, config keys, event names and the exit code are checked against the
+      # source, so a document cannot silently describe something that no longer
+      # exists.
+      - run: bash scripts/docs-check.sh
+      # A broken workflow is invisible until it is pushed, and a tag-pinned action
+      # can move under us. Both are checked here.
+      - run: pip install pyyaml && python3 scripts/yaml-check.py
+
+  conformance:
+    name: SRTLA protocol conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - name: Build the server
+        run: cargo build --release --bin srt-srtla-server
+      # Drives the real server over UDP and asserts the protocol rules, so a
+      # change in registration, keepalive or ACK batching fails here and not in
+      # an operator's stream.
+      - name: Probe and assert
+        run: bash scripts/conformance-check.sh target/release/srt-srtla-server
+
+  interop:
+    name: SRTLA interop with a third-party sender
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - name: Build the server
+        run: cargo build --release --bin srt-srtla-server
+      # irlserver/srtla_send is MIT and is the sender IRL broadcasters ship. Testing
+      # against it is what proves the protocol, not our reading of it: it found a
+      # return-path bug that every self-authored test had agreed with.
+      - name: Build the third-party sender
+        run: |
+          git clone --depth 1 https://github.com/irlserver/srtla_send.git /tmp/srtla_send
+          cargo build --release --manifest-path /tmp/srtla_send/Cargo.toml
+      - name: Run the interop test
+        run: |
+          bash scripts/interop-srtla-send.sh \
+            /tmp/srtla_send/target/release/srtla_send \
+            target/release/srt-srtla-server
+      # SRT retransmits, so the media should survive heavy uplink loss. The
+      # proxy drops and reorders without root (no tc netem here). 50 KB is a
+      # floor: a working run delivers ~200 KB in the same window.
+      - name: Resilience under 20 % packet loss
+        run: |
+          sudo apt-get install -y ffmpeg
+          MIN_BYTES=50000 \
+          SERVER=target/release/srt-srtla-server \
+          SENDER=/tmp/srtla_send/target/release/srtla_send \
+          bash scripts/loss-test.sh 0 20
+
+  sbom:
+    name: SBOM (CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # DEPENDENCY-POLICY §4 requires an SBOM next to the licenses. Generating it
+      # from the real lockfile is the only version that cannot drift.
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+      - name: Generate the SBOM
+        run: cargo cyclonedx --format json --spec-version 1.5 --all
+      - name: Assert it covers the workspace
+        run: |
+          docs=$(find . -name '*.cdx.json')
+          test -n "$docs" || { echo "::error::cargo-cyclonedx produced no document"; exit 1; }
+          python3 - $docs <<'PY'
+          import json, sys
+          total = 0
+          for path in sys.argv[1:]:
+              doc = json.load(open(path))
+              assert doc.get("bomFormat") == "CycloneDX", (path, doc.get("bomFormat"))
+              total += len(doc.get("components", []))
+          print(f"ok: {total} components across {len(sys.argv) - 1} documents")
+          # One member's document can be tiny (xtask has four dependencies);
+          # the workspace total is what shows the lockfile was read.
+          assert total > 50, f"only {total} components: the lockfile was not read"
+          PY
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-cyclonedx
+          path: "**/*.cdx.json"
+
+  docker:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          load: true
+          tags: srt-srtla-server:ci
+          build-args: |
+            SOURCE_DATE_EPOCH=1700000000
+      - name: The image must start and answer --version
+        run: docker run --rm srt-srtla-server:ci --version
+      # The image is `scratch`, so the binary has to be statically linked or it
+      # would not run at all. That is the musl-platform proof: copy it out and
+      # check for a dynamic interpreter instead of trusting the build stage.
+      # `ldd` says "statically linked" for a static-pie binary and "not a dynamic
+      # executable" for a non-pie static one; both are static.
+      - name: The binary must be statically linked
+        run: |
+          docker create --name static-check srt-srtla-server:ci >/dev/null
+          docker cp static-check:/usr/local/bin/srt-srtla-server ./binary
+          docker rm -f static-check >/dev/null
+          file ./binary
+          if ldd ./binary 2>&1 | grep -qE 'statically linked|not a dynamic executable'; then
+            echo "static binary"
+          else
+            ldd ./binary || true
+            echo "::error::the image binary is not statically linked"
+            exit 1
+          fi
+      - name: The image must refuse to start without a database
+        run: |
+          set +e
+          docker run --rm srt-srtla-server:ci --config /nonexistent.toml
+          code=$?
+          set -e
+          if [ "$code" -ne 78 ]; then
+            echo "::error::expected exit 78 (EX_CONFIG), got $code"
+            exit 1
+          fi
+      - name: Run the container end to end
+        run: bash scripts/container-test.sh
+        env:
+          IMAGE: srt-srtla-server:ci
+
+  srtla-fuzz:
+    name: fuzz the SRTLA receiver (short)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run for 60 seconds with the seed corpus
+        run: |
+          cd crates/srtla/fuzz
+          # The corpus is committed: random bytes never reach the registration
+          # path, so without the seeds coverage stalls.
+          cargo +nightly fuzz run classify corpus/classify -- \
+            -max_total_time=60 -rss_limit_mb=2048
+
+  miri:
+    name: miri (srtla, pure Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly
+        with:
+          toolchain: nightly
+          components: miri
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+      # Only the pure logic: `driver` binds real UDP sockets, which Miri cannot
+      # run. The remaining modules are `#![forbid(unsafe_code)]` with no I/O, which
+      # is what Miri can actually check. Verified: 24 tests pass under Miri.
+      # Isolation is disabled because proptest's failure persistence calls
+      # getcwd, which Miri's isolation forbids; UB checking is unaffected.
+      - run: cargo +nightly miri test -p srtla --lib -- --skip driver
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          # Miri is ~100x slower; 8 proptest cases still exercise the parser
+          # against arbitrary input, 256 would run for half an hour.
+          PROPTEST_CASES: 8

@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+[workspace]
+resolver = "3"
+members = [
+    "crates/srt-sys",
+    "crates/srt",
+    "crates/srtla",
+    "crates/server",
+]
+# The fuzz crate is built by cargo-fuzz with a nightly toolchain and is not part
+# of the normal workspace build.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Alexander Wagner"]
+repository = "https://github.com/AlexanderWagnerDev/srt-srtla-server"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+non_ascii_idents = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# Style choices that are actively wrong for a hot media path or for FFI code.
+cast_lossless = "allow"
+field_reassign_with_default = "allow"
+unnecessary_closure = "allow"
+redundant_closure = "allow"
+unnecessary_closure_for_method_calls = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+# Pedantic lints that force noise without changing behaviour. Each is a style
+# preference, not a defect: `#[must_use]` on an `Option` adds no safety, a
+# derived `Default` equals a hand-written one, and byte grouping is cosmetic.
+must_use_unit = "allow"
+double_must_use = "allow"
+derivable_impls = "allow"
+unusual_byte_groupings = "allow"
+large_enum_variant = "allow"
+single_match = "allow"
+vec_box = "allow"
+uninlined_format_args = "allow"
+doc_markdown = "allow"
+items_after_statements = "allow"
+ignored_unit_patterns = "allow"
+return_self_not_must_use = "allow"
+manual_let_else = "allow"
+needless_pass_by_value = "allow"
+let_unit_value = "allow"
+redundant_async_block = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+
+[profile.release-debug]
+inherits = "release"
+strip = "none"
+debug = 2
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"
+strip = "none"
+debug = 1
+
+[workspace.dependencies]
+srt-sys = { path = "crates/srt-sys" }
+srt = { path = "crates/srt" }
+srtla = { path = "crates/srtla" }
+
+
+bytes = "1.10"
+thiserror = "2.0"
+tracing = "0.1"
+libc = "0.2"

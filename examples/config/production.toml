@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# Minimal production configuration. Every value shown is the default unless noted;
+# the defaults are safe, so a shortened file is valid too.
+#
+# Enforcement: `--check` validates this file and the database, then exits 78 on
+# error. There is no fallback path.
+
+[ingest]
+# SRT publisher listener. 4001 matches an SLS deployment.
+listen = "0.0.0.0:4001"
+backlog = 128
+# Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks.
+latency_ms = 2000
+peer_latency_ms = 200
+# SRTO_LOSSMAXTTL: reordered packets tolerated before SRT sends a NAK.
+# BELABOX calls 10..50 a reasonable start; lower values bias traffic to the
+# fastest link, higher values retransmit later.
+loss_max_ttl = 30
+payload_size = 1316
+# Sizes the receive buffers. Set to your highest expected stream bitrate.
+max_bitrate_kbps = 20000
+# Refuse unencrypted publishers. Turn this on only after every stream has a
+# passphrase, otherwise existing senders stop working.
+allow_unencrypted = true
+max_streams = 256
+
+[egress]
+listen = "0.0.0.0:4000"
+backlog = 128
+latency_ms = 2000
+min_latency_ms = 120
+max_latency_ms = 8000
+max_players_per_stream = 16
+max_players_total = 1024
+slow_player_drop_ratio = 5.0
+slow_player_window = "10s"
+
+[srtla]
+enabled = true
+# SRTLA rides UDP on port 5000, the same port an SLS deployment uses.
+listen = "0.0.0.0:5000"
+log_links = false
+
+[srtla.receiver]
+max_links_per_group = 16
+max_groups = 4096
+max_pending_per_ip = 4
+# Never below 4 s: TMO-01 in the protocol spec.
+link_timeout = "10s"
+group_timeout = "10s"
+max_datagram = 1500
+reg_burst = 4
+reg_per_sec = 4
+max_rate_sources = 8192
+ack_batch = 10
+track_duplicates = true
+
+[api]
+# Loopback by default: expose it through a reverse proxy, not directly.
+listen = "127.0.0.1:8080"
+rate_limit = 600
+rate_limit_stats = 120
+trust_forwarded_for = false
+# A stats key is required. Turning this off lets anyone with the URL enumerate
+# every stream, which is why it is on by default.
+require_stats_key = true
+max_body_bytes = 65536
+
+[database]
+path = "/var/lib/sls/streams.db"
+# Off in production: a missing database is more often a failed mount than a
+# first start. Use `--dev` locally.
+create_if_missing = false
+import_sls = true
+backup_before_import = true
+access_log_retention_days = 30
+# admin_key_file = "/run/secrets/admin_key"
+
+[server]
+# Keep below the container's stop timeout (Docker default 10 s).
+shutdown_grace = "10s"
+# 0 means one worker per CPU, capped at 16.
+worker_threads = 0
+control_threads = 2
+publisher_exit_delay = "10s"
+idle_streams_timeout = "60s"
+webhook_queue = 10000
+
+[limits]
+# 0 disables the per-stream bitrate check.
+max_bitrate_kbps = 0
+bitrate_window = "5s"
+bitrate_action = "warn"
+# never | same_ip | always. same_ip lets a reconnect after a network change
+# through while a different source cannot hijack a live stream.
+takeover = "same_ip"

@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Stream registry: the control-plane view of who is publishing what.
+//!
+//! The media path never touches this. Each worker keeps its own local map, and the
+//! registry is the shared, lock-protected view used by the API, the takeover check
+//! and the statistics aggregator (`SERVER-ARCHITECTURE` §5).
+//!
+//! States: `Reserved -> Live -> Draining -> Gone`. `Draining` is what makes an IRL
+//! reconnect seamless: players stay connected for `publisher_exit_delay` after the
+//! publisher leaves, so a new publisher takes over the same player sockets.
+
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Stream state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    /// A publisher passed authentication and is about to connect.
+    Reserved,
+    /// A publisher is sending.
+    Live,
+    /// The publisher left; players are kept for a possible reconnect.
+    Draining,
+    /// Nothing is connected.
+    Gone,
+}
+
+impl StreamState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamState::Reserved => "reserved",
+            StreamState::Live => "live",
+            StreamState::Draining => "draining",
+            StreamState::Gone => "gone",
+        }
+    }
+}
+
+/// A live publisher session.
+#[derive(Debug)]
+pub struct PublisherSession {
+    pub stream_id: i64,
+    pub publisher_key: String,
+    /// Source IP of the publisher, or of the SRTLA group's first link.
+    pub peer_ip: IpAddr,
+    pub started: Instant,
+    /// Set once the pump thread has the socket.
+    pub worker: usize,
+    pub bytes_received: AtomicU64,
+    pub packets_received: AtomicU64,
+    /// Requests a kick; the worker closes the socket at the next epoll round.
+    pub kick: std::sync::atomic::AtomicBool,
+}
+
+impl PublisherSession {
+    #[must_use]
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// A connected player.
+#[derive(Debug)]
+pub struct PlayerSession {
+    pub stream_id: i64,
+    pub player_key: String,
+    pub peer_ip: IpAddr,
+    pub started: Instant,
+    pub latency_ms: u32,
+    pub worker: usize,
+    pub bytes_sent: AtomicU64,
+    pub packets_dropped: AtomicU64,
+    pub kick: std::sync::atomic::AtomicBool,
+}
+
+impl PlayerSession {
+    #[must_use]
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// One stream's runtime entry.
+#[derive(Debug)]
+pub struct StreamEntry {
+    pub stream_id: i64,
+    pub publisher_key: String,
+    pub state: RwLock<StreamState>,
+    pub publisher: RwLock<Option<Arc<PublisherSession>>>,
+    pub players: RwLock<HashMap<u64, Arc<PlayerSession>>>,
+    pub last_change: RwLock<Instant>,
+    /// Monotonic id for player sessions.
+    next_player: AtomicU64,
+}
+
+impl StreamEntry {
+    #[must_use]
+    pub fn player_count(&self) -> usize {
+        self.players.read().len()
+    }
+
+    #[must_use]
+    pub fn state(&self) -> StreamState {
+        *self.state.read()
+    }
+}
+
+/// Takeover decision (`SERVER-ARCHITECTURE` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takeover {
+    /// No publisher is live; the connection is accepted.
+    Free,
+    /// Same source IP may replace the running publisher.
+    Replace,
+    /// Refuse with 409.
+    Conflict,
+}
+
+/// The registry.
+pub struct Registry {
+    streams: RwLock<HashMap<i64, Arc<StreamEntry>>>,
+    by_publisher_key: RwLock<HashMap<String, i64>>,
+    max_players_total: usize,
+    publisher_exit_delay: Duration,
+    idle_timeout: Duration,
+    /// Called on every state transition a webhook cares about.
+    ///
+    /// The registry does not know about webhooks; the server installs a callback.
+    /// Keeping the hook here rather than in the accept loops means a transition
+    /// caused by a timeout is published exactly like one caused by a handshake.
+    on_transition: parking_lot::Mutex<Option<Arc<dyn Fn(Transition) + Send + Sync>>>,
+}
+
+/// A state transition worth a webhook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub stream_id: i64,
+    pub publisher_key: String,
+    pub kind: TransitionKind,
+}
+
+/// Which transition happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    StreamLive,
+    StreamOffline,
+    PublisherConnected,
+    PublisherDisconnected,
+    PlayerConnected,
+    PlayerDisconnected,
+}
+
+impl Registry {
+    /// Build a registry with the configured limits.
+    #[must_use]
+    pub fn new(
+        max_players_total: usize,
+        publisher_exit_delay: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            streams: RwLock::new(HashMap::new()),
+            by_publisher_key: RwLock::new(HashMap::new()),
+            max_players_total,
+            publisher_exit_delay,
+            idle_timeout,
+            on_transition: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Install the transition callback.
+    pub fn set_transition_hook(&self, hook: Arc<dyn Fn(Transition) + Send + Sync>) {
+        *self.on_transition.lock() = Some(hook);
+    }
+
+    fn notify(&self, stream_id: i64, publisher_key: &str, kind: TransitionKind) {
+        let hook = self.on_transition.lock().clone();
+        if let Some(hook) = hook {
+            hook(Transition {
+                stream_id,
+                publisher_key: publisher_key.to_string(),
+                kind,
+            });
+        }
+    }
+
+    /// Find or create the entry for a stream definition.
+    pub fn entry(&self, stream_id: i64, publisher_key: &str) -> Arc<StreamEntry> {
+        if let Some(e) = self.streams.read().get(&stream_id) {
+            return Arc::clone(e);
+        }
+        let mut streams = self.streams.write();
+        // Re-check under the write lock: another thread may have inserted it.
+        if let Some(e) = streams.get(&stream_id) {
+            return Arc::clone(e);
+        }
+        let entry = Arc::new(StreamEntry {
+            stream_id,
+            publisher_key: publisher_key.to_string(),
+            state: RwLock::new(StreamState::Gone),
+            publisher: RwLock::new(None),
+            players: RwLock::new(HashMap::new()),
+            last_change: RwLock::new(Instant::now()),
+            next_player: AtomicU64::new(1),
+        });
+        streams.insert(stream_id, Arc::clone(&entry));
+        self.by_publisher_key
+            .write()
+            .insert(publisher_key.to_string(), stream_id);
+        entry
+    }
+
+    /// Decide whether a publisher may connect.
+    ///
+    /// `takeover` mirrors the per-stream configuration: `Never` refuses a second
+    /// publisher, `SameIp` allows a reconnect from the same source address, and
+    /// `Always` accepts any authenticated publisher.
+    #[must_use]
+    pub fn takeover(&self, entry: &StreamEntry, peer_ip: IpAddr, policy: i32) -> Takeover {
+        let guard = entry.publisher.read();
+        let Some(current) = guard.as_ref() else {
+            return Takeover::Free;
+        };
+        if current.kick.load(Ordering::Relaxed) {
+            return Takeover::Replace;
+        }
+        match policy {
+            // 0 = never, 1 = same ip, 2 = always (the `streams.takeover` column).
+            0 => Takeover::Conflict,
+            2 => Takeover::Replace,
+            _ => {
+                if current.peer_ip == peer_ip {
+                    Takeover::Replace
+                } else {
+                    Takeover::Conflict
+                }
+            }
+        }
+    }
+
+    /// Mark a publisher as live and return the previous session, if it is being
+    /// replaced.
+    pub fn set_publisher(
+        &self,
+        entry: &StreamEntry,
+        session: Arc<PublisherSession>,
+    ) -> Option<Arc<PublisherSession>> {
+        let previous = entry.publisher.write().replace(session);
+        *entry.state.write() = StreamState::Live;
+        *entry.last_change.write() = Instant::now();
+        if let Some(prev) = &previous {
+            // The old socket must be closed by its worker.
+            prev.kick.store(true, Ordering::Relaxed);
+        }
+        self.notify(
+            entry.stream_id,
+            &entry.publisher_key,
+            TransitionKind::PublisherConnected,
+        );
+        if previous.is_none() {
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::StreamLive,
+            );
+        }
+        previous
+    }
+
+    /// Mark the publisher as gone and start the draining timer.
+    pub fn clear_publisher(&self, entry: &StreamEntry) {
+        let removed = entry.publisher.write().take();
+        if removed.is_some() {
+            *entry.state.write() = StreamState::Draining;
+            *entry.last_change.write() = Instant::now();
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::PublisherDisconnected,
+            );
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::StreamOffline,
+            );
+        }
+    }
+
+    /// Register a player.
+    ///
+    /// Returns `None` when the global or per-stream player limit is reached; the
+    /// caller rejects the handshake with 429.
+    pub fn add_player(
+        &self,
+        entry: &StreamEntry,
+        player_key: &str,
+        peer_ip: IpAddr,
+        latency_ms: u32,
+        worker: usize,
+        per_stream_limit: usize,
+    ) -> Option<Arc<PlayerSession>> {
+        // Take both counts before taking any lock for writing. `parking_lot`'s
+        // RwLock is not reentrant, so a write lock on this entry while another
+        // thread reads the same entry's player map would deadlock.
+        if entry.player_count() >= per_stream_limit {
+            return None;
+        }
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        let total: usize = entries.iter().map(|e| e.players.read().len()).sum();
+        if total >= self.max_players_total {
+            return None;
+        }
+        let id = entry.next_player.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(PlayerSession {
+            stream_id: entry.stream_id,
+            player_key: player_key.to_string(),
+            peer_ip,
+            started: Instant::now(),
+            latency_ms,
+            worker,
+            bytes_sent: AtomicU64::new(0),
+            packets_dropped: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        entry.players.write().insert(id, Arc::clone(&session));
+        self.notify(
+            entry.stream_id,
+            &entry.publisher_key,
+            TransitionKind::PlayerConnected,
+        );
+        Some(session)
+    }
+
+    /// Remove a player session.
+    pub fn remove_player(&self, entry: &StreamEntry, session: &Arc<PlayerSession>) {
+        let mut players = entry.players.write();
+        let before = players.len();
+        players.retain(|_, p| !Arc::ptr_eq(p, session));
+        let removed = players.len() != before;
+        drop(players);
+        if removed {
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::PlayerDisconnected,
+            );
+        }
+    }
+
+    /// Total player count.
+    #[must_use]
+    pub fn player_total(&self) -> usize {
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        entries.iter().map(|e| e.players.read().len()).sum()
+    }
+
+    /// Live stream count.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.streams
+            .read()
+            .values()
+            .filter(|e| e.state() == StreamState::Live)
+            .count()
+    }
+
+    /// One entry by stream id.
+    #[must_use]
+    pub fn get(&self, stream_id: i64) -> Option<Arc<StreamEntry>> {
+        self.streams.read().get(&stream_id).cloned()
+    }
+
+    /// Every entry.
+    #[must_use]
+    pub fn all(&self) -> Vec<Arc<StreamEntry>> {
+        self.streams.read().values().cloned().collect()
+    }
+
+    /// Advance the state machine: `Draining -> Gone` after the exit delay, and
+    /// entries idle past the timeout are dropped.
+    pub fn tick(&self) -> Vec<i64> {
+        let now = Instant::now();
+        let mut gone = Vec::new();
+        // Collect first, mutate after: taking the streams read lock while writing
+        // `state`/`last_change` would be a lock-order inversion (write inside
+        // read), which deadlocks as soon as a writer waits between the two.
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        for entry in &entries {
+            let state = entry.state();
+            let since = now.saturating_duration_since(*entry.last_change.read());
+            if state == StreamState::Draining && since >= self.publisher_exit_delay {
+                *entry.state.write() = StreamState::Gone;
+                *entry.last_change.write() = now;
+            }
+            if *entry.state.read() == StreamState::Gone
+                && entry.player_count() == 0
+                && since >= self.idle_timeout
+            {
+                gone.push(entry.stream_id);
+            }
+        }
+        if !gone.is_empty() {
+            let mut streams = self.streams.write();
+            let mut by_key = self.by_publisher_key.write();
+            for id in &gone {
+                if let Some(e) = streams.remove(id) {
+                    by_key.remove(&e.publisher_key);
+                }
+            }
+        }
+        gone
+    }
+
+    /// Kick every player of a stream and the publisher.
+    pub fn kick_stream(&self, stream_id: i64) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        if let Some(p) = entry.publisher.read().as_ref() {
+            p.kick.store(true, Ordering::Relaxed);
+        }
+        for player in entry.players.read().values() {
+            player.kick.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// No socket is left connected: every player was closed by the server.
+    pub fn drop_all_players(&self) {
+        for entry in self.streams.read().values() {
+            for player in entry.players.read().values() {
+                player.kick.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Kick one player by its key.
+    pub fn kick_player(&self, stream_id: i64, player_key: &str) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let players = entry.players.read();
+        let Some(player) = players.values().find(|p| p.player_key == player_key) else {
+            return false;
+        };
+        player.kick.store(true, Ordering::Relaxed);
+        true
+    }
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("streams", &self.streams.read().len())
+            .field("players_total", &self.player_total())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> Registry {
+        Registry::new(10, Duration::from_secs(5), Duration::from_secs(30))
+    }
+
+    #[test]
+    fn a_free_stream_accepts_a_publisher() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        assert_eq!(
+            r.takeover(&e, "10.0.0.1".parse().unwrap(), 1),
+            Takeover::Free
+        );
+    }
+
+    #[test]
+    fn a_live_stream_refuses_a_second_publisher_under_never() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, s);
+        assert_eq!(e.state(), StreamState::Live);
+        assert_eq!(
+            r.takeover(&e, "10.0.0.2".parse().unwrap(), 0),
+            Takeover::Conflict
+        );
+        assert_eq!(
+            r.takeover(&e, "10.0.0.1".parse().unwrap(), 0),
+            Takeover::Conflict
+        );
+    }
+
+    #[test]
+    fn same_ip_takeover_and_a_different_ip_conflict() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, s);
+        assert_eq!(
+            r.takeover(&e, "10.0.0.1".parse().unwrap(), 1),
+            Takeover::Replace
+        );
+        assert_eq!(
+            r.takeover(&e, "10.0.0.9".parse().unwrap(), 1),
+            Takeover::Conflict
+        );
+    }
+
+    #[test]
+    fn always_lets_any_publisher_take_over() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, s);
+        assert_eq!(
+            r.takeover(&e, "203.0.113.5".parse().unwrap(), 2),
+            Takeover::Replace
+        );
+    }
+
+    #[test]
+    fn replacing_a_publisher_marks_the_old_session_for_kick() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let make = || {
+            Arc::new(PublisherSession {
+                stream_id: 1,
+                publisher_key: "pub".into(),
+                peer_ip: "10.0.0.1".parse().unwrap(),
+                started: Instant::now(),
+                worker: 0,
+                bytes_received: AtomicU64::new(0),
+                packets_received: AtomicU64::new(0),
+                kick: std::sync::atomic::AtomicBool::new(false),
+            })
+        };
+        let first = make();
+        r.set_publisher(&e, Arc::clone(&first));
+        let _ = r.set_publisher(&e, make());
+        assert!(first.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn player_limits_are_enforced_per_stream_and_in_total() {
+        let r = Registry::new(2, Duration::from_secs(5), Duration::from_secs(30));
+        let a = r.entry(1, "a");
+        let b = r.entry(2, "b");
+        assert!(
+            r.add_player(&a, "p1", "10.0.0.1".parse().unwrap(), 1000, 0, 10)
+                .is_some()
+        );
+        assert!(
+            r.add_player(&a, "p2", "10.0.0.1".parse().unwrap(), 1000, 0, 10)
+                .is_some()
+        );
+        assert!(
+            r.add_player(&b, "p3", "10.0.0.1".parse().unwrap(), 1000, 0, 10)
+                .is_none(),
+            "the global limit of 2 must apply"
+        );
+    }
+
+    #[test]
+    fn the_per_stream_player_limit_is_enforced() {
+        let r = registry();
+        let a = r.entry(1, "a");
+        assert!(
+            r.add_player(&a, "p1", "10.0.0.1".parse().unwrap(), 1000, 0, 1)
+                .is_some()
+        );
+        assert!(
+            r.add_player(&a, "p2", "10.0.0.1".parse().unwrap(), 1000, 0, 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn removing_a_player_frees_a_slot() {
+        let r = registry();
+        let a = r.entry(1, "a");
+        let p = r
+            .add_player(&a, "p1", "10.0.0.1".parse().unwrap(), 1000, 0, 1)
+            .unwrap();
+        assert_eq!(r.player_total(), 1);
+        r.remove_player(&a, &p);
+        assert_eq!(r.player_total(), 0);
+        assert!(
+            r.add_player(&a, "p2", "10.0.0.1".parse().unwrap(), 1000, 0, 1)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn draining_becomes_gone_after_the_exit_delay() {
+        let r = Registry::new(10, Duration::from_millis(20), Duration::from_secs(30));
+        let e = r.entry(1, "pub");
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, s);
+        r.clear_publisher(&e);
+        assert_eq!(e.state(), StreamState::Draining);
+        std::thread::sleep(Duration::from_millis(40));
+        r.tick();
+        assert_eq!(e.state(), StreamState::Gone);
+    }
+
+    #[test]
+    fn kicking_a_stream_marks_publisher_and_players() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, Arc::clone(&s));
+        let p = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(r.kick_stream(1));
+        assert!(s.kick.load(Ordering::Relaxed));
+        assert!(p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn metrics_counters_reflect_state() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        assert_eq!(r.live_count(), 0);
+        let s = Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        r.set_publisher(&e, s);
+        assert_eq!(r.live_count(), 1);
+    }
+}

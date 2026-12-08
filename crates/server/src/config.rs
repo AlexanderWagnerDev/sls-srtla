@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Server configuration: TOML file, validation, and safe defaults.
+//!
+//! Every default is the safe one (`NFR-04`): the database is not created
+//! implicitly, stats keys are required, and the API binds to loopback unless the
+//! operator says otherwise. A configuration error is fatal at startup, never a
+//! silent fallback (`NFR-03`).
+
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Root configuration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// Publisher listener: SRT ingest on this address.
+    pub ingest: IngestConfig,
+    /// Player listener: SRT egress.
+    pub egress: EgressConfig,
+    /// SRTLA receiver.
+    pub srtla: SrtlaConfig,
+    /// HTTP API.
+    pub api: ApiConfig,
+    /// Database.
+    pub database: DatabaseConfig,
+    /// Logging and shutdown behaviour.
+    pub server: ServerConfig,
+    /// Bitrate and player limits applied to every stream unless overridden.
+    pub limits: LimitsConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ingest: IngestConfig::default(),
+            egress: EgressConfig::default(),
+            srtla: SrtlaConfig::default(),
+            api: ApiConfig::default(),
+            database: DatabaseConfig::default(),
+            server: ServerConfig::default(),
+            limits: LimitsConfig::default(),
+        }
+    }
+}
+
+/// Settings that can change at runtime without rebinding a socket.
+///
+/// Swapped as a whole on `SIGHUP`. Everything else (listen addresses, latencies,
+/// worker counts) was consumed while binding, so it cannot change under a live
+/// stream; the reload reports those differences instead of pretending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiRuntime {
+    pub rate_limit: u32,
+    pub rate_limit_stats: u32,
+    pub require_stats_key: bool,
+    pub trust_forwarded_for: bool,
+}
+
+impl ApiRuntime {
+    #[must_use]
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            rate_limit: config.api.rate_limit,
+            rate_limit_stats: config.api.rate_limit_stats,
+            require_stats_key: config.api.require_stats_key,
+            trust_forwarded_for: config.api.trust_forwarded_for,
+        }
+    }
+}
+
+/// Publisher ingest.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct IngestConfig {
+    /// Address the SRT publisher listener binds to. Port 4001 matches SLS.
+    pub listen: SocketAddr,
+    /// Listen backlog.
+    pub backlog: i32,
+    /// Negotiated receiver latency in milliseconds.
+    pub latency_ms: u32,
+    /// Peer latency offered to senders.
+    pub peer_latency_ms: u32,
+    /// `SRTO_LOSSMAXTTL`: how many reordered packets SRT tolerates before NAK.
+    /// BELABOX calls 10..50 a reasonable start; 30 is the default here.
+    pub loss_max_ttl: i32,
+    /// `SRTO_PAYLOADSIZE`; 1316 is seven MPEG-TS packets.
+    pub payload_size: i32,
+    /// Assumed maximum bitrate per publisher; sizes the buffers.
+    pub max_bitrate_kbps: u32,
+    /// Unencrypted connections are refused unless explicitly allowed.
+    pub allow_unencrypted: bool,
+    /// SRT passphrase for the publisher listener.
+    ///
+    /// This is a **listener-wide** secret, because libsrt performs the key
+    /// exchange on the listening socket: every stream on this port shares it. The
+    /// environment variable `SRTSRV_INGEST_PASSPHRASE` overrides it, which keeps
+    /// the secret out of the configuration file.
+    pub passphrase: Option<String>,
+    /// Peer idle timeout; 0 leaves libsrt's default.
+    pub peer_idle_timeout_ms: Option<i32>,
+    /// Maximum concurrent publishers.
+    pub max_streams: usize,
+}
+
+impl IngestConfig {
+    /// The effective passphrase, with the environment taking precedence.
+    #[must_use]
+    pub fn effective_passphrase(&self) -> Option<String> {
+        std::env::var("SRTSRV_INGEST_PASSPHRASE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.passphrase.clone())
+    }
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:4001".parse().expect("static address"),
+            backlog: 128,
+            latency_ms: 2000,
+            peer_latency_ms: 200,
+            loss_max_ttl: 30,
+            payload_size: 1316,
+            max_bitrate_kbps: 20_000,
+            allow_unencrypted: true,
+            passphrase: None,
+            peer_idle_timeout_ms: None,
+            max_streams: 256,
+        }
+    }
+}
+
+/// Player egress.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EgressConfig {
+    /// Address the SRT player listener binds to. Port 4000 matches SLS.
+    pub listen: SocketAddr,
+    pub backlog: i32,
+    /// Default latency for players whose key does not request one.
+    pub latency_ms: u32,
+    /// Player latency is clamped into this range.
+    pub min_latency_ms: u32,
+    pub max_latency_ms: u32,
+    /// Maximum players per stream.
+    pub max_players_per_stream: usize,
+    /// Maximum players across all streams.
+    pub max_players_total: usize,
+    /// Drop ratio over the window that disconnects a player (percent).
+    pub slow_player_drop_ratio: f64,
+    /// Window for the drop ratio above.
+    #[serde(with = "crate::duration")]
+    pub slow_player_window: Duration,
+}
+
+impl Default for EgressConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:4000".parse().expect("static address"),
+            backlog: 128,
+            latency_ms: 2000,
+            min_latency_ms: 120,
+            max_latency_ms: 8000,
+            max_players_per_stream: 16,
+            max_players_total: 1024,
+            slow_player_drop_ratio: 5.0,
+            slow_player_window: Duration::from_secs(10),
+        }
+    }
+}
+
+/// SRTLA receiver.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SrtlaConfig {
+    /// Whether SRTLA ingest is enabled at all.
+    pub enabled: bool,
+    /// Public UDP port for SRTLA; 5000 matches SLS deployments.
+    pub listen: SocketAddr,
+    /// Link and group timeouts, limits, registration rate.
+    pub receiver: SrtlaReceiverConfig,
+    /// Override for the internal SRT listener port; 0 picks a free one.
+    pub internal_port: u16,
+    /// Log per-link events.
+    pub log_links: bool,
+}
+
+/// The receiver's tunables.
+///
+/// The wire format fixes none of these; the defaults are within the bounds the
+/// protocol checklist requires (link timeout at least 4 s, pending group at least
+/// 4 s).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SrtlaReceiverConfig {
+    /// Maximum links one group may have.
+    pub max_links_per_group: usize,
+    /// Hard bound on groups, pending and established together.
+    pub max_groups: usize,
+    /// A link is dropped after this much silence.
+    #[serde(with = "crate::duration")]
+    pub link_timeout: Duration,
+    /// A group created by REG1 is dropped after this long without REG2 or data.
+    #[serde(with = "crate::duration")]
+    pub group_timeout: Duration,
+    /// Registration tokens one source IP may spend at once.
+    pub reg_burst: u32,
+    /// Registration tokens one source IP regains per second.
+    pub reg_per_sec: u32,
+    /// Slots in the registration rate table.
+    pub max_rate_sources: usize,
+}
+
+impl SrtlaReceiverConfig {
+    /// Convert to the receiver crate's own configuration.
+    #[must_use]
+    pub fn to_receiver_config(&self) -> srtla::Config {
+        srtla::Config {
+            pending_group_timeout: self.group_timeout,
+            link_timeout: self.link_timeout,
+            max_groups: self.max_groups,
+            max_links_per_group: self.max_links_per_group,
+            registration_burst: self.reg_burst,
+            registration_per_second: self.reg_per_sec,
+            rate_limit_slots: self.max_rate_sources,
+        }
+    }
+}
+
+impl Default for SrtlaReceiverConfig {
+    fn default() -> Self {
+        let base = srtla::Config::default();
+        Self {
+            max_links_per_group: base.max_links_per_group,
+            max_groups: base.max_groups,
+            link_timeout: base.link_timeout,
+            group_timeout: base.pending_group_timeout,
+            reg_burst: base.registration_burst,
+            reg_per_sec: base.registration_per_second,
+            max_rate_sources: base.rate_limit_slots,
+        }
+    }
+}
+
+impl Default for SrtlaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:5000".parse().expect("static address"),
+            receiver: SrtlaReceiverConfig::default(),
+            internal_port: 0,
+            log_links: false,
+        }
+    }
+}
+
+/// HTTP API.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApiConfig {
+    /// Bind address. Loopback is the safe default: operators expose it through a
+    /// reverse proxy, not directly.
+    pub listen: SocketAddr,
+    /// Requests per minute per IP for the authenticated API.
+    pub rate_limit: u32,
+    /// Requests per minute per IP for the stats endpoint.
+    pub rate_limit_stats: u32,
+    /// Trust `X-Forwarded-For` from a reverse proxy. Off by default: a client can
+    /// set the header otherwise.
+    pub trust_forwarded_for: bool,
+    /// Require the per-stream stats key. Default on; unauthenticated `/stats`
+    /// would enumerate every stream.
+    pub require_stats_key: bool,
+    /// Maximum request body.
+    pub max_body_bytes: usize,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".parse().expect("static address"),
+            rate_limit: 600,
+            rate_limit_stats: 120,
+            trust_forwarded_for: false,
+            require_stats_key: true,
+            max_body_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// Database.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DatabaseConfig {
+    /// Path to the SQLite file. Default matches an SLS deployment so the migration
+    /// can find the existing database.
+    pub path: PathBuf,
+    /// Create the database when it does not exist. Off in production: a missing
+    /// file is more often a mount failure than a first start.
+    pub create_if_missing: bool,
+    /// Import an existing SLS `streams.db` on first start.
+    pub import_sls: bool,
+    /// Keep an SLS `.bak-<timestamp>` before importing.
+    pub backup_before_import: bool,
+    /// Access log retention in days; 0 keeps them forever.
+    pub access_log_retention_days: u32,
+    /// File holding the admin API key, for Docker secrets.
+    pub admin_key_file: Option<PathBuf>,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("/var/lib/sls/streams.db"),
+            create_if_missing: false,
+            import_sls: true,
+            backup_before_import: true,
+            access_log_retention_days: 30,
+            admin_key_file: None,
+        }
+    }
+}
+
+/// Process behaviour.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// Seconds between SIGTERM and the forced close of SRT sockets.
+    #[serde(with = "crate::duration")]
+    pub shutdown_grace: Duration,
+    /// SRT epoll worker threads; 0 means one per CPU, capped at 16.
+    pub worker_threads: usize,
+    /// Tokio worker threads for the control plane.
+    pub control_threads: usize,
+    /// How long a player stays connected after its publisher leaves.
+    #[serde(with = "crate::duration")]
+    pub publisher_exit_delay: Duration,
+    /// Streams without a publisher are forgotten after this long.
+    #[serde(with = "crate::duration")]
+    pub idle_streams_timeout: Duration,
+    /// Webhook queue capacity.
+    pub webhook_queue: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            shutdown_grace: Duration::from_secs(10),
+            worker_threads: 0,
+            control_threads: 2,
+            publisher_exit_delay: Duration::from_secs(10),
+            idle_streams_timeout: Duration::from_secs(60),
+            webhook_queue: 10_000,
+        }
+    }
+}
+
+/// Defaults for per-stream limits.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// Maximum publisher bitrate; 0 disables the check.
+    pub max_bitrate_kbps: u32,
+    /// Window over which the bitrate is measured.
+    #[serde(with = "crate::duration")]
+    pub bitrate_window: Duration,
+    /// What to do when the limit is exceeded.
+    pub bitrate_action: BitrateAction,
+    /// Takeover policy for a second publisher with the same key.
+    pub takeover: TakeoverPolicy,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_bitrate_kbps: 0,
+            bitrate_window: Duration::from_secs(5),
+            bitrate_action: BitrateAction::Warn,
+            takeover: TakeoverPolicy::SameIp,
+        }
+    }
+}
+
+/// Reaction to a bitrate limit violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BitrateAction {
+    Warn,
+    Disconnect,
+}
+
+/// Publisher takeover policy (`SERVER-ARCHITECTURE` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverPolicy {
+    /// A second publisher is refused while the first is live.
+    Never,
+    /// A publisher from the same source IP may take over: a reconnect after a
+    /// network change must not be blocked by a dead session.
+    SameIp,
+    /// Any authenticated publisher may take over.
+    Always,
+}
+
+/// A configuration problem.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl Config {
+    /// Load and validate a configuration file.
+    ///
+    /// # Errors
+    /// Fails when the file is unreadable, is not valid TOML, or violates a rule.
+    pub fn load(path: &std::path::Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let cfg: Self = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Reject combinations that cannot work or would weaken a requirement.
+    ///
+    /// # Errors
+    /// Returns the first violation with a message naming the offending value.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        // The protocol checklist lower bounds: a receiver must not drop a link or
+        // a pending group before 4 s. A shorter value would be a protocol violation
+        // that only shows up as mysteriously dying streams.
+        let receiver = &self.srtla.receiver;
+        if receiver.link_timeout < Duration::from_secs(4) {
+            return Err(ConfigError::Invalid(
+                "srtla.receiver.link_timeout must be at least 4s".into(),
+            ));
+        }
+        if receiver.group_timeout < Duration::from_secs(4) {
+            return Err(ConfigError::Invalid(
+                "srtla.receiver.group_timeout must be at least 4s".into(),
+            ));
+        }
+        if receiver.max_links_per_group == 0 || receiver.max_groups == 0 {
+            return Err(ConfigError::Invalid(
+                "srtla.receiver.max_links_per_group and max_groups must be > 0".into(),
+            ));
+        }
+        // A zero rate never refills its bucket, so every registration after the
+        // first burst is refused: a configuration that looks valid and kills streams.
+        if receiver.reg_per_sec == 0 || receiver.reg_burst == 0 {
+            return Err(ConfigError::Invalid(
+                "srtla.receiver.reg_burst and reg_per_sec must be > 0".into(),
+            ));
+        }
+
+        if self.ingest.listen.ip().is_unspecified() && self.egress.listen == self.ingest.listen {
+            return Err(ConfigError::Invalid(
+                "ingest.listen and egress.listen are the same address".into(),
+            ));
+        }
+        if self.srtla.enabled && self.srtla.listen == self.ingest.listen {
+            return Err(ConfigError::Invalid(
+                "srtla.listen collides with ingest.listen".into(),
+            ));
+        }
+        if self.ingest.max_streams == 0 {
+            return Err(ConfigError::Invalid(
+                "ingest.max_streams must be > 0".into(),
+            ));
+        }
+        // libsrt refuses a passphrase shorter than 10 or longer than 79 bytes, and
+        // the failure would only surface at the handshake. Reject it at startup.
+        if let Some(pass) = self.ingest.effective_passphrase() {
+            if !(10..=79).contains(&pass.len()) {
+                return Err(ConfigError::Invalid(
+                    "ingest.passphrase must be 10..79 bytes (libsrt's limit)".into(),
+                ));
+            }
+        }
+        if self.egress.max_players_per_stream == 0 {
+            return Err(ConfigError::Invalid(
+                "egress.max_players_per_stream must be > 0".into(),
+            ));
+        }
+        if self.egress.min_latency_ms > self.egress.max_latency_ms {
+            return Err(ConfigError::Invalid(
+                "egress.min_latency_ms is above egress.max_latency_ms".into(),
+            ));
+        }
+        if !(0.0..=100.0).contains(&self.egress.slow_player_drop_ratio) {
+            return Err(ConfigError::Invalid(
+                "egress.slow_player_drop_ratio must be 0..=100".into(),
+            ));
+        }
+        if self.ingest.loss_max_ttl < 0 {
+            return Err(ConfigError::Invalid(
+                "ingest.loss_max_ttl must not be negative".into(),
+            ));
+        }
+        if self.database.path.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid("database.path must be set".into()));
+        }
+        if self.server.worker_threads > 64 {
+            return Err(ConfigError::Invalid(
+                "server.worker_threads above 64 is not useful".into(),
+            ));
+        }
+        if self.server.control_threads == 0 {
+            return Err(ConfigError::Invalid(
+                "server.control_threads must be > 0".into(),
+            ));
+        }
+        if self.server.shutdown_grace > Duration::from_secs(120) {
+            return Err(ConfigError::Invalid(
+                "server.shutdown_grace above 120 s risks a container kill".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Effective SRT options for the publisher listener.
+    #[must_use]
+    pub fn ingest_options(&self) -> srt::LiveOptions {
+        srt::LiveOptions {
+            latency_ms: self.ingest.latency_ms,
+            peer_latency_ms: self.ingest.peer_latency_ms,
+            loss_max_ttl: self.ingest.loss_max_ttl,
+            payload_size: self.ingest.payload_size,
+            max_bitrate_kbps: self.ingest.max_bitrate_kbps,
+            passphrase: self.ingest.effective_passphrase(),
+            pbkeylen: 32,
+            enforced_encryption: !self.ingest.allow_unencrypted,
+            peer_idle_timeout_ms: self.ingest.peer_idle_timeout_ms,
+            buffers: srt::BufferPlan::compute(
+                self.ingest.max_bitrate_kbps,
+                self.ingest.latency_ms,
+                200,
+            ),
+        }
+    }
+
+    /// Number of SRT worker threads actually used.
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        if self.server.worker_threads > 0 {
+            return self.server.worker_threads.min(64);
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        cpus.clamp(1, 16)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        Config::default()
+            .validate()
+            .expect("defaults must be usable");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let err = toml::from_str::<Config>("[api]\nnot_a_key = 1\n").unwrap_err();
+        assert!(err.to_string().contains("not_a_key"), "{err}");
+    }
+
+    #[test]
+    fn a_port_collision_is_refused() {
+        let mut cfg = Config::default();
+        cfg.srtla.listen = cfg.ingest.listen;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn the_srtla_limits_are_validated_through_the_server_config() {
+        let mut cfg = Config::default();
+        cfg.srtla.receiver.reg_per_sec = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("srtla.receiver"), "{err}");
+    }
+
+    #[test]
+    fn a_negative_loss_max_ttl_is_refused() {
+        let mut cfg = Config::default();
+        cfg.ingest.loss_max_ttl = -1;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn buffer_plan_scales_with_the_configured_bitrate() {
+        let mut cfg = Config::default();
+        cfg.ingest.max_bitrate_kbps = 40_000;
+        let plan = cfg.ingest_options().buffers;
+        let low = {
+            cfg.ingest.max_bitrate_kbps = 5_000;
+            cfg.ingest_options().buffers
+        };
+        assert!(plan.flight_window > low.flight_window);
+    }
+
+    #[test]
+    fn worker_count_is_bounded() {
+        let mut cfg = Config::default();
+        cfg.server.worker_threads = 0;
+        assert!((1..=16).contains(&cfg.worker_count()));
+        cfg.server.worker_threads = 100;
+        cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn roundtrip_through_toml_keeps_values() {
+        let cfg = Config::default();
+        let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.ingest.listen, cfg.ingest.listen);
+        assert_eq!(back.server.shutdown_grace, cfg.server.shutdown_grace);
+        assert_eq!(back.limits.takeover, cfg.limits.takeover);
+    }
+}

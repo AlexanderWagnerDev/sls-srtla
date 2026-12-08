@@ -1,0 +1,45 @@
+version = 1
+
+# REUSE.toml - machine-readable license mapping.
+#
+# Own code is MIT. third_party/srt is MPL-2.0 (Haivision, unmodified).
+# See LICENSING.md.
+
+# MIT: own code, documentation and tooling.
+[[annotations]]
+path = [
+  "README.md",
+  ".gitignore",
+  ".gitattributes",
+  "Cargo.lock",
+  "deny.toml",
+  "REUSE.toml",
+  "LICENSING.md",
+  "CONTRIBUTING.md",
+  "SECURITY.md",
+  "CHANGELOG.md",
+  "renovate.json",
+  "docs/**",
+  "scripts/**",
+  "crates/server/**",
+  "crates/srt/**",
+  "crates/srt-sys/**",
+  "crates/srtla/**",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Alexander Wagner"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["srt-patches/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "Haivision Systems Inc. and contributors"
+SPDX-License-Identifier = "MPL-2.0"
+
+# Vendored Haivision SRT is a git submodule; its own REUSE data governs it.
+[[annotations]]
+path = ["third_party/srt/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "Haivision Systems Inc. and contributors"
+SPDX-License-Identifier = "MPL-2.0"
+SPDX-FileComment = "Unmodified submodule; see third_party/srt/LICENSE"

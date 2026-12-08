@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes. Format follows Keep a Changelog; versions follow SemVer.
+
+## [Unreleased] - 0.1.0
+
+First working implementation. Pre-release: see
+`docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
+
+### Added
+
+**Native SRT**
+
+- Vendored Haivision libsrt 1.5.7 (MPL-2.0, unmodified) with a CMake build.
+- Hand-written FFI for the subset the server uses; no `bindgen` at build time.
+- A compile-time ABI probe that refuses a fork or a different release.
+- Safe wrapper: RAII sockets, listener with a panic-safe pre-accept hook, epoll
+  with a self-pipe wake path, statistics mapping, computed buffers.
+
+**SRTLA**
+
+- An independent SRTLA receiver in `crates/srtla`: packet layer, sans-IO core
+  and a mio driver.
+- Registration with 256-byte group ids, link aggregation, 10-packet ACK
+  batching, keepalive echo, timeouts, bounded tables and per-IP rate limiting.
+- Per-link statistics: state, age, uptime, retransmissions, RTT, throughput,
+  inter-arrival jitter, relative one-way delay and duplicates.
+- A fuzz target that drives the classifier and the receiver.
+
+**Server**
+
+- SRT ingest with pre-accept authentication, takeover policies, a listener
+  passphrase and bitrate limits.
+- SRT egress with player admission, latency clamping and slow-player eviction.
+- Media worker per stream shard: packet pool, single-copy fan-out, reaping.
+- SRTLA integrated through a loopback-only internal listener with the
+  group-to-uplink map, so the real client address reaches the listen callback.
+- SQLite with WAL, fail-closed startup, a one-way SLS import with backup, and an
+  import marker.
+- Encrypted stream passphrases with a key file next to the database.
+- Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
+- REST API v1 with RFC 9457 errors, ordered permissions, rate limiting and an
+  OpenAPI document.
+- Webhook signing, retry and delivery.
+- Hand-written Prometheus text.
+- Graceful shutdown with a documented order, and `SIGHUP` reload.
+- `--sls-config`: translate an `sls.conf` into this server's TOML.
+
+**Tooling**
+
+- `scripts/smoke-test.sh`: drives the real binary end to end.
+- `scripts/conformance-check.sh`: probes a running server and asserts the
+  protocol rules.
+- `scripts/verify-all.sh`: every local gate in one command.
+- CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`,
+  protocol conformance, loss resilience, Miri, fuzzing, SBOM, REUSE,
+  `cargo-deny` and the container image.
+- Docker image on `scratch`, UID 3001, static binary.
+
+### Known gaps
+
+- Throughput on dedicated hardware with `tc netem`, a long soak, and the
+  reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.

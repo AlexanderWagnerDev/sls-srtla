@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+[package]
+name = "srtla"
+description = "SRTLA receiver: packet layer, sans-IO core and mio driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT"
+
+[dependencies]
+getrandom = "0.3"
+mio = { version = "1.2", features = ["net", "os-poll"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

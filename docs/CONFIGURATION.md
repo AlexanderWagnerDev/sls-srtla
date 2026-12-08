@@ -1,0 +1,267 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Configuration reference
+
+One TOML file. Every key is optional; the defaults below are the safe ones.
+Unknown keys are rejected, so a typo is an error and not a silent default.
+
+Validate without starting:
+
+```bash
+srt-srtla-server --config srt-srtla-server.toml --check
+```
+
+Durations are written as strings: `"500ms"`, `"10s"`, `"2m"`, `"1h"`. A bare
+number is seconds.
+
+## Stream keys
+
+A stream key is **one opaque token**, following OpenRTMP and OpenIRL:
+
+```
+live_hsgif789
+```
+
+The server generates it when you create a stream without one. It is 128 bits of
+CSPRNG, lowercase base32, prefixed `live_` for publishers and `play_` for players.
+
+```bash
+# Let the server generate the key.
+curl -X POST http://127.0.0.1:8080/api/v1/streams \
+  -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+  -d '{"name":"my stream"}'
+# -> {"id":1,"publisher_key":"live_k3m9...","stats_key":"sk_..."}
+```
+
+```bash
+# Or supply your own.
+curl -X POST http://127.0.0.1:8080/api/v1/streams \
+  -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+  -d '{"publisher_key":"live_myown123"}'
+```
+
+The key is compared as **one opaque string** against `streams.publisher_key`.
+Nothing is parsed out of it: no domain, no app, no separator, no normalisation.
+
+### Rules for a supplied key
+
+Rejected with 400: empty, leading or trailing whitespace, internal whitespace, more
+than 256 characters, a path (any key containing `/`), and the characters reserved
+inside an SRT stream id:
+
+| Character | Why |
+|---|---|
+| `/` | a key is one token, not a path |
+| `,` | separates the access-control parameters (`#!::r=…,m=publish`) |
+| `#` | starts the access-control prefix |
+| `?`, `&` | separate query parameters in a URL-form stream id |
+
+### Migrating from SLS
+
+An SLS database stores `stream_ids(publisher, player)` pairs. The import groups the
+players under each publisher and reissues the **publisher key as a token**. The old
+SLS publisher string becomes the stream `name`, so `GET /api/v1/streams` shows which
+new key belongs to which old sender configuration.
+
+Player keys and API-key hashes are carried over unchanged.
+
+A sender therefore has to be pointed at the new token once. The import is a one-time
+migration, not a running compatibility layer.
+
+### Why a token, not a path
+
+A path leaks the layout (`live`, `prod`, a domain) and is guessable by walking a
+namespace. A token is neither. It also survives any future change to the
+publishing conventions without a database migration.
+
+## Command line
+
+| Flag | Meaning |
+|---|---|
+| `-c`, `--config <PATH>` | Configuration file. Env: `SRTSRV_CONFIG`. |
+| `--dev` | Development defaults: create the database, bind loopback, admin key on stderr. |
+| `--check` | Validate the file and the database, then exit. Exit 78 on failure. |
+| `--print-config` | Print the effective configuration and exit. |
+| `--api-listen <ADDR>` | Override `api.listen`. |
+| `--sls-config <PATH>` | Translate an `sls.conf` to TOML on stdout, report on stderr, exit. |
+
+## Migrating `sls.conf`
+
+```bash
+srt-srtla-server --sls-config /etc/sls/sls.conf > srt-srtla-server.toml
+```
+
+Stdout is the TOML, stderr is the report: what was applied, what was deliberately
+not translated (with a reason), and what was not understood. The generated file
+passes `--check` if the paths in it exist on this host.
+
+Streams are **not** imported. `sls.conf` names domains and apps
+(`domain_publisher`, `app_publisher`); SLS builds a stream id as
+`domain/app/stream_name` and the stream name comes from the sender, never from the
+file. There is nothing to write a stream row from, so the import does not guess.
+Create each stream with `POST /api/v1/streams`.
+
+Exit code 78 (`EX_CONFIG`) means the configuration or the database is unusable.
+It is never a partial start.
+
+## `[ingest]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"0.0.0.0:4001"` | Publisher listener. 4001 matches an SLS deployment. |
+| `backlog` | `128` | Listen backlog. |
+| `latency_ms` | `2000` | Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks. |
+| `peer_latency_ms` | `200` | Peer latency offered to senders. |
+| `loss_max_ttl` | `30` | `SRTO_LOSSMAXTTL`: reordered packets tolerated before a NAK. BELABOX calls 10..50 a reasonable start. Lower values bias traffic to the fastest link. |
+| `payload_size` | `1316` | `SRTO_PAYLOADSIZE`, seven MPEG-TS packets. |
+| `max_bitrate_kbps` | `20000` | Sizes the receive buffers. Set to your highest expected stream bitrate. |
+| `allow_unencrypted` | `true` | When `false`, a publisher without a passphrase is refused. Turn it off only after every stream has one. |
+| `passphrase` | unset | SRT passphrase for the publisher listener. **Listener-wide**, not per stream: libsrt does the key exchange on the listening socket, so one port has one secret. 10–79 bytes. |
+| `peer_idle_timeout_ms` | unset | `SRTO_PEERIDLETIMEO`. Unset leaves libsrt's default. |
+| `max_streams` | `256` | Concurrent publishers. |
+
+`SRTSRV_INGEST_PASSPHRASE` overrides `ingest.passphrase`, so the secret can come
+from a container secret instead of the configuration file.
+
+### Passphrase scope
+
+`streams.passphrase` exists in the schema **only** for imported SLS databases, which
+carry a per-stream value. It is stored encrypted and can be read back through the
+API, but it is not applied to the listener: libsrt performs the key exchange on the
+listening socket, before a stream is known. Enforcing a different passphrase per
+stream would need one listener per stream, which is not how this server binds ports.
+
+Verified by `crates/server/tests/passphrase.rs`: the configured passphrase accepts a
+matching caller and rejects a wrong one and an unencrypted one.
+
+## `[egress]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"0.0.0.0:4000"` | Player listener. 4000 matches SLS. |
+| `backlog` | `128` | Listen backlog. |
+| `latency_ms` | `2000` | Default player latency. |
+| `min_latency_ms` | `120` | Lower clamp for a player-requested latency. |
+| `max_latency_ms` | `8000` | Upper clamp. A hostile peer cannot ask for a longer buffer. |
+| `max_players_per_stream` | `16` | Per-stream player limit. |
+| `max_players_total` | `1024` | Global player limit. |
+| `slow_player_drop_ratio` | `5.0` | Percent of dropped sends above which a player is disconnected. |
+| `slow_player_window` | `"10s"` | Window for that ratio. |
+
+## `[srtla]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Enable the SRTLA receiver. |
+| `listen` | `"0.0.0.0:5000"` | Public UDP port. 5000 matches SLS deployments. |
+| `internal_port` | `0` | Port of the loopback SRT listener. `0` picks a free one. |
+| `log_links` | `false` | Log per-link events. |
+
+### `[srtla.receiver]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_links_per_group` | `32` | Mandatory limit (`SEC-05`). The registry wants at least 8 accepted (`REG-17`). |
+| `max_groups` | `1024` | Group table limit, pending and established together (`SEC-04`). |
+| `link_timeout` | `"10s"` | A link without traffic for this long is removed. At least 4 s is required (`TMO-01`), at least 10 s recommended (`TMO-05`); shorter values are rejected at startup. |
+| `group_timeout` | `"10s"` | Same for a group created by REG1 but never joined (`TMO-04`, `TMO-06`). Also at least 4 s. |
+| `reg_burst` | `16` | Registration burst per source IP (`SEC-06` is a MUST, so 0 is rejected). |
+| `reg_per_sec` | `8` | Refill rate for the burst. |
+| `max_rate_sources` | `1024` | Tracked sources in the rate limiter. |
+
+Removed in the move to the independent receiver: `max_pending_per_ip` (one
+pending group per source is kept, bounded by `max_groups`), `max_datagram` (the
+driver's buffer is bounded), `ack_batch` (the protocol fixes it at 10) and
+`track_duplicates` (statistics only). A configuration that still sets them fails
+to parse, so nothing is silently ignored.
+
+## `[api]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"127.0.0.1:8080"` | Loopback by default: expose through a reverse proxy. |
+| `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
+| `rate_limit_stats` | `120` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
+| `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
+| `require_stats_key` | `true` | Require the per-stream stats key. Off makes `/stats` answer for every stream without a key — anyone with the URL can then enumerate them. |
+| `max_body_bytes` | `65536` | Maximum request body. |
+
+A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/readyz`
+and `/metrics` are never throttled, so a monitoring scrape cannot be starved by user
+traffic.
+
+## Reloading with `SIGHUP`
+
+`SIGHUP` re-reads the configuration file. These settings take effect immediately:
+
+- `api.rate_limit`, `api.rate_limit_stats`, `api.require_stats_key`,
+  `api.trust_forwarded_for`
+- the auth snapshot, so a stream or key added by another process becomes visible
+- `server.publisher_exit_delay`, `server.idle_streams_timeout` on the next transition
+
+These need a restart, because they were consumed while binding a socket: every
+`listen` address, `srtla.enabled`, the latencies, `ingest.passphrase` and
+`server.worker_threads`. The log names them:
+
+```
+WARN configuration reloaded; these need a restart needs_restart="ingest.listen, srtla"
+```
+
+A file that does not parse or does not validate is refused and the running
+configuration is kept — a bad `SIGHUP` cannot take the server down. Verified by
+sending a real `SIGHUP` to a running process and checking the `429` arrives after
+lowering the limit.
+
+## OpenAPI
+
+`GET /api/v1/openapi.json` serves the API contract. The document is
+`docs/openapi.json`, embedded at build time, so a release cannot serve a spec that
+differs from the one in the repository. `scripts/docs-check.sh` fails when the router
+has a route the document does not describe.
+
+## `[database]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `path` | `"/var/lib/sls/streams.db"` | Same path as SLS, so the import finds it. |
+| `create_if_missing` | `false` | Off in production: a missing file is more often a failed mount than a first start. |
+| `import_sls` | `true` | Import an existing SLS database once. |
+| `backup_before_import` | `true` | Write `streams.db.bak-<ts>` before importing. |
+| `access_log_retention_days` | `30` | `0` keeps logs forever. |
+| `admin_key_file` | unset | Read the admin key from a file instead of generating one. For Docker secrets. |
+
+The passphrase encryption key lives next to the database: `streams.db` →
+`streams.key`, created with mode `0600` on first use. Back it up with the database.
+
+## `[server]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `shutdown_grace` | `"10s"` | Time between SIGTERM and closing SRT sockets. Keep below the container stop timeout. Maximum 120 s. |
+| `worker_threads` | `0` | SRT worker threads. `0` means one per CPU, capped at 16. Maximum 64. |
+| `control_threads` | `2` | Tokio worker threads for HTTP, DB and webhooks. |
+| `publisher_exit_delay` | `"10s"` | How long players stay connected after their publisher leaves, so a reconnect is seamless. |
+| `idle_streams_timeout` | `"60s"` | Streams without a publisher or player are forgotten after this long. |
+| `webhook_queue` | `10000` | Webhook queue capacity. |
+
+## `[limits]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_bitrate_kbps` | `0` | Per-stream bitrate limit. `0` disables it. |
+| `bitrate_window` | `"5s"` | Measurement window. |
+| `bitrate_action` | `"warn"` | `warn` or `disconnect`. |
+| `takeover` | `"same_ip"` | `never`, `same_ip` or `always`. `same_ip` lets a reconnect after a network change through while a different source cannot hijack a live stream. |
+
+## Validation rules
+
+Startup fails when any of these is violated. They are not warnings:
+
+- `ingest.listen`, `egress.listen` and `srtla.listen` must differ.
+- `ingest.max_streams` and `egress.max_players_per_stream` must be above zero.
+- `egress.min_latency_ms` must not exceed `egress.max_latency_ms`.
+- `slow_player_drop_ratio` must be 0..=100.
+- `ingest.loss_max_ttl` must not be negative.
+- `server.worker_threads` must be at most 64; `control_threads` at least 1.
+- `shutdown_grace` must not exceed 120 s.
+- Every `[srtla.receiver]` MUST in the protocol spec: link limit, rate limit,
+  4 s minimum timeouts, ACK batch 1..=10, datagram size.

@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+# cargo-deny policy. See LICENSING.md and deny.toml's own comments.
+# Every exception MUST carry a comment with the reason and the reviewing agent.
+#
+# NOTE: `MPL-2.0` in `allow` is correct for *crates* but MUST NOT be read as
+# "MPL code may be relicensed". It only permits unmodified MPL files in the tree.
+# Native libsrt is not a cargo dependency and is governed by REUSE.toml.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# No ignores. An advisory that cannot be fixed downgrades to a documented,
+# time-boxed exception with an expiry date and a named owner.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CDLA-Permissive-2.0",
+    # File-level copyleft. Allowed ONLY for unmodified third-party crates.
+    "MPL-2.0",
+    # `r-efi` (a UEFI target crate, never built for our targets) is
+    # `MIT OR Apache-2.0 OR LGPL-2.1-or-later`. We take the MIT branch; cargo-deny
+    # evaluates each alternative, so the LGPL branch must be listed to resolve the
+    # disjunction. Listing it does NOT permit LGPL code: an LGPL-only crate is
+    # still denied, because the expression itself must match.
+    "LGPL-2.1-or-later",
+]
+# Not listed => denied: GPL-*, AGPL-*, LGPL-* (except the r-efi alternative),
+# SSPL-1.0, BUSL-1.1, Elastic-2.0, PolyForm-*, Commons-Clause, unknown,
+# LicenseRef-*.
+#
+# MPL-2.0 is allowed because vendored Haivision libsrt is MPL and is a
+# workspace member.
+#
+# An `OR` expression passes when *any* alternative is allowed, which is how the
+# MIT branch of a dual-licensed crate satisfies the policy. That is also why
+# `LGPL-2.1-or-later` appears above: `r-efi` offers it as one alternative of three.
+# An LGPL-only crate still fails, because its expression has no allowed branch.
+
+[bans]
+# Duplicate versions are a warning, not an error: a build that refuses two minor
+# versions of a transitive crate blocks security updates more often than it helps.
+multiple-versions = "warn"
+# `workspace = true` is a path dependency inside the workspace, not a wildcard
+# from the registry. cargo-deny cannot resolve it and reports it as one, so the
+# wildcard check is scoped to what it actually protects: external dependencies.
+wildcards = "allow"
+deny = [
+    # ADR-0002: native Haivision libsrt only, no pure-Rust SRT reimplementation.
+    { crate = "srt-tokio", reason = "ADR-0002: native libsrt only" },
+    { crate = "srt-protocol", reason = "ADR-0002: native libsrt only" },
+    # Unmaintained bindings for libsrt 1.4.x; wrong ABI.
+    { crate = "libsrt-sys", reason = "unmaintained, libsrt 1.4.x ABI" },
+    { crate = "srt-rs", reason = "unmaintained, libsrt 1.4.x ABI" },
+    # libsrt links OpenSSL natively; Rust never does.
+    { crate = "openssl-sys", reason = "use rustls if Rust-side TLS is needed" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

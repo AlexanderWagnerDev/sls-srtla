@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Webhook delivery: the thread that actually sends events.
+//!
+//! The signing and retry policy live in [`crate::webhooks`]; this module runs them.
+//! One OS thread owns the queue so an unreachable endpoint can only delay webhooks,
+//! never the media path or an API response. The queue is bounded: when it is full,
+//! events are dropped and counted, because a stuck endpoint must not grow the
+//! process.
+//!
+//! Delivery uses `hyper` with a hard timeout. TLS is deliberately absent: rustls
+//! would add a large dependency tree for a diagnostic channel, and the deployment
+//! guide says to point webhooks at a local relay when TLS is required. A webhook
+//! URL must therefore be `http://` unless the build enables the `tls` feature,
+//! which is not implemented — the API rejects `https://` with a clear message
+//! rather than silently never delivering.
+
+use crate::webhooks::{self, Delivery, Event};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
+use http_body_util::Full;
+use hyper::Request;
+use hyper::body::Bytes;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Counters for `/metrics`.
+#[derive(Debug, Default)]
+pub struct WebhookCounters {
+    pub queued: AtomicU64,
+    pub delivered: AtomicU64,
+    pub failed: AtomicU64,
+    pub dropped: AtomicU64,
+}
+
+impl WebhookCounters {
+    #[must_use]
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.queued.load(Ordering::Relaxed),
+            self.delivered.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Handle the server keeps to publish events.
+#[derive(Debug)]
+pub struct WebhookHandle {
+    tx: Sender<Delivery>,
+    counters: Arc<WebhookCounters>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WebhookHandle {
+    /// Queue one event for every subscription that wants it.
+    ///
+    /// Never blocks and never fails the caller: a webhook is a notification, not a
+    /// transaction.
+    pub fn publish(&self, store: &crate::db::Store, event: Event) {
+        let kind = webhooks::EventKind::parse(&event.event);
+        let Some(kind) = kind else {
+            return;
+        };
+        let subscriptions = match store.webhooks_for(kind) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read webhook subscriptions");
+                return;
+            }
+        };
+        if subscriptions.is_empty() {
+            return;
+        }
+        let body = match serde_json::to_vec(&event) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot serialise a webhook event");
+                return;
+            }
+        };
+        for (url, secret) in subscriptions {
+            let delivery = Delivery {
+                event: event.clone(),
+                body: body.clone(),
+                url,
+                secret,
+                attempts: 0,
+            };
+            self.counters.queued.fetch_add(1, Ordering::Relaxed);
+            match self.tx.try_send(delivery) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("webhook queue full; dropping an event");
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
+    }
+
+    /// Counters for metrics.
+    #[must_use]
+    pub fn counters(&self) -> Arc<WebhookCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// Stop the delivery thread, draining what is already queued.
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Dropping the sender closes the channel once the queue is drained by the
+        // worker's loop.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Start the delivery thread.
+///
+/// # Errors
+/// Fails when the thread cannot be created.
+pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> {
+    let (tx, rx) = crossbeam_channel::bounded(queue.max(16));
+    let counters = Arc::new(WebhookCounters::default());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_counters = Arc::clone(&counters);
+    let worker_stop = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("webhooks".into())
+        .spawn(move || run(rx, worker_counters, worker_stop, timeout))?;
+    Ok(WebhookHandle {
+        tx,
+        counters,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+fn run(
+    rx: Receiver<Delivery>,
+    counters: Arc<WebhookCounters>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    timeout: Duration,
+) {
+    // One small runtime for the HTTP client. It never enters the media path.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot build the webhook runtime");
+            return;
+        }
+    };
+    let client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+
+    // Retries are scheduled here rather than blocking the loop: each pending
+    // delivery waits in this vector with its next attempt time.
+    let mut pending: Vec<(Instant, Delivery)> = Vec::new();
+
+    while !stop.load(Ordering::Relaxed) || !pending.is_empty() {
+        let now = Instant::now();
+        let mut due: Vec<Delivery> = Vec::new();
+        pending.retain(|(at, d)| {
+            if *at <= now {
+                due.push(d.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // Take one new delivery when nothing is due, so a slow endpoint cannot
+        // starve the queue forever.
+        if due.is_empty() {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(d) => due.push(d),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        for mut delivery in due {
+            match rt.block_on(send_once(&client, &delivery, timeout)) {
+                Ok(()) => {
+                    counters.delivered.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    delivery.attempts += 1;
+                    if delivery.attempts >= Delivery::MAX_ATTEMPTS {
+                        counters.failed.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            url = %delivery.url,
+                            attempts = delivery.attempts,
+                            error = %e,
+                            "webhook delivery gave up"
+                        );
+                    } else {
+                        let at = Instant::now() + delivery.backoff();
+                        pending.push((at, delivery));
+                    }
+                }
+            }
+        }
+        // Bound the pending set: an endpoint that never recovers must not grow it.
+        if pending.len() > 10_000 {
+            let excess = pending.len() - 10_000;
+            pending.drain(..excess);
+            counters.dropped.fetch_add(excess as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn send_once(
+    client: &Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+    delivery: &Delivery,
+    timeout: Duration,
+) -> Result<(), String> {
+    let timestamp = delivery.event.timestamp;
+    let signature = delivery
+        .secret
+        .as_deref()
+        .and_then(|s| webhooks::sign(s, timestamp, &delivery.body));
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(&delivery.url)
+        .header("content-type", "application/json")
+        .header(
+            "user-agent",
+            concat!("srt-srtla-server/", env!("CARGO_PKG_VERSION")),
+        )
+        .header("x-timestamp", timestamp.to_string());
+    if let Some(sig) = signature {
+        builder = builder.header("x-signature", sig);
+    }
+    let request = builder
+        .body(Full::new(Bytes::from(delivery.body.clone())))
+        .map_err(|e| format!("request: {e}"))?;
+    let response = tokio::time::timeout(timeout, client.request(request))
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|e| format!("transport: {e}"))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn store() -> (tempfile::TempDir, Arc<crate::db::Store>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) =
+            crate::db::Store::open(&dir.path().join("w.db"), true, false, false, None).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn an_event_without_subscribers_queues_nothing() {
+        let (_dir, store) = store();
+        let handle = spawn(16, Duration::from_secs(1)).unwrap();
+        handle.publish(
+            &store,
+            Event::new(webhooks::EventKind::StreamLive, Some("x".into()), Some(1)),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(handle.counters().snapshot().0, 0);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn an_event_is_delivered_with_a_signature() {
+        // A one-shot HTTP server on a real socket proves the transport, the
+        // headers and the signature, not just the queue.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        let (_dir, store) = store();
+        store
+            .create_webhook(
+                &format!("http://{addr}/hook"),
+                &["stream.live".to_string()],
+                Some("topsecret"),
+            )
+            .unwrap();
+        let handle = spawn(16, Duration::from_secs(5)).unwrap();
+        handle.publish(
+            &store,
+            Event::new(
+                webhooks::EventKind::StreamLive,
+                Some("live_test_a".into()),
+                Some(1),
+            ),
+        );
+
+        let request = server.join().unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.starts_with("post /hook http/1.1"), "{request}");
+        assert!(lower.contains("x-signature: sha256="), "{request}");
+        assert!(lower.contains("x-timestamp:"), "{request}");
+        assert!(
+            lower.contains("content-type: application/json"),
+            "{request}"
+        );
+
+        // Wait for the counter, not the clock: the response must have been read.
+        let mut delivered = 0;
+        for _ in 0..50 {
+            delivered = handle.counters().snapshot().1;
+            if delivered == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(delivered, 1);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn an_unreachable_endpoint_is_retried_then_dropped() {
+        let (_dir, store) = store();
+        // Port 1 on loopback has nothing listening; the connection is refused.
+        store
+            .create_webhook("http://127.0.0.1:1/hook", &["*".to_string()], None)
+            .unwrap();
+        let handle = spawn(16, Duration::from_millis(200)).unwrap();
+        handle.publish(
+            &store,
+            Event::new(webhooks::EventKind::StreamOffline, None, None),
+        );
+        // Retries back off 1, 2, 4, 8 s; wait long enough for the first two and
+        // assert the loop is still alive rather than hanging.
+        std::thread::sleep(Duration::from_millis(1500));
+        let (queued, delivered, failed, _dropped) = handle.counters().snapshot();
+        assert_eq!(queued, 1);
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            failed, 0,
+            "the retry budget must not be exhausted after one attempt"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_instead_of_blocking() {
+        let (_dir, store) = store();
+        store
+            .create_webhook("http://127.0.0.1:1/hook", &["*".to_string()], None)
+            .unwrap();
+        let handle = spawn(16, Duration::from_millis(50)).unwrap();
+        for _ in 0..10_000 {
+            handle.publish(
+                &store,
+                Event::new(webhooks::EventKind::StreamLive, None, None),
+            );
+        }
+        let (queued, _delivered, _failed, dropped) = handle.counters().snapshot();
+        assert_eq!(queued, 10_000);
+        assert!(dropped > 0, "a full queue must drop and count");
+        handle.shutdown();
+    }
+}

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+[package]
+name = "srt-srtla-server"
+description = "SRT streaming server with SRTLA link-aggregation ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+authors.workspace = true
+repository.workspace = true
+default-run = "srt-srtla-server"
+
+[lib]
+name = "server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srt-srtla-server"
+path = "src/main.rs"
+
+[dependencies]
+srt = { workspace = true }
+srtla = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = { workspace = true }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+axum = { version = "0.8", features = ["json", "query", "http1"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "timeout"] }
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+http-body-util = "0.1"
+
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+clap = { version = "4", features = ["derive", "env"] }
+
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+arc-swap = "1"
+
+sha2 = "0.10"
+subtle = "2.6"
+hmac = "0.12"
+getrandom = "0.3"
+base32 = "0.5"
+chacha20poly1305 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.3", features = ["iterator"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

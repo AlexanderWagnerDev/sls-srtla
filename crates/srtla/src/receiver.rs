@@ -1,0 +1,2235 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+
+//! Sans-IO receiver core.
+//!
+//! [`Receiver`] keeps groups, links, registration state, keepalive echo, ACK
+//! batching, timeouts and limits. It never touches a socket: [`Receiver::handle`]
+//! consumes one incoming datagram and appends [`Action`]s, [`Receiver::tick`]
+//! expires state, and [`Receiver::handle_upstream`] handles what the SRT endpoint
+//! sends back.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use crate::packet::{self, Datagram, ID_LEN, Keepalive, SrtlaPacket};
+
+/// Default lifetime of a pending group: within the 4 to 10 second range the
+/// specification requires.
+pub const DEFAULT_PENDING_GROUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default link timeout.
+///
+/// The specification requires at least 4 s (MUST NOT remove earlier) and
+/// recommends at least 10 s (SHOULD NOT remove earlier). 10 s satisfies both,
+/// and matches what was measured on an existing receiver (about 11 s).
+pub const DEFAULT_LINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default bound on the number of groups.
+pub const DEFAULT_MAX_GROUPS: usize = 1024;
+
+/// Default bound on links per group. The specification wants at least 8.
+pub const DEFAULT_MAX_LINKS_PER_GROUP: usize = 32;
+
+/// Default registration burst per source IP.
+pub const DEFAULT_REGISTRATION_BURST: u32 = 16;
+
+/// Default sustained registration rate per source IP, per second.
+pub const DEFAULT_REGISTRATION_PER_SECOND: u32 = 8;
+
+/// Default size of the direct-mapped rate limit table.
+pub const DEFAULT_RATE_LIMIT_SLOTS: usize = 1024;
+
+/// Settings that the wire format does not fix.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// How long a group created by REG1 survives without a REG2 or SRT data.
+    pub pending_group_timeout: Duration,
+    /// How long a link survives without an SRT datagram or KEEPALIVE.
+    pub link_timeout: Duration,
+    /// Hard bound on groups (pending and established together).
+    pub max_groups: usize,
+    /// Hard bound on links per group.
+    pub max_links_per_group: usize,
+    /// Registration tokens a new source IP may spend at once.
+    pub registration_burst: u32,
+    /// Registration tokens a source IP regains per second.
+    pub registration_per_second: u32,
+    /// Slots in the direct-mapped registration rate table.
+    pub rate_limit_slots: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pending_group_timeout: DEFAULT_PENDING_GROUP_TIMEOUT,
+            link_timeout: DEFAULT_LINK_TIMEOUT,
+            max_groups: DEFAULT_MAX_GROUPS,
+            max_links_per_group: DEFAULT_MAX_LINKS_PER_GROUP,
+            registration_burst: DEFAULT_REGISTRATION_BURST,
+            registration_per_second: DEFAULT_REGISTRATION_PER_SECOND,
+            rate_limit_slots: DEFAULT_RATE_LIMIT_SLOTS,
+        }
+    }
+}
+
+/// Identifier the receiver assigns to a group.
+///
+/// It is an internal handle, not the 128-byte group ID of the protocol, so it
+/// is safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroupKey(u64);
+
+impl GroupKey {
+    /// The numeric value, for metrics and logs.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// An SRTLA ACK being assembled for one link.
+#[derive(Debug)]
+struct AckBatch {
+    sequence_numbers: [u32; packet::ACK_MAX_SEQS],
+    len: usize,
+}
+
+impl AckBatch {
+    const fn new() -> Self {
+        Self {
+            sequence_numbers: [0; packet::ACK_MAX_SEQS],
+            len: 0,
+        }
+    }
+
+    /// Record one sequence number. Returns the finished ACK when the batch is full.
+    fn push(&mut self, sequence: u32) -> Option<Vec<u8>> {
+        if self.len >= packet::ACK_MAX_SEQS {
+            return None;
+        }
+        self.sequence_numbers[self.len] = sequence;
+        self.len += 1;
+        if self.len == packet::ACK_MAX_SEQS {
+            let ack = packet::ack(&self.sequence_numbers[..self.len]);
+            self.len = 0;
+            ack
+        } else {
+            None
+        }
+    }
+}
+
+/// Sequence numbers tracked per link for duplicate detection.
+const DUPLICATE_WINDOW_BITS: usize = 1024;
+
+/// Words of the duplicate bitmap.
+const DUPLICATE_WINDOW_WORDS: usize = DUPLICATE_WINDOW_BITS / 64;
+
+/// The SRT sequence space is 31 bits wide.
+const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
+
+/// Minimum elapsed time before the throughput window is closed and the
+/// estimate updated.
+const THROUGHPUT_WINDOW: Duration = Duration::from_secs(1);
+
+/// RFC 3550 smoothing gain for inter-arrival jitter: J += (|D| - J) / 16.
+const JITTER_GAIN: f64 = 16.0;
+
+/// A sliding bitmap of the last [`DUPLICATE_WINDOW_BITS`] SRT sequence numbers.
+///
+/// Bit `p` stands for `base + p` in the 31-bit sequence space; the window only
+/// moves forward. It is a fixed array, so a link pays the same memory whatever
+/// it receives, and observing a number allocates nothing.
+#[derive(Debug)]
+struct SequenceWindow {
+    base: u32,
+    words: [u64; DUPLICATE_WINDOW_WORDS],
+    initialized: bool,
+}
+
+impl SequenceWindow {
+    const fn new() -> Self {
+        Self {
+            base: 0,
+            words: [0; DUPLICATE_WINDOW_WORDS],
+            initialized: false,
+        }
+    }
+
+    /// Record one sequence number; returns `true` if it was already in the
+    /// window.
+    ///
+    /// A number older than the window returns `false`: with a bounded window it
+    /// cannot be classified any more, so it is not claimed as a duplicate.
+    fn observe(&mut self, sequence: u32) -> bool {
+        let sequence = sequence & SRT_SEQUENCE_MASK;
+        if !self.initialized {
+            self.initialized = true;
+            self.base = sequence;
+            self.set_bit(0);
+            return false;
+        }
+        let distance = sequence_distance(sequence, self.base);
+        if distance < 0 {
+            return false;
+        }
+        let mut position = usize::try_from(distance).unwrap_or(usize::MAX);
+        if position >= DUPLICATE_WINDOW_BITS {
+            let shift = position - (DUPLICATE_WINDOW_BITS - 1);
+            self.shift_right(shift);
+            self.base = self.base.wrapping_add(shift as u32) & SRT_SEQUENCE_MASK;
+            position -= shift;
+        }
+        let seen = self.get_bit(position);
+        self.set_bit(position);
+        seen
+    }
+
+    fn get_bit(&self, position: usize) -> bool {
+        self.words
+            .get(position / 64)
+            .is_some_and(|word| word & (1u64 << (position % 64)) != 0)
+    }
+
+    fn set_bit(&mut self, position: usize) {
+        if let Some(word) = self.words.get_mut(position / 64) {
+            *word |= 1u64 << (position % 64);
+        }
+    }
+
+    /// Drop the lowest `shift` bits, moving the window forward.
+    fn shift_right(&mut self, shift: usize) {
+        if shift >= DUPLICATE_WINDOW_BITS {
+            self.words = [0; DUPLICATE_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        if word_shift > 0 {
+            for index in 0..DUPLICATE_WINDOW_WORDS {
+                self.words[index] = self.words.get(index + word_shift).copied().unwrap_or(0);
+            }
+        }
+        if bit_shift > 0 {
+            for index in 0..DUPLICATE_WINDOW_WORDS {
+                let high = self.words.get(index + 1).copied().unwrap_or(0) << (64 - bit_shift);
+                self.words[index] = (self.words[index] >> bit_shift) | high;
+            }
+        }
+    }
+}
+
+/// Signed distance from `base` to `sequence` in the 31-bit sequence space.
+fn sequence_distance(sequence: u32, base: u32) -> i64 {
+    let forward = sequence.wrapping_sub(base) & SRT_SEQUENCE_MASK;
+    if forward > SRT_SEQUENCE_MASK / 2 {
+        i64::from(forward) - i64::from(SRT_SEQUENCE_MASK) - 1
+    } else {
+        i64::from(forward)
+    }
+}
+
+/// One UDP path inside a group.
+#[derive(Debug)]
+struct Link {
+    last_seen: Instant,
+    first_seen: Instant,
+    ack: AckBatch,
+    /// Packets the sender marked as retransmissions (SRT MSGNO bit 26).
+    retrans: u64,
+    /// Round-trip estimate the sender reported in an extended KEEPALIVE.
+    rtt_ms: Option<f64>,
+    /// Repeated SRT sequence numbers, counted over `sequence_window`.
+    duplicates: u64,
+    /// The last [`DUPLICATE_WINDOW_BITS`] SRT sequence numbers of this link.
+    sequence_window: SequenceWindow,
+    /// RFC 3550 inter-arrival jitter, smoothed, in milliseconds.
+    jitter_ms: Option<f64>,
+    /// Arrival time of the previous data packet.
+    last_data: Option<Instant>,
+    /// Interval between the two previous data packets.
+    last_interval: Option<Duration>,
+    /// SRT data bytes received since `throughput_start`.
+    throughput_bytes: u64,
+    /// Start of the current throughput window.
+    throughput_start: Instant,
+    /// The last completed throughput estimate, in kbit/s.
+    throughput_kbit_s: Option<f64>,
+    /// Last raw one-way delay: local monotonic ms minus the sender's timestamp.
+    owd_raw_ms: Option<i64>,
+}
+
+impl Link {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_seen: now,
+            first_seen: now,
+            ack: AckBatch::new(),
+            retrans: 0,
+            rtt_ms: None,
+            duplicates: 0,
+            sequence_window: SequenceWindow::new(),
+            jitter_ms: None,
+            last_data: None,
+            last_interval: None,
+            throughput_bytes: 0,
+            throughput_start: now,
+            throughput_kbit_s: None,
+            owd_raw_ms: None,
+        }
+    }
+
+    /// Account one SRT data packet: duplicates, inter-arrival jitter and the
+    /// lazy throughput window.
+    fn observe_data(&mut self, bytes: usize, sequence: u32, now: Instant) {
+        if self.sequence_window.observe(sequence) {
+            self.duplicates += 1;
+        }
+        if let Some(previous) = self.last_data {
+            let interval = now.saturating_duration_since(previous);
+            if let Some(last) = self.last_interval {
+                let delta_ms = (interval.as_secs_f64() - last.as_secs_f64()).abs() * 1000.0;
+                self.jitter_ms = Some(match self.jitter_ms {
+                    Some(jitter) => jitter + (delta_ms - jitter) / JITTER_GAIN,
+                    None => delta_ms / JITTER_GAIN,
+                });
+            }
+            self.last_interval = Some(interval);
+        }
+        self.last_data = Some(now);
+        self.throughput_bytes = self.throughput_bytes.saturating_add(bytes as u64);
+        let elapsed = now.saturating_duration_since(self.throughput_start);
+        if elapsed >= THROUGHPUT_WINDOW {
+            let seconds = elapsed.as_secs_f64();
+            self.throughput_kbit_s = Some(self.throughput_bytes as f64 * 8.0 / seconds / 1000.0);
+            self.throughput_bytes = 0;
+            self.throughput_start = now;
+        }
+    }
+}
+
+/// Pending groups wait for a REG2 or SRT data; established groups have links.
+#[derive(Debug)]
+enum GroupState {
+    Pending { deadline: Instant, from: SocketAddr },
+    Established,
+}
+
+/// One SRTLA group.
+#[derive(Debug)]
+struct Group {
+    /// The sender's half of the group id, as sent in REG1.
+    ///
+    /// A REG2 must carry both halves. The receiver id travels in the clear to
+    /// the sender, so matching only that half would let anyone who saw it join.
+    sender_id: [u8; ID_LEN],
+    receiver_id: ReceiverId,
+    state: GroupState,
+    links: HashMap<SocketAddr, Link>,
+}
+
+/// The 128-byte group identifier.
+///
+/// Equality is a full-width constant-time comparison and `Debug` never prints
+/// the bytes: the ID is a secret, not a log field.
+#[derive(Clone, Copy, Eq)]
+struct ReceiverId([u8; ID_LEN]);
+
+impl PartialEq for ReceiverId {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.0, &other.0)
+    }
+}
+
+impl Hash for ReceiverId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl fmt::Debug for ReceiverId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReceiverId(<redacted>)")
+    }
+}
+
+/// Compare two identifiers without an early exit.
+fn constant_time_eq(left: &[u8; ID_LEN], right: &[u8; ID_LEN]) -> bool {
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+/// One action the receiver wants the I/O layer to perform.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Send this datagram to the group's SRT endpoint.
+    Forward {
+        /// The group the datagram belongs to.
+        group: GroupKey,
+        /// The datagram, unchanged.
+        datagram: Vec<u8>,
+    },
+    /// Send these bytes to this address.
+    Send {
+        /// Destination, a sender link.
+        to: SocketAddr,
+        /// The complete UDP payload.
+        datagram: Vec<u8>,
+    },
+    /// A group became established: open its upstream socket.
+    OpenGroup {
+        /// The group.
+        group: GroupKey,
+    },
+    /// A group is gone: close its upstream socket.
+    CloseGroup {
+        /// The group.
+        group: GroupKey,
+    },
+    /// Send this datagram to every link of the group.
+    Fanout {
+        /// The group whose links receive the datagram.
+        group: GroupKey,
+        /// The datagram from the SRT endpoint, unchanged.
+        datagram: Vec<u8>,
+    },
+}
+
+/// A buffer of [`Action`]s produced by one call into the receiver.
+#[derive(Debug, Default)]
+pub struct Actions {
+    items: Vec<Action>,
+}
+
+impl Actions {
+    /// An empty buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append one action.
+    pub fn push(&mut self, action: Action) {
+        self.items.push(action);
+    }
+
+    /// The actions produced so far.
+    pub fn as_slice(&self) -> &[Action] {
+        &self.items
+    }
+
+    /// Whether nothing was produced.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// How many actions were produced.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Remove and return all actions.
+    pub fn take(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.items)
+    }
+}
+
+impl IntoIterator for Actions {
+    type Item = Action;
+    type IntoIter = std::vec::IntoIter<Action>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+/// A direct-mapped token bucket per source IP.
+///
+/// The table is fixed-size: colliding addresses share a bucket, which can only
+/// make limiting stricter for one of them, and the table cannot be grown by an
+/// attacker. The table index comes from a randomly keyed hash, so an attacker
+/// cannot aim at a victim's bucket.
+#[derive(Debug)]
+struct RateLimiter {
+    slots: Vec<Option<RateSlot>>,
+    mask: usize,
+    hash: RandomState,
+    tokens_per_second: f64,
+    burst: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RateSlot {
+    ip: IpAddr,
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    fn new(slots: usize, per_second: u32, burst: u32) -> Self {
+        let capacity = slots.clamp(1, 1 << 16).next_power_of_two();
+        Self {
+            slots: vec![None; capacity],
+            mask: capacity - 1,
+            hash: RandomState::new(),
+            tokens_per_second: f64::from(per_second),
+            burst: f64::from(burst),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let index = (self.hash.hash_one(ip) as usize) & self.mask;
+        let (rate, burst) = (self.tokens_per_second, self.burst);
+        let Some(entry) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if !entry.as_ref().is_some_and(|slot| slot.ip == ip) {
+            *entry = Some(RateSlot {
+                ip,
+                tokens: burst,
+                last: now,
+            });
+        }
+        let Some(slot) = entry.as_mut() else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(slot.last).as_secs_f64();
+        slot.tokens = (slot.tokens + elapsed * rate).min(burst);
+        slot.last = now;
+        if slot.tokens >= 1.0 {
+            slot.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Running totals of what the receiver did.
+///
+/// Every field is a count of events, so a snapshot is cheap to copy and cannot
+/// go backwards while the receiver runs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counters {
+    pub datagrams: u64,
+    pub bad_length: u64,
+    pub unregistered: u64,
+    pub rate_limited: u64,
+    pub groups_created: u64,
+    pub groups_removed: u64,
+    pub links_added: u64,
+    pub links_removed: u64,
+    pub data_forwarded: u64,
+    pub control_forwarded: u64,
+    pub acks_sent: u64,
+    pub keepalives_sent: u64,
+}
+
+/// Whether a link is currently delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Active,
+    /// No datagram for at least half the link timeout: the values are frozen.
+    Stale,
+}
+
+/// What one link of a group looks like right now.
+///
+/// Gauges (RTT, jitter, throughput, relative delay) are `None` while a link is
+/// stale or before the first measurement; counters keep their totals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkStats {
+    /// Stable hash of the address, never the address itself.
+    pub link_id: u64,
+    pub state: LinkState,
+    /// Time since the last datagram on this link.
+    pub age_ms: u64,
+    /// Time since the link joined the group.
+    pub uptime_ms: u64,
+    /// Packets the sender marked as retransmissions.
+    pub retrans_pkts: u64,
+    /// Round-trip estimate the sender reported, if it sent an extended KEEPALIVE.
+    pub rtt_ms: Option<f64>,
+    /// Repeated SRT sequence numbers: a packet whose 31-bit sequence was
+    /// already seen in the last 1024 numbers on this link.
+    pub duplicate_pkts: u64,
+    /// SRT data rate over the last completed window of at least one second,
+    /// in kbit/s. It is an estimate that only updates when data arrives.
+    pub throughput_kbit_s: Option<f64>,
+    /// Inter-arrival jitter of SRT data packets, RFC 3550 EWMA with 1/16 gain,
+    /// in milliseconds. It measures arrival-spacing variation, not network
+    /// delay.
+    pub jitter_ms: Option<f64>,
+    /// One-way delay relative to the fastest link of the group, in
+    /// milliseconds, from the sender's KEEPALIVE timestamp. The unknown clock
+    /// offset between sender and receiver cancels; the absolute delay does not
+    /// exist here.
+    pub owd_rel_ms: Option<u64>,
+}
+
+/// The SRTLA receiver state machine.
+#[derive(Debug)]
+pub struct Receiver {
+    config: Config,
+    groups: HashMap<GroupKey, Group>,
+    by_receiver_id: HashMap<ReceiverId, GroupKey>,
+    registered: HashMap<SocketAddr, GroupKey>,
+    pending_sources: HashMap<SocketAddr, GroupKey>,
+    rate: RateLimiter,
+    next_key: u64,
+    counters: Counters,
+    /// Monotonic origin for the relative one-way delay clock.
+    started: Instant,
+}
+
+impl Receiver {
+    /// Create a receiver with the given settings.
+    pub fn new(config: Config) -> Self {
+        let rate = RateLimiter::new(
+            config.rate_limit_slots,
+            config.registration_per_second,
+            config.registration_burst,
+        );
+        Self {
+            config,
+            groups: HashMap::new(),
+            by_receiver_id: HashMap::new(),
+            registered: HashMap::new(),
+            pending_sources: HashMap::new(),
+            rate,
+            next_key: 0,
+            counters: Counters::default(),
+            started: Instant::now(),
+        }
+    }
+
+    /// A snapshot of the running totals.
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Every group the receiver knows, pending and established.
+    pub fn groups(&self) -> Vec<GroupKey> {
+        self.groups.keys().copied().collect()
+    }
+
+    /// How many links a group has.
+    pub fn link_count(&self, group: GroupKey) -> usize {
+        self.groups.get(&group).map_or(0, |group| group.links.len())
+    }
+
+    /// Per-link statistics for a group.
+    ///
+    /// Every value is measured locally from observed traffic: arrival times,
+    /// sequence numbers, the SRT header and the sender's KEEPALIVE fields. The
+    /// relative one-way delay is only comparable within one group, and the
+    /// jitter is inter-arrival jitter, not a network delay measurement.
+    pub fn link_stats(&self, group: GroupKey, now: Instant) -> Vec<LinkStats> {
+        let Some(group) = self.groups.get(&group) else {
+            return Vec::new();
+        };
+        let stale_after = self.config.link_timeout / 2;
+        let is_active = |link: &Link| now.saturating_duration_since(link.last_seen) < stale_after;
+        // The unknown clock offset between sender and receiver is the same for
+        // every link of the group, so the smallest raw delay is the reference.
+        let fastest = group
+            .links
+            .values()
+            .filter(|link| is_active(link))
+            .filter_map(|link| link.owd_raw_ms)
+            .min();
+        group
+            .links
+            .iter()
+            .map(|(address, link)| {
+                let age = now.saturating_duration_since(link.last_seen);
+                let active = age < stale_after;
+                let owd_rel_ms = if active {
+                    match (link.owd_raw_ms, fastest) {
+                        (Some(raw), Some(fastest)) => {
+                            Some(u64::try_from(raw.saturating_sub(fastest)).unwrap_or(0))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                LinkStats {
+                    link_id: address_hash(*address),
+                    state: if active {
+                        LinkState::Active
+                    } else {
+                        LinkState::Stale
+                    },
+                    age_ms: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                    uptime_ms: u64::try_from(
+                        now.saturating_duration_since(link.first_seen).as_millis(),
+                    )
+                    .unwrap_or(u64::MAX),
+                    retrans_pkts: link.retrans,
+                    // A stale link keeps its last value but must not present it
+                    // as current.
+                    rtt_ms: if active { link.rtt_ms } else { None },
+                    duplicate_pkts: link.duplicates,
+                    throughput_kbit_s: if active { link.throughput_kbit_s } else { None },
+                    jitter_ms: if active { link.jitter_ms } else { None },
+                    owd_rel_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// The settings in use.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Consume one datagram that arrived on the public SRTLA socket.
+    pub fn handle(
+        &mut self,
+        from: SocketAddr,
+        datagram: &[u8],
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        self.counters.datagrams += 1;
+        match packet::classify(datagram) {
+            Datagram::SrtData(bytes) => self.on_srt(from, bytes, true, now, actions),
+            Datagram::SrtControl(bytes) => self.on_srt(from, bytes, false, now, actions),
+            Datagram::Srtla(packet) => self.on_srtla(from, packet, now, actions),
+            Datagram::Drop => {
+                self.counters.bad_length += 1;
+            }
+        }
+    }
+
+    /// Consume one datagram that arrived from the SRT endpoint of a group.
+    ///
+    /// Only SRT control packets are meaningful in this direction; they are
+    /// passed to every link of the group unchanged.
+    pub fn handle_upstream(&self, group: GroupKey, datagram: &[u8], actions: &mut Actions) {
+        if !self.groups.contains_key(&group) {
+            return;
+        }
+        if matches!(packet::classify(datagram), Datagram::SrtControl(_)) {
+            actions.push(Action::Fanout {
+                group,
+                datagram: datagram.to_vec(),
+            });
+        }
+    }
+
+    /// Expire links and pending groups.
+    pub fn tick(&mut self, now: Instant, actions: &mut Actions) {
+        let link_timeout = self.config.link_timeout;
+
+        let mut expired_groups = Vec::new();
+        let mut expired_links = Vec::new();
+        for (key, group) in &self.groups {
+            if let GroupState::Pending { deadline, .. } = group.state {
+                if now >= deadline {
+                    expired_groups.push(*key);
+                    continue;
+                }
+            }
+            for (address, link) in &group.links {
+                if now.duration_since(link.last_seen) >= link_timeout {
+                    expired_links.push((*key, *address));
+                }
+            }
+        }
+
+        for (key, address) in expired_links {
+            if let Some(group) = self.groups.get_mut(&key) {
+                group.links.remove(&address);
+            }
+            self.registered.remove(&address);
+            self.counters.links_removed += 1;
+        }
+
+        let empty_groups: Vec<GroupKey> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| {
+                matches!(group.state, GroupState::Established) && group.links.is_empty()
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        expired_groups.extend(empty_groups);
+
+        for key in expired_groups {
+            self.remove_group(key, actions);
+        }
+    }
+
+    /// The earliest moment at which [`Receiver::tick`] would do something.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let pending = self.groups.values().filter_map(|group| match group.state {
+            GroupState::Pending { deadline, .. } => Some(deadline),
+            GroupState::Established => None,
+        });
+        let links = self
+            .groups
+            .values()
+            .flat_map(|group| group.links.values())
+            .filter_map(|link| link.last_seen.checked_add(self.config.link_timeout));
+        pending.chain(links).min()
+    }
+
+    /// The addresses of every link in a group. Used to fan out upstream
+    /// datagrams.
+    pub fn link_addresses(&self, group: GroupKey) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.groups
+            .get(&group)
+            .into_iter()
+            .flat_map(|group| group.links.keys().copied())
+    }
+
+    fn on_srt(
+        &mut self,
+        from: SocketAddr,
+        bytes: &[u8],
+        is_data: bool,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        let group_key = match self.registered.get(&from).copied() {
+            Some(key) => key,
+            None => {
+                if !is_data {
+                    self.counters.unregistered += 1;
+                    return;
+                }
+                match self.establish_from_pending(from, now, actions) {
+                    Some(key) => key,
+                    None => {
+                        self.counters.unregistered += 1;
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(group) = self.groups.get_mut(&group_key) else {
+            return;
+        };
+        let Some(link) = group.links.get_mut(&from) else {
+            return;
+        };
+        link.last_seen = now;
+        if is_data {
+            // SRT marks a retransmitted packet with bit 26 of the message-number
+            // word, which is bit 2 of byte 4 (third_party/srt/srtcore/packet.h).
+            if bytes.get(4).is_some_and(|b| b & 0x04 != 0) {
+                link.retrans += 1;
+            }
+            let sequence = srt_sequence(bytes);
+            link.observe_data(bytes.len(), sequence, now);
+            if let Some(ack) = link.ack.push(sequence) {
+                self.counters.acks_sent += 1;
+                actions.push(Action::Send {
+                    to: from,
+                    datagram: ack,
+                });
+            }
+            self.counters.data_forwarded += 1;
+        } else {
+            self.counters.control_forwarded += 1;
+        }
+        actions.push(Action::Forward {
+            group: group_key,
+            datagram: bytes.to_vec(),
+        });
+    }
+
+    /// A data packet from the address that created a pending group completes
+    /// the registration, as the specification infers.
+    fn establish_from_pending(
+        &mut self,
+        from: SocketAddr,
+        now: Instant,
+        actions: &mut Actions,
+    ) -> Option<GroupKey> {
+        let key = self.pending_sources.get(&from).copied()?;
+        let group = self.groups.get_mut(&key)?;
+        if !matches!(group.state, GroupState::Pending { .. }) {
+            return None;
+        }
+        if group.links.len() >= self.config.max_links_per_group {
+            return None;
+        }
+        group.links.insert(from, Link::new(now));
+        group.state = GroupState::Established;
+        self.pending_sources.remove(&from);
+        self.registered.insert(from, key);
+        actions.push(Action::OpenGroup { group: key });
+        Some(key)
+    }
+
+    fn on_srtla(
+        &mut self,
+        from: SocketAddr,
+        packet: SrtlaPacket<'_>,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        match packet {
+            SrtlaPacket::Keepalive(keepalive) => self.on_keepalive(from, keepalive, now, actions),
+            SrtlaPacket::Reg1 { sender_id } => self.on_reg1(from, sender_id, now, actions),
+            SrtlaPacket::Reg2 {
+                sender_id,
+                receiver_id,
+            } => {
+                self.on_reg2(from, sender_id, receiver_id, now, actions);
+            }
+            // The receiver never expects these directions; REG_NAK is reserved
+            // and is never answered, let alone sent.
+            SrtlaPacket::Ack(_)
+            | SrtlaPacket::Reg3
+            | SrtlaPacket::RegErr
+            | SrtlaPacket::RegNgp
+            | SrtlaPacket::RegNak => {}
+        }
+    }
+
+    fn on_keepalive(
+        &mut self,
+        from: SocketAddr,
+        keepalive: Keepalive<'_>,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        let Some(key) = self.registered.get(&from).copied() else {
+            self.counters.unregistered += 1;
+            return;
+        };
+        let now_ms = now.saturating_duration_since(self.started).as_millis();
+        if let Some(group) = self.groups.get_mut(&key) {
+            if let Some(link) = group.links.get_mut(&from) {
+                link.last_seen = now;
+                // Only forms that carry a timestamp, and only after the length
+                // check inside `timestamp`.
+                if let Some(timestamp) = keepalive.timestamp() {
+                    link.owd_raw_ms = Some(one_way_delay_raw(now_ms, timestamp));
+                }
+                // The extended form carries the sender's RTT estimate. `stats`
+                // returns it only after the magic and version were checked.
+                if let Some(stats) = keepalive.stats() {
+                    link.rtt_ms = Some(f64::from(stats.rtt));
+                }
+            }
+        }
+        self.counters.keepalives_sent += 1;
+        actions.push(Action::Send {
+            to: from,
+            datagram: keepalive.raw().to_vec(),
+        });
+    }
+
+    fn on_reg1(
+        &mut self,
+        from: SocketAddr,
+        sender_id: &[u8; ID_LEN],
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        if self.registered.contains_key(&from) {
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::REG_ERR.to_vec(),
+            });
+            return;
+        }
+        if !self.rate.allow(from.ip(), now) {
+            self.counters.rate_limited += 1;
+            return;
+        }
+        if let Some(previous) = self.pending_sources.get(&from).copied() {
+            let still_pending = self
+                .groups
+                .get(&previous)
+                .is_some_and(|group| matches!(group.state, GroupState::Pending { .. }));
+            if still_pending {
+                self.remove_group(previous, actions);
+            } else {
+                self.pending_sources.remove(&from);
+            }
+        }
+        if self.groups.len() >= self.config.max_groups {
+            let victim = self
+                .groups
+                .iter()
+                .find(|(_, group)| matches!(group.state, GroupState::Pending { .. }))
+                .map(|(key, _)| *key);
+            match victim {
+                Some(key) => self.remove_group(key, actions),
+                None => return,
+            }
+        }
+        let mut receiver_id = [0u8; ID_LEN];
+        if getrandom::fill(&mut receiver_id).is_err() {
+            return;
+        }
+        let receiver_id = ReceiverId(receiver_id);
+        let key = GroupKey(self.next_key);
+        self.next_key = self.next_key.wrapping_add(1);
+        match self.by_receiver_id.entry(receiver_id) {
+            std::collections::hash_map::Entry::Occupied(_) => return,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(key);
+            }
+        }
+        let deadline = now
+            .checked_add(self.config.pending_group_timeout)
+            .unwrap_or(now);
+        self.groups.insert(
+            key,
+            Group {
+                sender_id: *sender_id,
+                receiver_id,
+                state: GroupState::Pending { deadline, from },
+                links: HashMap::new(),
+            },
+        );
+        self.pending_sources.insert(from, key);
+        self.counters.groups_created += 1;
+        actions.push(Action::Send {
+            to: from,
+            datagram: packet::reg2(sender_id, &receiver_id.0).to_vec(),
+        });
+    }
+
+    fn on_reg2(
+        &mut self,
+        from: SocketAddr,
+        sender_id: &[u8; ID_LEN],
+        receiver_id: &[u8; ID_LEN],
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        let id = ReceiverId(*receiver_id);
+        // The group id is both halves. A REG2 that knows only the receiver half
+        // (it is sent in the clear to the sender) must not join.
+        let sender_matches = self
+            .by_receiver_id
+            .get(&id)
+            .and_then(|key| self.groups.get(key))
+            .is_some_and(|group| constant_time_eq(&group.sender_id, sender_id));
+        if !sender_matches {
+            // Same answers as a group that does not exist: REG_ERR while the
+            // address is only pending (it is told its request is wrong), REG_NGP
+            // otherwise (it is not told that the group exists).
+            let answer = if self.pending_sources.contains_key(&from) {
+                packet::REG_ERR
+            } else {
+                packet::REG_NGP
+            };
+            actions.push(Action::Send {
+                to: from,
+                datagram: answer.to_vec(),
+            });
+            return;
+        }
+        let Some(key) = self.by_receiver_id.get(&id).copied() else {
+            return;
+        };
+        if let Some(&other) = self.registered.get(&from) {
+            if other != key {
+                actions.push(Action::Send {
+                    to: from,
+                    datagram: packet::REG_ERR.to_vec(),
+                });
+                return;
+            }
+        }
+        let link_limit = self.config.max_links_per_group;
+        let Some(group) = self.groups.get_mut(&key) else {
+            return;
+        };
+        if group.links.contains_key(&from) {
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::REG3.to_vec(),
+            });
+            return;
+        }
+        if group.links.len() >= link_limit {
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::REG_ERR.to_vec(),
+            });
+            return;
+        }
+        group.links.insert(from, Link::new(now));
+        self.counters.links_added += 1;
+        let pending_from = match group.state {
+            GroupState::Pending { from, .. } => Some(from),
+            GroupState::Established => None,
+        };
+        group.state = GroupState::Established;
+        if let Some(pending_from) = pending_from {
+            if self.pending_sources.get(&pending_from) == Some(&key) {
+                self.pending_sources.remove(&pending_from);
+            }
+        }
+        self.registered.insert(from, key);
+        if pending_from.is_some() {
+            actions.push(Action::OpenGroup { group: key });
+        }
+        actions.push(Action::Send {
+            to: from,
+            datagram: packet::REG3.to_vec(),
+        });
+    }
+
+    fn remove_group(&mut self, key: GroupKey, actions: &mut Actions) {
+        let Some(group) = self.groups.remove(&key) else {
+            return;
+        };
+        self.counters.groups_removed += 1;
+        self.by_receiver_id.remove(&group.receiver_id);
+        for address in group.links.keys() {
+            self.registered.remove(address);
+        }
+        if let GroupState::Pending { from, .. } = group.state {
+            if self.pending_sources.get(&from) == Some(&key) {
+                self.pending_sources.remove(&from);
+            }
+        }
+        actions.push(Action::CloseGroup { group: key });
+    }
+}
+
+/// The SRT sequence number of a data packet: the first four bytes with the top
+/// bit masked off.
+fn srt_sequence(datagram: &[u8]) -> u32 {
+    let mut head = [0u8; 4];
+    let len = datagram.len().min(4);
+    head[..len].copy_from_slice(&datagram[..len]);
+    u32::from_be_bytes(head) & 0x7FFF_FFFF
+}
+
+/// `local_ms - sender_ms`, saturating on hostile timestamps.
+///
+/// The two clocks are unrelated, so the value contains an unknown offset; it is
+/// only meaningful when two links of the same group are compared.
+fn one_way_delay_raw(local_ms: u128, sender_ms: u64) -> i64 {
+    let local = i128::try_from(local_ms).unwrap_or(i128::MAX);
+    let raw = local.saturating_sub(i128::from(sender_ms));
+    raw.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// A stable 64-bit id for an address: FNV-1a over its text form.
+///
+/// The address itself is never exposed, so a statistics consumer cannot turn a
+/// stream's link list into a list of the operator's networks. FNV is chosen
+/// because it is deterministic across runs and processes, unlike `DefaultHasher`.
+fn address_hash(address: SocketAddr) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in address.to_string().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::KeepaliveStats;
+    use std::collections::BTreeSet;
+
+    const SENDER_ID: [u8; ID_LEN] = [0x11; ID_LEN];
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn addr6(port: u16) -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))
+    }
+
+    fn harness() -> (Receiver, Instant) {
+        (Receiver::new(Config::default()), Instant::now())
+    }
+
+    fn handle(receiver: &mut Receiver, from: SocketAddr, datagram: &[u8], now: Instant) -> Actions {
+        let mut actions = Actions::new();
+        receiver.handle(from, datagram, now, &mut actions);
+        actions
+    }
+
+    fn tick(receiver: &mut Receiver, now: Instant) -> Actions {
+        let mut actions = Actions::new();
+        receiver.tick(now, &mut actions);
+        actions
+    }
+
+    fn sends(actions: &Actions) -> Vec<(SocketAddr, Vec<u8>)> {
+        actions
+            .as_slice()
+            .iter()
+            .filter_map(|action| match action {
+                Action::Send { to, datagram } => Some((*to, datagram.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn forwards(actions: &Actions) -> Vec<(GroupKey, Vec<u8>)> {
+        actions
+            .as_slice()
+            .iter()
+            .filter_map(|action| match action {
+                Action::Forward { group, datagram } => Some((*group, datagram.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_close(actions: &Actions) -> bool {
+        actions
+            .as_slice()
+            .iter()
+            .any(|action| matches!(action, Action::CloseGroup { .. }))
+    }
+
+    fn only_group(receiver: &Receiver) -> GroupKey {
+        *receiver.groups.keys().next().expect("one group")
+    }
+
+    /// Send REG1 and return the receiver ID from the REG2 answer.
+    fn register_link(receiver: &mut Receiver, from: SocketAddr, now: Instant) -> [u8; ID_LEN] {
+        let request = packet::reg1(&SENDER_ID, &[0u8; ID_LEN]);
+        let actions = handle(receiver, from, &request, now);
+        let answers = sends(&actions);
+        assert_eq!(
+            answers.len(),
+            1,
+            "REG1 must be answered with exactly one REG2"
+        );
+        match SrtlaPacket::parse(&answers[0].1) {
+            Ok(SrtlaPacket::Reg2 {
+                sender_id,
+                receiver_id,
+            }) => {
+                assert_eq!(sender_id, &SENDER_ID, "the sender ID is echoed");
+                *receiver_id
+            }
+            other => panic!("expected REG2, got {other:?}"),
+        }
+    }
+
+    /// Send REG2 with a known receiver ID from one address.
+    fn join_link(
+        receiver: &mut Receiver,
+        from: SocketAddr,
+        receiver_id: &[u8; ID_LEN],
+        now: Instant,
+    ) -> Actions {
+        let request = packet::reg2(&SENDER_ID, receiver_id);
+        handle(receiver, from, &request, now)
+    }
+
+    /// Register and join one link, returning its group.
+    fn one_link(receiver: &mut Receiver, from: SocketAddr, now: Instant) -> GroupKey {
+        let id = register_link(receiver, from, now);
+        let _ = join_link(receiver, from, &id, now);
+        only_group(receiver)
+    }
+
+    fn data_packet(sequence: u32) -> Vec<u8> {
+        let mut datagram = vec![0u8; 16];
+        datagram[0..4].copy_from_slice(&(sequence & 0x7FFF_FFFF).to_be_bytes());
+        datagram
+    }
+
+    #[test]
+    fn link_stats_report_measured_retransmissions_and_rtt() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+
+        // A normal data packet, then one with the SRT rexmit bit (MSGNO bit 26,
+        // byte 4 bit 2).
+        let _ = handle(&mut receiver, from, &data_packet(1), now);
+        let mut rexmit = data_packet(2);
+        rexmit[4] |= 0x04;
+        let _ = handle(&mut receiver, from, &rexmit, now);
+
+        let stats = receiver.link_stats(group, now);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].retrans_pkts, 1, "only the rexmit-marked packet");
+        assert_eq!(stats[0].rtt_ms, None, "no keepalive yet, so no rtt");
+
+        // The extended keepalive carries the sender's RTT estimate.
+        let ka = packet::keepalive_extended(&crate::packet::KeepaliveStats {
+            timestamp: 1,
+            connection_id: 2,
+            window: 3,
+            in_flight: 4,
+            rtt: 41,
+            nak_count: 0,
+            bitrate: 0,
+        });
+        let _ = handle(&mut receiver, from, &ka, now);
+        let stats = receiver.link_stats(group, now);
+        assert_eq!(stats[0].rtt_ms, Some(41.0));
+
+        // Once the link is stale the value is not presented as current.
+        let late = now + DEFAULT_LINK_TIMEOUT;
+        let stats = receiver.link_stats(group, late);
+        assert_eq!(stats[0].state, LinkState::Stale);
+        assert_eq!(stats[0].rtt_ms, None);
+    }
+
+    fn data_packet_of_len(sequence: u32, len: usize) -> Vec<u8> {
+        let mut datagram = vec![0u8; len.max(16)];
+        datagram[0..4].copy_from_slice(&(sequence & 0x7FFF_FFFF).to_be_bytes());
+        datagram
+    }
+
+    #[test]
+    fn link_stats_report_throughput_per_second() {
+        let (mut receiver, start) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, start);
+
+        let _ = handle(&mut receiver, from, &data_packet_of_len(1, 1250), start);
+        assert_eq!(
+            receiver.link_stats(group, start)[0].throughput_kbit_s,
+            None,
+            "no window has completed yet"
+        );
+
+        // 2500 bytes over the two seconds since the window started: 10 kbit/s.
+        let later = start + Duration::from_secs(2);
+        let _ = handle(&mut receiver, from, &data_packet_of_len(2, 1250), later);
+        let throughput = receiver.link_stats(group, later)[0]
+            .throughput_kbit_s
+            .expect("a completed window");
+        assert!((throughput - 10.0).abs() < 1e-9, "got {throughput} kbit/s");
+
+        // A stale link must not present the old estimate as current.
+        let stale = later + DEFAULT_LINK_TIMEOUT;
+        assert_eq!(receiver.link_stats(group, stale)[0].throughput_kbit_s, None);
+    }
+
+    #[test]
+    fn link_stats_count_duplicate_sequence_numbers() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        for sequence in [1, 2, 3, 2, 2, 4] {
+            let _ = handle(&mut receiver, from, &data_packet(sequence), now);
+        }
+        assert_eq!(
+            receiver.link_stats(group, now)[0].duplicate_pkts,
+            2,
+            "1 2 3 2 2 4 has two repeats"
+        );
+    }
+
+    #[test]
+    fn duplicate_window_is_bounded_and_slides() {
+        let mut window = SequenceWindow::new();
+        assert!(!window.observe(100));
+        assert!(window.observe(100));
+        let ahead = 100 + DUPLICATE_WINDOW_BITS as u32;
+        assert!(!window.observe(ahead), "a new number ahead of the window");
+        assert!(
+            !window.observe(100),
+            "a number that left the window is not claimed as a duplicate"
+        );
+        assert!(window.observe(ahead));
+    }
+
+    #[test]
+    fn duplicate_window_handles_sequence_wraparound() {
+        let mut window = SequenceWindow::new();
+        for sequence in [0x7FFF_FFFE, 0x7FFF_FFFF, 0, 1, 2] {
+            assert!(!window.observe(sequence));
+        }
+        assert!(window.observe(0x7FFF_FFFF));
+        assert!(window.observe(0));
+        assert!(!window.observe(0x7FFF_FFFD), "older than the window");
+    }
+
+    #[test]
+    fn link_stats_report_inter_arrival_jitter() {
+        let (mut receiver, start) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, start);
+        // Arrivals at 0, 100, 300, 400 ms give intervals 100, 200, 100 ms.
+        // |200-100| = 100 -> 100/16 = 6.25
+        // |100-200| = 100 -> 6.25 + (100-6.25)/16 = 12.109375
+        for offset in [0u64, 100, 300, 400] {
+            let at = start + Duration::from_millis(offset);
+            let _ = handle(&mut receiver, from, &data_packet(offset as u32), at);
+        }
+        let at = start + Duration::from_millis(400);
+        let jitter = receiver.link_stats(group, at)[0]
+            .jitter_ms
+            .expect("jitter after two intervals");
+        assert!((jitter - 12.109_375).abs() < 1e-9, "got {jitter} ms");
+    }
+
+    #[test]
+    fn link_stats_report_relative_one_way_delay() {
+        let mut receiver = Receiver::new(Config::default());
+        let start = receiver.started;
+        let first = addr(1);
+        let second = addr(2);
+        let id = register_link(&mut receiver, first, start);
+        let _ = join_link(&mut receiver, first, &id, start);
+        let _ = join_link(&mut receiver, second, &id, start);
+        // The same sender timestamp arrives 100 ms and 150 ms after the
+        // receiver started: raw delays 100 and 150, so the difference is 50.
+        let _ = handle(
+            &mut receiver,
+            first,
+            &packet::keepalive_timestamp(1000),
+            start + Duration::from_millis(1100),
+        );
+        let at = start + Duration::from_millis(1150);
+        let _ = handle(
+            &mut receiver,
+            second,
+            &packet::keepalive_timestamp(1000),
+            at,
+        );
+        let stats = receiver.link_stats(only_group(&receiver), at);
+        let owd = |address: SocketAddr| {
+            stats
+                .iter()
+                .find(|stat| stat.link_id == address_hash(address))
+                .and_then(|stat| stat.owd_rel_ms)
+        };
+        assert_eq!(owd(first), Some(0), "the fastest link is the reference");
+        assert_eq!(owd(second), Some(50));
+    }
+
+    #[test]
+    fn owd_requires_a_timestamped_keepalive() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let _ = handle(&mut receiver, from, &packet::keepalive_bare(), now);
+        assert_eq!(receiver.link_stats(group, now)[0].owd_rel_ms, None);
+        let later = now + Duration::from_millis(5);
+        let _ = handle(&mut receiver, from, &packet::keepalive_timestamp(0), later);
+        assert!(receiver.link_stats(group, later)[0].owd_rel_ms.is_some());
+    }
+
+    #[test]
+    fn reg_reg2_with_the_wrong_sender_half_does_not_join() {
+        // The receiver id is sent in the clear to the sender, so matching only
+        // that half would let anyone who saw it join a group.
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let _ = join_link(&mut receiver, from, &id, now);
+        let group = only_group(&receiver);
+        let forged = packet::reg2(&[0xEE; ID_LEN], &id);
+        let actions = handle(&mut receiver, from, &forged, now);
+        let answers = sends(&actions);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].1, packet::REG_NGP.to_vec());
+        assert_eq!(receiver.link_count(group), 1, "no second link may be added");
+    }
+
+    #[test]
+    fn reg_reg2_with_the_wrong_sender_half_from_a_pending_group_gets_reg_err() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let forged = packet::reg2(&[0xEE; ID_LEN], &id);
+        let actions = handle(&mut receiver, from, &forged, now);
+        let answers = sends(&actions);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].1, packet::REG_ERR.to_vec());
+    }
+
+    fn control_packet() -> Vec<u8> {
+        let mut datagram = vec![0u8; 20];
+        datagram[0..2].copy_from_slice(&0x8002u16.to_be_bytes());
+        datagram
+    }
+
+    fn acked_sequences(actions: &Actions) -> Vec<u32> {
+        let mut sequences = Vec::new();
+        for (_, datagram) in sends(actions) {
+            if let Ok(SrtlaPacket::Ack(ack)) = SrtlaPacket::parse(&datagram) {
+                sequences.extend(ack.sequence_numbers());
+            }
+        }
+        sequences
+    }
+
+    // --- classification and unknown sources (ERR-01/ERR-02) ---
+
+    #[test]
+    fn reg_01_packets_from_unknown_addresses_are_ignored() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        for datagram in [
+            packet::keepalive_bare().to_vec(),
+            data_packet(1),
+            packet::REG3.to_vec(),
+            packet::ack(&[1, 2, 3]).expect("ack"),
+        ] {
+            let actions = handle(&mut receiver, from, &datagram, now);
+            assert!(actions.is_empty(), "unknown source must get nothing");
+        }
+    }
+
+    #[test]
+    fn reg_02_short_datagrams_are_dropped() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let short_data = [0u8; 15];
+        let mut short_control = vec![0u8; 15];
+        short_control[0] = 0x80;
+        for datagram in [short_data.to_vec(), short_control] {
+            let actions = handle(&mut receiver, from, &datagram, now);
+            assert!(
+                actions.is_empty(),
+                "a datagram shorter than 16 bytes is dropped"
+            );
+        }
+    }
+
+    // --- registration formats (FMT-01/02) ---
+
+    #[test]
+    fn reg_fmt_01_reg1_with_wrong_length_creates_no_group() {
+        let (mut receiver, now) = harness();
+        let valid = packet::reg1(&SENDER_ID, &[0u8; ID_LEN]);
+        let mut cases = Vec::new();
+        cases.push(vec![0x92]);
+        cases.push(valid[..1].to_vec());
+        cases.push(valid[..257].to_vec());
+        let mut long = valid.to_vec();
+        long.push(0);
+        cases.push(long);
+        for datagram in cases {
+            let actions = handle(&mut receiver, addr(1), &datagram, now);
+            assert!(
+                actions.is_empty(),
+                "a REG1 that is not 258 bytes is ignored"
+            );
+        }
+        assert!(receiver.groups.is_empty(), "no group may be created");
+    }
+
+    #[test]
+    fn reg_fmt_02_reg2_with_wrong_length_is_ignored() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let valid = packet::reg2(&SENDER_ID, &id);
+        let mut long = valid.to_vec();
+        long.push(0);
+        let cases = vec![vec![0x92], valid[..2].to_vec(), valid[..257].to_vec(), long];
+        for datagram in cases {
+            let actions = handle(&mut receiver, addr(2), &datagram, now);
+            assert!(
+                !sends(&actions)
+                    .iter()
+                    .any(|(_, answer)| answer == &packet::REG3),
+                "a REG2 that is not 258 bytes must not register a link"
+            );
+        }
+    }
+
+    // --- registration state machine (REG-05/07/08/09/10) ---
+
+    #[test]
+    fn reg_05_reg2_before_reg1_gets_reg_ngp() {
+        let (mut receiver, now) = harness();
+        let unknown = [0x99; ID_LEN];
+        let actions = join_link(&mut receiver, addr(1), &unknown, now);
+        assert_eq!(sends(&actions), vec![(addr(1), packet::REG_NGP.to_vec())]);
+    }
+
+    #[test]
+    fn reg_05_unknown_id_from_registered_address_gets_reg_ngp() {
+        // Observed on BELABOX: a REG2 for an unknown group from a registered
+        // address is answered REG_NGP, not with silence. Silence would leave a
+        // reconnecting sender waiting.
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let actions = join_link(&mut receiver, from, &[0x99; ID_LEN], now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG_NGP.to_vec())]);
+    }
+
+    #[test]
+    fn reg_07_reg2_with_known_id_adds_link_and_answers_reg3() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let actions = join_link(&mut receiver, from, &id, now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+        let group = only_group(&receiver);
+        assert_eq!(receiver.link_addresses(group).count(), 1);
+    }
+
+    #[test]
+    fn reg_08_repeated_reg2_answers_reg3_without_duplicate_link() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let first = join_link(&mut receiver, from, &id, now);
+        let second = join_link(&mut receiver, from, &id, now);
+        assert_eq!(sends(&first), vec![(from, packet::REG3.to_vec())]);
+        assert_eq!(sends(&second), vec![(from, packet::REG3.to_vec())]);
+        let group = only_group(&receiver);
+        assert_eq!(receiver.link_addresses(group).count(), 1);
+    }
+
+    #[test]
+    fn reg_09_reg1_from_registered_address_gets_reg_err() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let actions = handle(
+            &mut receiver,
+            from,
+            &packet::reg1(&SENDER_ID, &[0u8; ID_LEN]),
+            now,
+        );
+        assert_eq!(sends(&actions), vec![(from, packet::REG_ERR.to_vec())]);
+    }
+
+    #[test]
+    fn reg_10_reg2_from_another_group_gets_reg_err() {
+        let (mut receiver, now) = harness();
+        let first = register_link(&mut receiver, addr(1), now);
+        let _ = join_link(&mut receiver, addr(1), &first, now);
+        let second = register_link(&mut receiver, addr(2), now);
+        let _ = join_link(&mut receiver, addr(2), &second, now);
+        let actions = join_link(&mut receiver, addr(2), &first, now);
+        assert_eq!(sends(&actions), vec![(addr(2), packet::REG_ERR.to_vec())]);
+    }
+
+    // --- pending groups (TMO-04/06, SEC-04) ---
+
+    #[test]
+    fn reg_tmo_04_pending_group_expires() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let actions = tick(&mut receiver, now + DEFAULT_PENDING_GROUP_TIMEOUT);
+        assert!(has_close(&actions), "the pending group must be dropped");
+        let actions = join_link(
+            &mut receiver,
+            addr(1),
+            &id,
+            now + DEFAULT_PENDING_GROUP_TIMEOUT,
+        );
+        assert_eq!(sends(&actions), vec![(addr(1), packet::REG_NGP.to_vec())]);
+    }
+
+    #[test]
+    fn reg_tmo_04_pending_group_survives_just_under_timeout() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let almost = now + DEFAULT_PENDING_GROUP_TIMEOUT - Duration::from_millis(1);
+        let actions = join_link(&mut receiver, addr(1), &id, almost);
+        assert_eq!(sends(&actions), vec![(addr(1), packet::REG3.to_vec())]);
+    }
+
+    #[test]
+    fn reg_tmo_06_default_pending_timeout_is_within_spec() {
+        let config = Config::default();
+        assert!(config.pending_group_timeout >= Duration::from_secs(4));
+        assert!(config.pending_group_timeout <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn reg_sec_04_pending_group_per_source_is_replaced() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let first = register_link(&mut receiver, from, now);
+        let second = register_link(&mut receiver, from, now);
+        assert_eq!(receiver.groups.len(), 1, "one pending group per source");
+        let actions = join_link(&mut receiver, from, &first, now);
+        // The first pending group was replaced, so its id no longer matches while
+        // this address is pending: REG_ERR, as BELABOX answers a mismatched REG2
+        // from a pending address.
+        assert_eq!(sends(&actions), vec![(from, packet::REG_ERR.to_vec())]);
+        let actions = join_link(&mut receiver, from, &second, now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+    }
+
+    #[test]
+    fn reg_pending_group_is_completed_by_srt_data() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let _id = register_link(&mut receiver, from, now);
+        let datagram = data_packet(7);
+        let actions = handle(&mut receiver, from, &datagram, now);
+        assert_eq!(forwards(&actions).len(), 1);
+        assert!(
+            actions
+                .as_slice()
+                .iter()
+                .any(|action| matches!(action, Action::OpenGroup { .. })),
+            "establishing a group opens its upstream"
+        );
+        let keepalive = packet::keepalive_bare();
+        let actions = handle(&mut receiver, from, &keepalive, now);
+        assert_eq!(sends(&actions), vec![(from, keepalive.to_vec())]);
+    }
+
+    // --- link timeout (TMO-01/03/05) ---
+
+    #[test]
+    fn reg_tmo_01_link_is_not_removed_before_timeout() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let just_before = now + DEFAULT_LINK_TIMEOUT - Duration::from_millis(1);
+        let actions = tick(&mut receiver, just_before);
+        assert!(!has_close(&actions));
+        let keepalive = packet::keepalive_bare();
+        let actions = handle(&mut receiver, from, &keepalive, just_before);
+        assert_eq!(sends(&actions), vec![(from, keepalive.to_vec())]);
+    }
+
+    #[test]
+    fn reg_tmo_01_link_is_removed_after_timeout() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let actions = tick(&mut receiver, now + DEFAULT_LINK_TIMEOUT);
+        assert!(has_close(&actions));
+        let actions = handle(
+            &mut receiver,
+            from,
+            &packet::keepalive_bare(),
+            now + DEFAULT_LINK_TIMEOUT,
+        );
+        assert!(actions.is_empty(), "a timed-out link is not answered");
+    }
+
+    #[test]
+    fn reg_tmo_01_keepalive_counts_as_activity() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let _ = handle(
+            &mut receiver,
+            from,
+            &packet::keepalive_bare(),
+            now + Duration::from_secs(3),
+        );
+        // Relative to the configured timeout, not a hard-coded 4 s.
+        let actions = tick(
+            &mut receiver,
+            now + Duration::from_secs(3) + DEFAULT_LINK_TIMEOUT - Duration::from_millis(100),
+        );
+        assert!(
+            !has_close(&actions),
+            "activity at 3 s extends the link by the whole timeout"
+        );
+        let actions = tick(
+            &mut receiver,
+            now + Duration::from_secs(3) + DEFAULT_LINK_TIMEOUT + Duration::from_millis(100),
+        );
+        assert!(has_close(&actions));
+    }
+
+    #[test]
+    fn reg_tmo_01_srt_datagram_counts_as_activity() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let _ = handle(
+            &mut receiver,
+            from,
+            &control_packet(),
+            now + Duration::from_secs(3),
+        );
+        let actions = tick(
+            &mut receiver,
+            now + Duration::from_secs(3) + DEFAULT_LINK_TIMEOUT - Duration::from_millis(100),
+        );
+        assert!(!has_close(&actions), "an SRT datagram extends the link");
+        let actions = tick(
+            &mut receiver,
+            now + Duration::from_secs(3) + DEFAULT_LINK_TIMEOUT + Duration::from_millis(100),
+        );
+        assert!(has_close(&actions));
+    }
+
+    #[test]
+    fn reg_tmo_03_group_is_removed_when_last_link_is_gone() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let _ = join_link(&mut receiver, from, &id, now);
+        let after = now + DEFAULT_LINK_TIMEOUT;
+        let actions = tick(&mut receiver, after);
+        assert!(has_close(&actions));
+        let actions = join_link(&mut receiver, from, &id, after);
+        assert_eq!(sends(&actions), vec![(from, packet::REG_NGP.to_vec())]);
+    }
+
+    // --- keepalive (KA-02/03, FMT-07) ---
+
+    #[test]
+    fn reg_ka_02_keepalive_is_answered_on_the_same_link() {
+        let (mut receiver, now) = harness();
+        let first = addr(1);
+        let second = addr(2);
+        let id = register_link(&mut receiver, first, now);
+        let _ = join_link(&mut receiver, first, &id, now);
+        let _ = join_link(&mut receiver, second, &id, now);
+        let actions = handle(&mut receiver, first, &packet::keepalive_bare(), now);
+        assert_eq!(
+            sends(&actions),
+            vec![(first, packet::keepalive_bare().to_vec())],
+            "the answer goes to the link that sent the KEEPALIVE"
+        );
+    }
+
+    #[test]
+    fn reg_ka_03_keepalive_echo_is_byte_identical() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let stats = KeepaliveStats {
+            timestamp: 0x0102_0304_0506_0708,
+            connection_id: 9,
+            window: 10,
+            in_flight: 11,
+            rtt: 12,
+            nak_count: 13,
+            bitrate: 14,
+        };
+        let forms = [
+            packet::keepalive_bare().to_vec(),
+            packet::keepalive_timestamp(0x0102_0304_0506_0708).to_vec(),
+            packet::keepalive_extended(&stats).to_vec(),
+        ];
+        for form in forms {
+            let actions = handle(&mut receiver, from, &form, now);
+            assert_eq!(sends(&actions), vec![(from, form.clone())]);
+        }
+    }
+
+    #[test]
+    fn reg_ka_unregistered_keepalive_is_not_answered() {
+        let (mut receiver, now) = harness();
+        let actions = handle(&mut receiver, addr(1), &packet::keepalive_bare(), now);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn reg_fmt_07_keepalive_timestamp_does_not_change_behaviour() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        for timestamp in [0, u64::MAX, 123_456] {
+            let datagram = packet::keepalive_timestamp(timestamp);
+            let actions = handle(&mut receiver, from, &datagram, now);
+            assert_eq!(
+                sends(&actions),
+                vec![(from, datagram.to_vec())],
+                "the timestamp is the sender's clock, never compared locally"
+            );
+        }
+    }
+
+    // --- data path (DATA-02/03/06) ---
+
+    #[test]
+    fn reg_data_02_srt_data_is_forwarded_unchanged() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let mut datagram = data_packet(0x1234);
+        datagram.extend_from_slice(b"payload");
+        let actions = handle(&mut receiver, from, &datagram, now);
+        assert_eq!(forwards(&actions), vec![(group, datagram)]);
+    }
+
+    #[test]
+    fn reg_data_02_srt_control_from_sender_is_forwarded() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let datagram = control_packet();
+        let actions = handle(&mut receiver, from, &datagram, now);
+        assert_eq!(forwards(&actions), vec![(group, datagram)]);
+        assert!(acked_sequences(&actions).is_empty(), "control is not ACKed");
+    }
+
+    #[test]
+    fn reg_data_02_short_srt_data_is_not_forwarded() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let actions = handle(&mut receiver, from, &[0u8; 15], now);
+        assert!(forwards(&actions).is_empty());
+    }
+
+    #[test]
+    fn reg_data_03_upstream_control_is_fanned_out_to_every_link() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let _ = join_link(&mut receiver, addr(1), &id, now);
+        let _ = join_link(&mut receiver, addr(2), &id, now);
+        let group = only_group(&receiver);
+        let datagram = control_packet();
+        let mut actions = Actions::new();
+        receiver.handle_upstream(group, &datagram, &mut actions);
+        assert_eq!(
+            actions.as_slice(),
+            &[Action::Fanout {
+                group,
+                datagram: datagram.clone()
+            }]
+        );
+        let addresses: BTreeSet<SocketAddr> = receiver.link_addresses(group).collect();
+        assert_eq!(addresses, BTreeSet::from([addr(1), addr(2)]));
+    }
+
+    #[test]
+    fn reg_data_06_upstream_bytes_are_not_modified() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let mut datagram = control_packet();
+        datagram.extend_from_slice(&[0xAA; 32]);
+        let mut actions = Actions::new();
+        receiver.handle_upstream(group, &datagram, &mut actions);
+        match &actions.as_slice()[0] {
+            Action::Fanout { datagram: sent, .. } => assert_eq!(sent, &datagram),
+            other => panic!("expected fanout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reg_data_upstream_srt_data_is_not_fanned_out() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let mut actions = Actions::new();
+        receiver.handle_upstream(group, &data_packet(1), &mut actions);
+        assert!(actions.is_empty(), "only control packets are fanned out");
+    }
+
+    // --- ACK batching (ACK-01/02/05/06/07) ---
+
+    #[test]
+    fn reg_ack_01_repeats_are_counted() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let mut acked = Vec::new();
+        for _ in 0..10 {
+            acked = acked_sequences(&handle(&mut receiver, from, &data_packet(42), now));
+        }
+        assert_eq!(acked, vec![42; 10]);
+    }
+
+    #[test]
+    fn reg_ack_02_ack_after_ten_packets() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        for sequence in 0..9 {
+            let actions = handle(&mut receiver, from, &data_packet(sequence), now);
+            assert!(acked_sequences(&actions).is_empty(), "no ACK before 10");
+        }
+        let actions = handle(&mut receiver, from, &data_packet(9), now);
+        assert_eq!(acked_sequences(&actions), (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reg_ack_05_one_sequence_number_per_packet() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let mut sequences = Vec::new();
+        let mut acked = Vec::new();
+        for round in 0..10u32 {
+            sequences.push(1000 + round);
+            acked = acked_sequences(&handle(
+                &mut receiver,
+                from,
+                &data_packet(1000 + round),
+                now,
+            ));
+        }
+        assert_eq!(acked, sequences);
+        assert_eq!(acked.len(), 10);
+    }
+
+    #[test]
+    fn reg_ack_06_ack_is_sent_in_the_same_call_as_the_tenth_packet() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        for sequence in 0..9 {
+            let _ = handle(&mut receiver, from, &data_packet(sequence), now);
+        }
+        // No time passes: the ACK must be emitted by the tenth call itself.
+        let actions = handle(&mut receiver, from, &data_packet(9), now);
+        assert_eq!(acked_sequences(&actions).len(), 10);
+    }
+
+    #[test]
+    fn reg_ack_07_sequence_numbers_in_arrival_order() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let order = [9u32, 3, 7, 1, 8, 0, 6, 2, 5, 4];
+        let mut acked = Vec::new();
+        for sequence in order {
+            acked = acked_sequences(&handle(&mut receiver, from, &data_packet(sequence), now));
+        }
+        assert_eq!(acked, order.to_vec());
+    }
+
+    #[test]
+    fn reg_ack_is_sent_only_on_the_acknowledged_link() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let _ = join_link(&mut receiver, addr(1), &id, now);
+        let _ = join_link(&mut receiver, addr(2), &id, now);
+        let mut acked = Vec::new();
+        for sequence in 0..10u32 {
+            let actions = handle(&mut receiver, addr(2), &data_packet(sequence), now);
+            acked.extend(acked_sequences(&actions));
+            for (to, datagram) in sends(&actions) {
+                if matches!(SrtlaPacket::parse(&datagram), Ok(SrtlaPacket::Ack(_))) {
+                    assert_eq!(to, addr(2), "an ACK goes only to the link it acknowledges");
+                }
+            }
+        }
+        assert_eq!(acked.len(), 10);
+    }
+
+    #[test]
+    fn reg_ack_partial_batch_stays_pending() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        for sequence in 0..5 {
+            let _ = handle(&mut receiver, from, &data_packet(sequence), now);
+        }
+        let actions = tick(&mut receiver, now + Duration::from_secs(1));
+        assert!(
+            acked_sequences(&actions).is_empty(),
+            "no timer flush is required"
+        );
+        let mut acked = Vec::new();
+        for sequence in 5..10 {
+            acked = acked_sequences(&handle(&mut receiver, from, &data_packet(sequence), now));
+        }
+        assert_eq!(acked, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reg_ack_sequence_masks_top_bit() {
+        assert_eq!(srt_sequence(&[0xFF, 0xFF, 0xFF, 0xFF]), 0x7FFF_FFFF);
+        assert_eq!(srt_sequence(&[0x7F, 0xFF, 0xFF, 0xFE]), 0x7FFF_FFFE);
+        assert_eq!(srt_sequence(&[0x00]), 0);
+    }
+
+    // --- limits (SEC-01/02/05/06/07, groups bounded) ---
+
+    #[test]
+    fn reg_sec_05_at_least_eight_links_are_accepted() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        for port in 1..=8 {
+            let actions = join_link(&mut receiver, addr(port), &id, now);
+            assert_eq!(sends(&actions), vec![(addr(port), packet::REG3.to_vec())]);
+        }
+        let group = only_group(&receiver);
+        assert_eq!(receiver.link_addresses(group).count(), 8);
+    }
+
+    #[test]
+    fn reg_sec_05_links_per_group_are_limited() {
+        let config = Config {
+            max_links_per_group: 2,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        let id = register_link(&mut receiver, addr(1), now);
+        let _ = join_link(&mut receiver, addr(1), &id, now);
+        let _ = join_link(&mut receiver, addr(2), &id, now);
+        let actions = join_link(&mut receiver, addr(3), &id, now);
+        assert_eq!(sends(&actions), vec![(addr(3), packet::REG_ERR.to_vec())]);
+    }
+
+    #[test]
+    fn reg_groups_are_bounded() {
+        let config = Config {
+            max_groups: 4,
+            registration_burst: 100,
+            registration_per_second: 100,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        for port in 1..=20 {
+            let _ = register_link(&mut receiver, addr(port), now);
+            assert!(receiver.groups.len() <= 4, "groups stay bounded");
+        }
+        assert_eq!(receiver.groups.len(), 4);
+    }
+
+    #[test]
+    fn reg_groups_are_bounded_when_established() {
+        let config = Config {
+            max_groups: 4,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        for port in 1..=4 {
+            let id = register_link(&mut receiver, addr(port), now);
+            let _ = join_link(&mut receiver, addr(port), &id, now);
+        }
+        assert_eq!(receiver.groups.len(), 4);
+        let actions = handle(
+            &mut receiver,
+            addr(5),
+            &packet::reg1(&SENDER_ID, &[0u8; ID_LEN]),
+            now,
+        );
+        assert!(
+            sends(&actions).is_empty(),
+            "with no pending group to evict, REG1 is not answered"
+        );
+    }
+
+    #[test]
+    fn reg_sec_06_registration_rate_is_limited_per_source_ip() {
+        let config = Config {
+            registration_burst: 2,
+            registration_per_second: 0,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        let _ = register_link(&mut receiver, addr(1), now);
+        let _ = register_link(&mut receiver, addr(2), now);
+        let actions = handle(
+            &mut receiver,
+            addr(3),
+            &packet::reg1(&SENDER_ID, &[0u8; ID_LEN]),
+            now,
+        );
+        assert!(
+            sends(&actions).is_empty(),
+            "the third registration is limited"
+        );
+        // Another IP has its own bucket.
+        let other = SocketAddr::from(([10, 0, 0, 1], 1));
+        let _ = register_link(&mut receiver, other, now);
+    }
+
+    #[test]
+    fn reg_sec_06_registration_rate_refills() {
+        let config = Config {
+            registration_burst: 1,
+            registration_per_second: 1,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        let _ = register_link(&mut receiver, addr(1), now);
+        let actions = handle(
+            &mut receiver,
+            addr(2),
+            &packet::reg1(&SENDER_ID, &[0u8; ID_LEN]),
+            now,
+        );
+        assert!(sends(&actions).is_empty());
+        let later = now + Duration::from_secs(1);
+        let _ = register_link(&mut receiver, addr(3), later);
+    }
+
+    #[test]
+    fn reg_sec_07_answers_are_not_longer_than_requests() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let request = packet::reg1(&SENDER_ID, &[0u8; ID_LEN]);
+        let actions = handle(&mut receiver, from, &request, now);
+        let answer = sends(&actions).remove(0).1;
+        assert!(answer.len() <= request.len());
+        let id = match SrtlaPacket::parse(&answer) {
+            Ok(SrtlaPacket::Reg2 { receiver_id, .. }) => *receiver_id,
+            other => panic!("expected REG2, got {other:?}"),
+        };
+        let request = packet::reg2(&SENDER_ID, &id);
+        let actions = join_link(&mut receiver, from, &id, now);
+        let answer = sends(&actions).remove(0).1;
+        assert!(answer.len() <= request.len());
+        let keepalive = packet::keepalive_timestamp(1);
+        let actions = handle(&mut receiver, from, &keepalive, now);
+        let answer = sends(&actions).remove(0).1;
+        assert_eq!(answer.len(), keepalive.len());
+    }
+
+    #[test]
+    fn reg_sec_01_group_id_is_redacted_in_debug_output() {
+        let id = ReceiverId([0xAB; ID_LEN]);
+        let text = format!("{id:?}");
+        assert_eq!(text, "ReceiverId(<redacted>)");
+        assert!(!text.contains("171"));
+        assert!(!text.to_lowercase().contains("ab"));
+    }
+
+    #[test]
+    fn reg_sec_02_id_comparison_is_constant_time_over_all_bytes() {
+        let zero = [0u8; ID_LEN];
+        assert!(constant_time_eq(&zero, &zero));
+        let mut first = zero;
+        first[0] = 1;
+        assert!(!constant_time_eq(&first, &zero));
+        let mut last = zero;
+        last[ID_LEN - 1] = 1;
+        assert!(
+            !constant_time_eq(&last, &zero),
+            "a difference in the last byte must still be found"
+        );
+    }
+
+    #[test]
+    fn reg_v4_and_v6_links_can_join_one_group() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr6(1), now);
+        let v6 = join_link(&mut receiver, addr6(1), &id, now);
+        let v4 = join_link(&mut receiver, addr(2), &id, now);
+        assert_eq!(sends(&v6), vec![(addr6(1), packet::REG3.to_vec())]);
+        assert_eq!(sends(&v4), vec![(addr(2), packet::REG3.to_vec())]);
+    }
+
+    #[test]
+    fn reg_13_receiver_id_is_128_random_bytes() {
+        let (mut receiver, now) = harness();
+        let first = register_link(&mut receiver, addr(1), now);
+        let second = register_link(&mut receiver, addr(2), now);
+        assert_ne!(first, second, "each REG2 answer carries a fresh random ID");
+        assert_ne!(first, [0u8; ID_LEN]);
+    }
+
+    #[test]
+    fn reg_fmt_04_reg_nak_is_never_sent() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        for sender in [from, addr(2)] {
+            let actions = handle(&mut receiver, sender, &[0x92, 0x12], now);
+            assert!(actions.is_empty(), "REG_NAK is reserved and never answered");
+        }
+    }
+}

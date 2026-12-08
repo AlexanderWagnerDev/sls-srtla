@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Webhook events actually leave the process.
+//!
+//! The unit tests prove the signing and the queue. This test proves the wiring: a
+//! registry transition installed by the server must reach a real HTTP endpoint. A
+//! missing hook would leave every webhook silently dead, which no unit test catches.
+
+use server::auth::{Auth, BruteForce};
+use server::config::Config;
+use server::db::Store;
+use server::registry::{Registry, TransitionKind};
+use server::webhooks::EventKind;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+struct Received {
+    request: String,
+}
+
+/// Accept one HTTP request, answer 200, return the raw request text.
+fn one_shot_server(listener: TcpListener) -> std::thread::JoinHandle<Received> {
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .unwrap();
+        Received { request }
+    })
+}
+
+#[test]
+fn a_publisher_transition_reaches_a_real_endpoint() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let received = one_shot_server(listener);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wh.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    store
+        .create_webhook(
+            &hook_url,
+            &["publisher.connected".to_string()],
+            Some("s3cret"),
+        )
+        .unwrap();
+
+    let mut config = Config::default();
+    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.srtla.enabled = false;
+    config.server.worker_threads = 1;
+    config.server.shutdown_grace = Duration::from_millis(50);
+    config.validate().unwrap();
+
+    let auth = Arc::new(Auth::new(
+        store.snapshot(),
+        None,
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+    ));
+    let mut server = server::runtime::Server::start(
+        config,
+        Arc::clone(&store),
+        auth,
+        server::srtla_glue::RealPeer::new(),
+    )
+    .unwrap();
+    // This installs the registry transition hook.
+    let _shared = server.start_webhooks();
+
+    // A real registry transition, exactly as a handshake would produce.
+    let registry: Arc<Registry> = Arc::clone(&_shared.registry);
+    let entry = registry.entry(1, "live_hooked");
+    let session = Arc::new(server::registry::PublisherSession {
+        stream_id: 1,
+        publisher_key: "live_hooked".into(),
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        started: Instant::now(),
+        worker: 0,
+        bytes_received: std::sync::atomic::AtomicU64::new(0),
+        packets_received: std::sync::atomic::AtomicU64::new(0),
+        kick: std::sync::atomic::AtomicBool::new(false),
+    });
+    registry.set_publisher(&entry, session);
+
+    let delivered = received.join().unwrap();
+    let lower = delivered.request.to_ascii_lowercase();
+    assert!(
+        lower.starts_with("post /hook http/1.1"),
+        "{}",
+        delivered.request
+    );
+    assert!(
+        lower.contains("x-signature: sha256="),
+        "{}",
+        delivered.request
+    );
+    let body_start = delivered.request.find("\r\n\r\n").expect("headers end");
+    let body = &delivered.request[body_start + 4..];
+    assert!(body.contains("publisher.connected"), "{body}");
+    assert!(body.contains("live_hooked"), "{body}");
+
+    // The signature must verify against the secret with the body that was sent.
+    let timestamp_header = delivered
+        .request
+        .to_ascii_lowercase()
+        .lines()
+        .find(|l| l.starts_with("x-timestamp:"))
+        .map(|l| l["x-timestamp:".len()..].trim().to_string())
+        .expect("x-timestamp header");
+    let signature = delivered
+        .request
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("x-signature:"))
+        .map(|l| l["x-signature:".len()..].trim().to_string())
+        .expect("x-signature header");
+    let ts: u64 = timestamp_header.parse().expect("numeric timestamp");
+    assert!(
+        server::webhooks::verify(b"s3cret", ts, body.as_bytes(), &signature),
+        "the signature must verify over the exact body"
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn an_offline_transition_is_published_too() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let received = one_shot_server(listener);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("o.db"), true, false, false, None).unwrap();
+    store
+        .create_webhook(&hook_url, &["stream.offline".to_string()], None)
+        .unwrap();
+
+    let mut config = Config::default();
+    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.srtla.enabled = false;
+    config.server.worker_threads = 1;
+    config.server.shutdown_grace = Duration::from_millis(50);
+    config.validate().unwrap();
+
+    let auth = Arc::new(Auth::new(
+        store.snapshot(),
+        None,
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+    ));
+    let mut server = server::runtime::Server::start(
+        config,
+        Arc::clone(&store),
+        auth,
+        server::srtla_glue::RealPeer::new(),
+    )
+    .unwrap();
+    let shared = server.start_webhooks();
+
+    // A publisher that arrives and leaves must produce `stream.offline`.
+    let entry = shared.registry.entry(1, "live_flap");
+    let session = Arc::new(server::registry::PublisherSession {
+        stream_id: 1,
+        publisher_key: "live_flap".into(),
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        started: Instant::now(),
+        worker: 0,
+        bytes_received: std::sync::atomic::AtomicU64::new(0),
+        packets_received: std::sync::atomic::AtomicU64::new(0),
+        kick: std::sync::atomic::AtomicBool::new(false),
+    });
+    shared.registry.set_publisher(&entry, session);
+    shared.registry.clear_publisher(&entry);
+
+    let delivered = received.join().unwrap();
+    assert!(
+        delivered.request.contains("stream.offline"),
+        "{}",
+        delivered.request
+    );
+    let _ = EventKind::StreamOffline;
+    let _ = TransitionKind::StreamOffline;
+    server.shutdown();
+}

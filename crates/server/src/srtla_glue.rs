@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! The bridge between an SRTLA group and the internal SRT listener.
+//!
+//! Every SRTLA group forwards to the internal SRT listener over its own connected
+//! UDP socket. libsrt therefore sees `127.0.0.1:<group port>` as the peer, and the
+//! listen callback needs the real uplink addresses of that group. This module owns
+//! that mapping.
+//!
+//! Two invariants make the design safe:
+//!
+//! 1. The internal listener binds loopback only, so a remote peer cannot reach it.
+//! 2. The callback refuses any loopback peer whose port is not in the map, so a
+//!    local process cannot impersonate a publisher.
+
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Maps an internal loopback port to the uplink addresses of its SRTLA group.
+#[derive(Debug, Default)]
+pub struct RealPeer {
+    groups: RwLock<HashMap<u16, Vec<IpAddr>>>,
+}
+
+impl RealPeer {
+    /// An empty map.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Register the group that owns a local port.
+    pub fn bind(&self, local_port: u16, uplinks: Vec<IpAddr>) {
+        self.groups.write().insert(local_port, uplinks);
+    }
+
+    /// Replace the uplink list of a known group, keeping the port.
+    pub fn update(&self, local_port: u16, uplinks: Vec<IpAddr>) {
+        let mut map = self.groups.write();
+        if let Some(slot) = map.get_mut(&local_port) {
+            *slot = uplinks;
+        }
+    }
+
+    /// Remove a group's mapping.
+    pub fn unbind(&self, local_port: u16) {
+        self.groups.write().remove(&local_port);
+    }
+
+    /// The primary uplink address for a loopback peer.
+    ///
+    /// The primary is the first registered link, which is what the ban list and
+    /// the takeover check should see. `None` when the port is not a known group.
+    #[must_use]
+    pub fn primary(&self, local: SocketAddr) -> Option<IpAddr> {
+        let port = local.port();
+        self.groups
+            .read()
+            .get(&port)
+            .and_then(|v| v.first().copied())
+    }
+
+    /// All uplinks of a loopback peer.
+    #[must_use]
+    pub fn all(&self, local: SocketAddr) -> Option<Vec<IpAddr>> {
+        self.groups.read().get(&local.port()).cloned()
+    }
+
+    /// Whether a port belongs to a known group.
+    #[must_use]
+    pub fn knows(&self, local_port: u16) -> bool {
+        self.groups.read().contains_key(&local_port)
+    }
+
+    /// Number of registered groups; for metrics.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.groups.read().len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.groups.read().is_empty()
+    }
+}
+
+/// Live SRTLA state the API and `/metrics` read.
+#[derive(Debug, Default)]
+pub struct SrtlaStatus {
+    counters: parking_lot::Mutex<srtla::receiver::Counters>,
+    groups: std::sync::atomic::AtomicUsize,
+    links: std::sync::atomic::AtomicUsize,
+    /// Per-stream link statistics, refreshed by the SRTLA thread.
+    per_stream: parking_lot::Mutex<HashMap<i64, Vec<srtla::receiver::LinkStats>>>,
+    /// Local port of a group's upstream socket to the stream it carries.
+    stream_of_port: parking_lot::Mutex<HashMap<u16, i64>>,
+}
+
+impl SrtlaStatus {
+    /// Store a fresh counter snapshot.
+    pub fn update(&self, counters: srtla::receiver::Counters, groups: usize, links: usize) {
+        *self.counters.lock() = counters;
+        self.groups
+            .store(groups, std::sync::atomic::Ordering::Relaxed);
+        self.links
+            .store(links, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn counters(&self) -> srtla::receiver::Counters {
+        *self.counters.lock()
+    }
+
+    #[must_use]
+    pub fn groups(&self) -> usize {
+        self.groups.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn links(&self) -> usize {
+        self.links.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Remember that the group behind `local_port` carries `stream_id`.
+    ///
+    /// The internal gate calls this after it resolved the uplink, so the statistics
+    /// aggregator can attribute a group's links to a stream.
+    pub fn bind_stream(&self, local_port: u16, stream_id: i64) {
+        self.stream_of_port.lock().insert(local_port, stream_id);
+    }
+
+    /// Drop a group's stream binding when the group disappears.
+    pub fn unbind_port(&self, local_port: u16) {
+        if let Some(stream_id) = self.stream_of_port.lock().remove(&local_port) {
+            self.per_stream.lock().remove(&stream_id);
+        }
+    }
+
+    /// Replace the per-stream statistics.
+    pub fn set_per_stream(&self, stats: HashMap<i64, Vec<srtla::receiver::LinkStats>>) {
+        *self.per_stream.lock() = stats;
+    }
+
+    /// Link statistics for one stream, if the SRTLA receiver knows it.
+    #[must_use]
+    pub fn links_for(&self, stream_id: i64) -> Option<Vec<srtla::receiver::LinkStats>> {
+        self.per_stream.lock().get(&stream_id).cloned()
+    }
+
+    /// Port-to-stream bindings, for the aggregator.
+    #[must_use]
+    pub fn bindings(&self) -> HashMap<u16, i64> {
+        self.stream_of_port.lock().clone()
+    }
+}
+
+/// Handle the runtime keeps to stop the SRTLA thread.
+#[derive(Debug)]
+pub struct SrtlaHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub status: Arc<SrtlaStatus>,
+    pub upstream_addr: SocketAddr,
+}
+
+impl SrtlaHandle {
+    /// Signal the SRTLA thread and wait for it.
+    pub fn shutdown(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Start the SRTLA receiver on its own thread.
+///
+/// The upstream target is the internal loopback SRT listener. After every poll the
+/// driver publishes its group→uplink bindings into `real_peer`, which is what lets
+/// the listen callback resolve the real client address of an SRTLA publisher.
+///
+/// # Errors
+/// Fails when the socket cannot be bound.
+pub fn spawn(
+    listen: SocketAddr,
+    upstream: SocketAddr,
+    receiver_cfg: srtla::Config,
+    status: Arc<SrtlaStatus>,
+    real_peer: Arc<RealPeer>,
+) -> Result<SrtlaHandle, String> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let status_thread = Arc::clone(&status);
+    let mut driver =
+        srtla::Driver::new(listen, upstream, receiver_cfg).map_err(|e| e.to_string())?;
+    let bound = driver.local_addr().map_err(|e| e.to_string())?;
+
+    let thread = std::thread::Builder::new()
+        .name("srtla-rx".into())
+        .spawn(move || {
+            // Ports currently bound to a group; a port that disappears from the
+            // driver must disappear from the map, otherwise a stale entry could
+            // authorise a new publisher against an old uplink.
+            let mut known: std::collections::HashSet<u16> = std::collections::HashSet::new();
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(e) = driver.poll_once(Some(Duration::from_millis(100))) {
+                    tracing::error!(error = %e, "srtla poll failed");
+                    break;
+                }
+                let bindings = driver.group_bindings();
+                let mut current = std::collections::HashSet::with_capacity(bindings.len());
+                for (port, uplinks) in bindings {
+                    current.insert(port);
+                    let ips: Vec<IpAddr> = uplinks.into_iter().map(|a| a.ip()).collect();
+                    if known.contains(&port) {
+                        real_peer.update(port, ips);
+                    } else {
+                        real_peer.bind(port, ips);
+                    }
+                }
+                for stale in known.difference(&current) {
+                    real_peer.unbind(*stale);
+                    status_thread.unbind_port(*stale);
+                }
+                known = current;
+
+                let groups = driver.group_links();
+                let links: usize = groups
+                    .iter()
+                    .map(|(_, g)| driver.receiver().link_count(*g))
+                    .sum();
+                status_thread.update(driver.counters(), driver.receiver().groups().len(), links);
+
+                // Publish per-link statistics for every group a stream is bound to,
+                // so `stats.v1` reports real links instead of `null`.
+                let port_to_stream = status_thread.bindings();
+                if !port_to_stream.is_empty() {
+                    let now = std::time::Instant::now();
+                    let mut per_stream: HashMap<i64, Vec<srtla::receiver::LinkStats>> =
+                        HashMap::new();
+                    for (port, group) in groups {
+                        if let Some(stream_id) = port_to_stream.get(&port) {
+                            per_stream
+                                .entry(*stream_id)
+                                .or_default()
+                                .extend(driver.receiver().link_stats(group, now));
+                        }
+                    }
+                    status_thread.set_per_stream(per_stream);
+                }
+            }
+            // Drop every mapping before the driver closes its sockets.
+            for port in known {
+                real_peer.unbind(port);
+                status_thread.unbind_port(port);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    tracing::info!(addr = %bound, upstream = %upstream, "SRTLA receiver started");
+    Ok(SrtlaHandle {
+        stop,
+        thread: Some(thread),
+        status,
+        upstream_addr: bound,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+    #[test]
+    fn a_bound_port_resolves_to_its_primary_uplink() {
+        let map = RealPeer::new();
+        map.bind(40001, vec![ip("203.0.113.7"), ip("198.51.100.9")]);
+        let local: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        assert_eq!(map.primary(local), Some(ip("203.0.113.7")));
+        assert_eq!(map.all(local).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_port_has_no_uplink_and_is_refused() {
+        let map = RealPeer::new();
+        let local: SocketAddr = "127.0.0.1:65000".parse().unwrap();
+        assert_eq!(map.primary(local), None);
+        assert!(!map.knows(65000));
+    }
+
+    #[test]
+    fn unbinding_removes_the_mapping() {
+        let map = RealPeer::new();
+        map.bind(1, vec![ip("203.0.113.1")]);
+        assert!(map.knows(1));
+        map.unbind(1);
+        assert!(!map.knows(1));
+    }
+
+    #[test]
+    fn updating_replaces_the_uplinks_of_a_known_port() {
+        let map = RealPeer::new();
+        map.bind(7, vec![ip("203.0.113.1")]);
+        map.update(7, vec![ip("203.0.113.2"), ip("203.0.113.3")]);
+        let local: SocketAddr = "127.0.0.1:7".parse().unwrap();
+        assert_eq!(map.primary(local), Some(ip("203.0.113.2")));
+    }
+
+    #[test]
+    fn an_empty_uplink_list_yields_no_primary() {
+        let map = RealPeer::new();
+        map.bind(9, Vec::new());
+        let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(map.primary(local), None);
+        assert!(map.knows(9));
+    }
+}

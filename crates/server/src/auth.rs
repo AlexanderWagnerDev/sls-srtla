@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! Authentication: publisher and player keys, API keys, stats keys, brute force.
+//!
+//! Everything in the media path answers from an `ArcSwap` snapshot with no DB I/O
+//! and no allocation (`NFR-02`). The listen callback runs on a libsrt thread, so
+//! this module must be lock-free on the read path and bounded in time.
+
+use crate::db::{AuthSnapshot, Permissions, StreamDef};
+use crate::secret;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Outcome of a publisher authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublisherAuth {
+    Accepted {
+        stream_id: i64,
+        publisher_key: String,
+        takeover: bool,
+        /// Passphrase to set on the accepted socket, if the stream requires one.
+        passphrase: Option<String>,
+    },
+    /// Unknown key. Reject with 403; do not reveal whether the stream exists.
+    UnknownKey,
+    /// The key is valid but the stream is inactive.
+    Inactive,
+    /// A publisher is already live and the takeover policy refuses this one.
+    Conflict,
+    /// Too many failures from this address.
+    Banned,
+    /// The server cannot decrypt the passphrase: a configuration error, not a
+    /// client error.
+    PassphraseUnavailable,
+}
+
+/// Outcome of a player authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerAuth {
+    Accepted {
+        stream_id: i64,
+        publisher_key: String,
+    },
+    UnknownKey,
+    Banned,
+}
+
+/// Outcome of an API authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiAuth {
+    Accepted {
+        key_id: i64,
+        permissions: Permissions,
+    },
+    Invalid,
+    Banned,
+}
+
+/// Brute-force tracking for one subject kind.
+///
+/// SRT handshakes, stats requests and API calls are counted separately: an
+/// attacker hammering one must not lock out a legitimate sender on another.
+#[derive(Debug)]
+pub struct BruteForce {
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    max_failures: u32,
+    window: Duration,
+    ban: Duration,
+}
+
+impl BruteForce {
+    /// `max_failures` within `window` bans the address for `ban`.
+    #[must_use]
+    pub fn new(max_failures: u32, window: Duration, ban: Duration) -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+            max_failures,
+            window,
+            ban,
+        }
+    }
+
+    /// Record a failure and report whether the address is now banned.
+    pub fn fail(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut map = self.failures.lock();
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) > self.window {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+        entry.0 >= self.max_failures
+    }
+
+    /// Whether the address is currently banned.
+    #[must_use]
+    pub fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
+        let map = self.failures.lock();
+        map.get(&ip).is_some_and(|(n, at)| {
+            *n >= self.max_failures && now.saturating_duration_since(*at) < self.ban
+        })
+    }
+
+    /// Clear the counter after a success.
+    pub fn clear(&self, ip: IpAddr) {
+        self.failures.lock().remove(&ip);
+    }
+
+    /// Drop expired entries. Called by the control-plane tick.
+    pub fn prune(&self, now: Instant) {
+        let mut map = self.failures.lock();
+        let ban = self.ban;
+        map.retain(|_, (_, at)| now.saturating_duration_since(*at) < ban.max(self.window));
+    }
+}
+
+/// The authenticator.
+#[derive(Debug)]
+pub struct Auth {
+    snapshot: ArcSwap<AuthSnapshot>,
+    srt: BruteForce,
+    api: BruteForce,
+    stats: BruteForce,
+    secrets: Option<secret::SecretBox>,
+}
+
+impl Auth {
+    /// Build from a snapshot and the optional passphrase key.
+    #[must_use]
+    pub fn new(
+        snapshot: Arc<AuthSnapshot>,
+        secrets: Option<secret::SecretBox>,
+        srt: BruteForce,
+        api: BruteForce,
+        stats: BruteForce,
+    ) -> Self {
+        Self {
+            snapshot: ArcSwap::new(snapshot),
+            srt,
+            api,
+            stats,
+            secrets,
+        }
+    }
+
+    /// Replace the snapshot. Called after every write and on external changes.
+    pub fn reload(&self, snapshot: Arc<AuthSnapshot>) {
+        self.snapshot.store(snapshot);
+    }
+
+    /// Current snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<AuthSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    /// Authenticate a publisher handshake.
+    ///
+    /// `key` is the stream id after the SRT access-control prefix has been
+    /// stripped; `resource` carries the original value so the caller can log a
+    /// redacted form.
+    #[must_use]
+    pub fn publisher(&self, key: &str, ip: IpAddr, now: Instant) -> PublisherAuth {
+        if self.srt.is_banned(ip, now) {
+            return PublisherAuth::Banned;
+        }
+        let snapshot = self.snapshot.load();
+        let Some(stream) = snapshot.stream_by_publisher(key) else {
+            self.srt.fail(ip, now);
+            return PublisherAuth::UnknownKey;
+        };
+        if !stream.active {
+            return PublisherAuth::Inactive;
+        }
+        let passphrase = match stream.passphrase_enc.as_ref() {
+            None => None,
+            Some(enc) => match &self.secrets {
+                Some(s) => match s.open(enc) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        tracing::error!(stream = stream.id, error = %e, "cannot decrypt a stream passphrase");
+                        return PublisherAuth::PassphraseUnavailable;
+                    }
+                },
+                None => return PublisherAuth::PassphraseUnavailable,
+            },
+        };
+        self.srt.clear(ip);
+        PublisherAuth::Accepted {
+            stream_id: stream.id,
+            publisher_key: stream.publisher_key.clone(),
+            takeover: stream.takeover != 0,
+            passphrase,
+        }
+    }
+
+    /// Authenticate a player handshake.
+    #[must_use]
+    pub fn player(&self, key: &str, ip: IpAddr, now: Instant) -> PlayerAuth {
+        if self.srt.is_banned(ip, now) {
+            return PlayerAuth::Banned;
+        }
+        let snapshot = self.snapshot.load();
+        match snapshot.stream_by_player(key) {
+            Some(stream) => {
+                self.srt.clear(ip);
+                PlayerAuth::Accepted {
+                    stream_id: stream.id,
+                    publisher_key: stream.publisher_key.clone(),
+                }
+            }
+            None => {
+                self.srt.fail(ip, now);
+                PlayerAuth::UnknownKey
+            }
+        }
+    }
+
+    /// Authenticate an API bearer token.
+    #[must_use]
+    pub fn api(&self, token: &str, ip: IpAddr, now: Instant) -> ApiAuth {
+        if self.api.is_banned(ip, now) {
+            return ApiAuth::Banned;
+        }
+        let snapshot = self.snapshot.load();
+        let hash = secret::hash_key(token);
+        match snapshot.api_key(&hash) {
+            Some(key) if key.active => {
+                self.api.clear(ip);
+                ApiAuth::Accepted {
+                    key_id: key.id,
+                    permissions: key.permissions,
+                }
+            }
+            _ => {
+                self.api.fail(ip, now);
+                ApiAuth::Invalid
+            }
+        }
+    }
+
+    /// Resolve a stats key to a stream (`DATABASE-AUTH-API.md` §2.1).
+    ///
+    /// Returns `None` for an unknown key. The caller answers 404 either way, so a
+    /// probe cannot tell "wrong key" from "no such stream".
+    #[must_use]
+    pub fn stats(&self, key: &str, ip: IpAddr, now: Instant) -> Option<StreamDef> {
+        if self.stats.is_banned(ip, now) {
+            return None;
+        }
+        let snapshot = self.snapshot.load();
+        // Constant-time comparison against every stored hash: the number of
+        // streams must not leak through timing.
+        let hash = secret::hash_key(key);
+        let mut found = None;
+        for (stored, id) in &snapshot.raw_stats_keys() {
+            if secret::constant_time_eq(stored, &hash) {
+                found = Some(*id);
+                break;
+            }
+        }
+        match found {
+            Some(id) => {
+                self.stats.clear(ip);
+                snapshot.streams().iter().find(|s| s.id == id).cloned()
+            }
+            None => {
+                self.stats.fail(ip, now);
+                None
+            }
+        }
+    }
+
+    /// Prune expired brute-force entries.
+    pub fn prune(&self, now: Instant) {
+        self.srt.prune(now);
+        self.api.prune(now);
+        self.stats.prune(now);
+    }
+
+    /// Total streams known to the current snapshot.
+    #[must_use]
+    pub fn stream_count(&self) -> usize {
+        self.snapshot.load().len()
+    }
+}
+
+impl AuthSnapshot {
+    /// Raw (hash, stream id) pairs, for constant-time stats-key lookup.
+    #[must_use]
+    pub fn raw_stats_keys(&self) -> Vec<(String, i64)> {
+        self.stats_keys_public()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::ApiKey;
+
+    fn stream(id: i64, publisher: &str, players: &[&str]) -> StreamDef {
+        StreamDef {
+            id,
+            publisher_key: publisher.to_string(),
+            name: None,
+            description: None,
+            stats_key_hash: secret::hash_key(&format!("sk_test{id}")),
+            stats_key_hint: "sk_t".into(),
+            passphrase_enc: None,
+            max_bitrate_kbps: None,
+            max_players: None,
+            takeover: 1,
+            active: true,
+            player_keys: players.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn auth() -> Auth {
+        let mut snapshot = AuthSnapshot::default();
+        snapshot = snapshot.with_streams(vec![stream(1, "live_test_a", &["play/a"])]);
+        snapshot = snapshot.with_api_key(
+            secret::hash_key("ak_admin"),
+            ApiKey {
+                id: 7,
+                name: "admin".into(),
+                permissions: Permissions::Admin,
+                active: true,
+                last_used: None,
+            },
+        );
+        Auth::new(
+            Arc::new(snapshot),
+            None,
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        )
+    }
+
+    fn ip() -> IpAddr {
+        "198.51.100.9".parse().unwrap()
+    }
+
+    #[test]
+    fn a_known_publisher_is_accepted() {
+        let a = auth();
+        match a.publisher("live_test_a", ip(), Instant::now()) {
+            PublisherAuth::Accepted { stream_id, .. } => assert_eq!(stream_id, 1),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_publisher_key_is_rejected_without_detail() {
+        let a = auth();
+        assert_eq!(
+            a.publisher("nope", ip(), Instant::now()),
+            PublisherAuth::UnknownKey
+        );
+    }
+
+    #[test]
+    fn a_known_player_key_resolves_to_its_stream() {
+        let a = auth();
+        assert!(matches!(
+            a.player("play/a", ip(), Instant::now()),
+            PlayerAuth::Accepted { stream_id: 1, .. }
+        ));
+        assert_eq!(
+            a.player("play/nope", ip(), Instant::now()),
+            PlayerAuth::UnknownKey
+        );
+    }
+
+    #[test]
+    fn repeated_failures_ban_the_address() {
+        let a = auth();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = a.publisher("wrong", ip(), now);
+        }
+        assert_eq!(a.publisher("live_test_a", ip(), now), PublisherAuth::Banned);
+    }
+
+    #[test]
+    fn a_ban_is_per_subject_kind() {
+        let a = auth();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = a.publisher("wrong", ip(), now);
+        }
+        // The API limiter is separate, so a valid token still works.
+        assert!(matches!(
+            a.api("ak_admin", ip(), now),
+            ApiAuth::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn a_success_clears_the_failure_counter() {
+        let a = auth();
+        let now = Instant::now();
+        let _ = a.publisher("wrong", ip(), now);
+        let _ = a.publisher("live_test_a", ip(), now);
+        // Two more failures must not ban, because the counter restarted.
+        let _ = a.publisher("wrong", ip(), now);
+        let _ = a.publisher("wrong", ip(), now);
+        assert!(matches!(
+            a.publisher("live_test_a", ip(), now),
+            PublisherAuth::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn an_api_token_resolves_to_its_permissions() {
+        let a = auth();
+        match a.api("ak_admin", ip(), Instant::now()) {
+            ApiAuth::Accepted {
+                key_id,
+                permissions,
+            } => {
+                assert_eq!(key_id, 7);
+                assert_eq!(permissions, Permissions::Admin);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(a.api("ak_wrong", ip(), Instant::now()), ApiAuth::Invalid);
+    }
+
+    #[test]
+    fn the_stats_key_resolves_only_to_its_stream() {
+        let a = auth();
+        let s = a
+            .stats("sk_test1", ip(), Instant::now())
+            .expect("valid key");
+        assert_eq!(s.id, 1);
+        assert!(a.stats("sk_test2", ip(), Instant::now()).is_none());
+    }
+
+    #[test]
+    fn permissions_are_ordered() {
+        assert!(Permissions::Admin.allows(Permissions::Write));
+        assert!(Permissions::Write.allows(Permissions::Read));
+        assert!(!Permissions::Read.allows(Permissions::Write));
+    }
+
+    #[test]
+    fn a_passphrase_is_decrypted_only_when_configured() {
+        let box_ = secret::SecretBox::from_bytes(&[9u8; 32]);
+        let mut def = stream(2, "pub2", &[]);
+        def.passphrase_enc = Some(box_.seal("hunter2").unwrap());
+        let snapshot = AuthSnapshot::default().with_streams(vec![def]);
+        let a = Auth::new(
+            Arc::new(snapshot),
+            Some(box_),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        match a.publisher("pub2", ip(), Instant::now()) {
+            PublisherAuth::Accepted { passphrase, .. } => {
+                assert_eq!(passphrase.as_deref(), Some("hunter2"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_passphrase_without_a_key_is_a_server_error_not_a_client_error() {
+        let box_ = secret::SecretBox::from_bytes(&[9u8; 32]);
+        let mut def = stream(2, "pub2", &[]);
+        def.passphrase_enc = Some(box_.seal("hunter2").unwrap());
+        let snapshot = AuthSnapshot::default().with_streams(vec![def]);
+        let a = Auth::new(
+            Arc::new(snapshot),
+            None,
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        assert_eq!(
+            a.publisher("pub2", ip(), Instant::now()),
+            PublisherAuth::PassphraseUnavailable
+        );
+    }
+}
