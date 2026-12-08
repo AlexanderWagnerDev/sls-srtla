@@ -189,11 +189,16 @@ jobs:
           cp User.template.xcconfig Config/User.xcconfig
           xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
           # The pinned VRMKit does not compile with the runner's Swift:
-          # Optional.map is ambiguous with SwiftUI's Gesture.map. Patch the
-          # resolved checkout; it fails loudly if the line is gone. SPM may
-          # leave the checkout read-only.
+          # Optional.map is ambiguous with SwiftUI's Gesture.map, and
+          # defaultShaders crosses actor boundaries. Patch the resolved
+          # checkout; it fails loudly if the line is gone. SPM may leave the
+          # checkout read-only.
           chmod -R u+w build/SourcePackages/checkouts/VRMKit
           python3 ../scripts/patch-moblin-vrmkit.py build/SourcePackages/checkouts/VRMKit
+          # One expression in Moblin's own code exceeds the Swift type checker's
+          # time budget on this toolchain.
+          python3 ../scripts/patch-moblin-scene-editor.py \
+            Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.swift
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
