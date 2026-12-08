@@ -28,6 +28,7 @@ PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 
 START_WORDS = re.compile(r"(?i)\b(start|go live|stream|connect|live|publish|begin)\b")
+ONBOARD_WORDS = re.compile(r"(?i)^(continue|next|allow|get started|skip|ok|done)$")
 
 
 def adb(*args):
@@ -126,6 +127,25 @@ def main():
     time.sleep(6)
 
     nodes = dump("home")
+    # First-run onboarding: permissions are already granted with pm grant, so
+    # the app only needs its intro screens dismissed.
+    for _ in range(5):
+        step = next(
+            (
+                n
+                for n in nodes
+                if ONBOARD_WORDS.search(n["text"].strip())
+                or ONBOARD_WORDS.search(n["desc"].strip())
+            ),
+            None,
+        )
+        if step is None:
+            break
+        print(f"onboarding: tapping {step['text'] or step['desc']!r}", flush=True)
+        tap(step)
+        time.sleep(1)
+        nodes = dump("after onboarding")
+
     srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
     if srtla is not None:
         tap(srtla)
