@@ -197,7 +197,7 @@ jobs:
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO \
-            SWIFT_STRICT_CONCURRENCY=minimal build
+            SWIFT_STRICT_CONCURRENCY=minimal SWIFT_VERSION=5 build
       - name: Boot a simulator
         run: |
           UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\([0-9A-F-]{36}\)' | grep -oE '[0-9A-F-]{36}')
