@@ -171,14 +171,6 @@ jobs:
           repository: eerimoq/moblin
           ref: 696fce63dbde99e86b70fec0a4237e03b163a948
           path: moblin
-      - name: Select an Xcode the pinned Moblin compiles with
-        run: |
-          # macos-latest defaults to the newest Xcode; the pinned Moblin crashes
-          # the newest Swift compiler. Use the oldest installed 26.x instead.
-          XCODE=$(ls -d /Applications/Xcode_26*.app | sort -V | head -1)
-          echo "using $XCODE"
-          sudo xcode-select -s "$XCODE"
-          xcodebuild -version
       - name: Build Moblin for the simulator
         run: |
           cd moblin
@@ -196,7 +188,7 @@ jobs:
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO build
       - name: Boot a simulator
         run: |
           UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\([0-9A-F-]{36}\)' | grep -oE '[0-9A-F-]{36}')
