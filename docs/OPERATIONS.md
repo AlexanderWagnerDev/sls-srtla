@@ -3,40 +3,51 @@
 
 ## Deployment shape
 
-One container, four ports:
+One process, four ports:
 
 | Port | Protocol | Purpose |
 |---|---|---|
-| 4000 | TCP | Players. |
-| 4001 | TCP | Publishers. |
+| 4000 | UDP | Players. |
+| 4001 | UDP | Publishers. |
 | 5000 | UDP | SRTLA. |
-| 8080 | TCP | HTTP API. Bind it to loopback and expose it through a proxy. |
+| 8080 | TCP | HTTP API. It binds every interface by default; firewall it or put a reverse proxy in front. |
 
-The image is `scratch` with one static binary, runs as UID 3001, and mounts
-`/var/lib/sls` so an existing SLS database is found and imported.
+Run it as an unprivileged user that owns the database directory. The default
+`database.path` is `/var/lib/sls/streams.db`, the same path an SLS deployment
+uses, so an existing database is found and imported.
 
-### The volume must be owned by UID 3001
+### systemd
 
-The image runs as UID 3001 so an existing `/var/lib/sls` keeps its ownership. A
-**fresh named volume is owned by root**, so the first run cannot write the
-database or the key file and exits 78 with `Permission denied`.
+```ini
+[Unit]
+Description=sls-srtla SRT/SRTLA server
+After=network-online.target
+Wants=network-online.target
 
-Hand the volume over once:
+[Service]
+User=sls
+Group=sls
+ExecStart=/usr/local/bin/sls-srtla --config /etc/sls-srtla/config.toml
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=16384
+TimeoutStopSec=20
 
-```bash
-docker volume create srt-data
-docker run --rm --user 0 -v srt-data:/var/lib/sls alpine:3.20 \
-  chown -R 3001:3001 /var/lib/sls
+[Install]
+WantedBy=multi-user.target
 ```
 
-A bind mount already owned by UID 3001 needs no extra step. `scripts/container-test.sh`
-does exactly this and is what CI runs.
+Create the user and directories. UID 3001 matches the OpenIRL/SLS deployment, so
+an existing `/var/lib/sls` stays writable without a `chown`; a fresh directory is
+created with the right owner:
 
-### The image has no shell
+```bash
+useradd --system --uid 3001 --home /var/lib/sls --shell /usr/sbin/nologin sls
+install -d -o sls -g sls /var/lib/sls /etc/sls-srtla
+```
 
-`scratch` has no `sh`, so `docker exec … sh` fails by design and a Dockerfile
-`HEALTHCHECK` cannot run. Probe `/healthz` from the orchestrator or a reverse
-proxy instead.
+If UID 3001 is already taken on this host, drop `--uid 3001` and run
+`chown -R sls:sls /var/lib/sls` once instead.
 
 
 ## First start
@@ -47,7 +58,7 @@ proxy instead.
 2. An existing SLS `streams.db` is backed up and imported once. The import marker
    in `schema_meta` prevents a second run.
 3. If no API key exists, an admin key is generated and printed to stderr **once**.
-   Set `database.admin_key_file` to read it from a Docker secret instead.
+   Set `database.admin_key_file` to read it from a root-only file instead.
 4. Listeners bind, then the API starts.
 
 Record the admin key. It is not recoverable from the database.
@@ -79,20 +90,18 @@ net.core.rmem_default = 4194304
 ```
 
 The server cannot set `SO_RCVBUF` itself (the crate forbids `unsafe`), so this is a
-host or container setting. Verify with
+host setting. Verify with
 `ss -unm 'sport = :5000'` and look at the receive queue.
 
 ### File descriptors
 
 Each publisher, each player and each SRTLA group uses descriptors. With the
 defaults (256 publishers, 1024 players, 4096 groups) the theoretical maximum is
-about 5400. Set the container limit to at least twice your expected load:
+about 5400. Set the service limit to at least twice your expected load:
 
-```yaml
-ulimits:
-  nofile:
-    soft: 16384
-    hard: 16384
+```ini
+[Service]
+LimitNOFILE=16384
 ```
 
 ## Webhooks
@@ -218,5 +227,6 @@ server checkpoints the WAL on shutdown, so a copy after a clean stop is safe.
 2. Listeners stop accepting.
 3. Clients get `server.shutdown_grace` (10 s default).
 4. Sockets close, the SRTLA map clears, the WAL checkpoints, exit 0.
-5. A second `SIGTERM` is not needed: the process exits by itself. Set the
-   container's stop timeout above the grace period plus a margin.
+5. A second `SIGTERM` is not needed: the process exits by itself. Keep the
+   service manager's stop timeout above the grace period plus a margin
+   (`TimeoutStopSec` in systemd).

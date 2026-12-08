@@ -21,9 +21,10 @@ missing is measurement on real hardware; see
 - **SRTLA** on `:5000/udp`: registration with 256-byte group ids, link
   aggregation with ACK batching, keepalive echo, per-link statistics, and a
   loopback-only internal SRT listener that only accepts known groups.
-- **HTTP API** on `127.0.0.1:8080`: `/api/v1` for streams, sessions, keys,
-  webhooks and statistics; `/stats?key=…` in the SLS format NOALBS reads;
-  `/healthz`, `/readyz`, `/metrics`, and an OpenAPI document.
+- **HTTP API** on `0.0.0.0:8080`: `/api/v1` for streams, sessions, keys,
+  webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
+  SLS/OpenIRL shapes on request; `/healthz`, `/readyz`, `/metrics`, and an
+  OpenAPI document.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
 
@@ -80,16 +81,11 @@ One TOML file, validated at startup, no silent fallbacks:
 See [`examples/config/production.toml`](examples/config/production.toml) for a
 commented reference. Durations are written `"10s"`, `"500ms"`, `"2m"` or `"1h"`.
 
-## Docker
+## Deployment
 
-```bash
-docker build -f docker/Dockerfile -t sls-srtla .
-docker compose -f examples/docker-compose/compose.yaml up
-```
-
-The image is `scratch` with one static binary, runs as UID 3001, and uses the same
-`/var/lib/sls` volume an SLS deployment uses, so an existing database is found and
-imported.
+One binary, one TOML file. It listens on 4000 (players), 4001 (publishers),
+5000/udp (SRTLA) and 8080 (API). See [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
+for a systemd unit, kernel limits and the first start.
 
 ## Build requirements
 

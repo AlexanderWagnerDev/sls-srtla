@@ -262,8 +262,8 @@ impl Default for SrtlaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApiConfig {
-    /// Bind address. Loopback is the safe default: operators expose it through a
-    /// reverse proxy, not directly.
+    /// Bind address. Every interface by default, matching an SLS deployment;
+    /// firewall the port or put a reverse proxy in front of it.
     pub listen: SocketAddr,
     /// Requests per minute per IP for the authenticated API.
     pub rate_limit: u32,
@@ -282,7 +282,7 @@ pub struct ApiConfig {
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
-            listen: "127.0.0.1:8080".parse().expect("static address"),
+            listen: "0.0.0.0:8080".parse().expect("static address"),
             rate_limit: 600,
             rate_limit_stats: 120,
             trust_forwarded_for: false,
@@ -308,7 +308,7 @@ pub struct DatabaseConfig {
     pub backup_before_import: bool,
     /// Access log retention in days; 0 keeps them forever.
     pub access_log_retention_days: u32,
-    /// File holding the admin API key, for Docker secrets.
+    /// File holding the admin API key, for a secret mount.
     pub admin_key_file: Option<PathBuf>,
 }
 

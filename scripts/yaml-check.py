@@ -95,16 +95,6 @@ if os.path.isdir(workflows):
 for extra in ["deny.toml", "REUSE.toml"]:
     pass  # TOML, not YAML; covered by cargo-deny and reuse lint.
 
-for name in ["examples/docker-compose/compose.yaml"]:
-    path = os.path.join(root, name)
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            try:
-                yaml.safe_load(f)
-                print(f"ok   {name}")
-            except yaml.YAMLError as e:
-                fail_with(name, f"invalid YAML: {e}")
-
 if fail:
     print(f"yaml-check: {fail} problem(s)")
     sys.exit(1)

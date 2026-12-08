@@ -152,15 +152,17 @@
     },
     "/stats": {
       "get": {
-        "summary": "SLS-compatible stats for the stream that owns the key.",
+        "summary": "Stats for the stream that owns the key: stats.v1 by default, SLS or OpenIRL on request.",
         "security": [],
         "parameters": [
-          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" }, "description": "The per-stream stats key." }
+          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" }, "description": "The per-stream stats key." },
+          { "name": "openirlstats", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Return the OpenIRL default shape, for NOALBS' OpenIRL adapter." },
+          { "name": "slsstats", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Return the SLS classic shape, for NOALBS' SrtLiveServer adapter. Wins if both flags are given." }
         ],
         "responses": {
           "200": {
-            "description": "One publisher, SLS field names.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SlsStats" } } }
+            "description": "stats.v1 by default; the SLS classic shape with slsstats; the OpenIRL shape with openirlstats.",
+            "content": { "application/json": { "schema": { "oneOf": [ { "$ref": "#/components/schemas/Stats" }, { "$ref": "#/components/schemas/SlsStats" } ] } } }
           },
           "404": { "description": "Unknown key. 404, never 401: a 401 would confirm a publisher." }
         }
@@ -172,9 +174,11 @@
         "security": [],
         "parameters": [
           { "name": "publisher", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } }
+          { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "openirlstats", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Return the OpenIRL default shape." },
+          { "name": "slsstats", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Return the SLS classic shape. Wins if both flags are given." }
         ],
-        "responses": { "200": { "description": "One publisher." }, "404": { "description": "Wrong publisher or key." } }
+        "responses": { "200": { "description": "Same as /stats." }, "404": { "description": "Wrong publisher or key." } }
       }
     },
     "/api/v1/server": {

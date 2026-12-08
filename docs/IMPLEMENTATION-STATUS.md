@@ -20,7 +20,6 @@ dedicated hardware is not done.
 | Auth, keys, brute force | done | unit tests |
 | API v1, SLS stats, metrics | done | API tests |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
-| Docker image | done | container smoke test in CI |
 | Protocol conformance | done | scripted probe with assertions |
 
 ## Verified by running

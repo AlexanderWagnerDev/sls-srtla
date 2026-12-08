@@ -164,7 +164,7 @@ pub fn apply(text: &str, config: &mut Config) -> Result<ImportReport, String> {
                 report.ignored.push(Ignored {
                     key,
                     value,
-                    why: "logs go to stderr; the container runtime collects them".into(),
+                    why: "logs go to stderr; the service manager collects them".into(),
                 });
             }
             "cors_header" => {

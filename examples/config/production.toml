@@ -46,20 +46,17 @@ log_links = false
 [srtla.receiver]
 max_links_per_group = 16
 max_groups = 4096
-max_pending_per_ip = 4
 # Never below 4 s: TMO-01 in the protocol spec.
 link_timeout = "10s"
 group_timeout = "10s"
-max_datagram = 1500
 reg_burst = 4
 reg_per_sec = 4
 max_rate_sources = 8192
-ack_batch = 10
-track_duplicates = true
 
 [api]
-# Loopback by default: expose it through a reverse proxy, not directly.
-listen = "127.0.0.1:8080"
+# Every interface, like an SLS deployment: firewall it or put a reverse proxy
+# in front. Use "127.0.0.1:8080" when only a local proxy needs it.
+listen = "0.0.0.0:8080"
 rate_limit = 600
 rate_limit_stats = 120
 trust_forwarded_for = false
@@ -79,7 +76,7 @@ access_log_retention_days = 30
 # admin_key_file = "/run/secrets/admin_key"
 
 [server]
-# Keep below the container's stop timeout (Docker default 10 s).
+# Keep below the service manager's stop timeout (systemd TimeoutStopSec).
 shutdown_grace = "10s"
 # 0 means one worker per CPU, capped at 16.
 worker_threads = 0

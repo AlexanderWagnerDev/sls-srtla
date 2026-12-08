@@ -15,7 +15,7 @@ stored as SHA-256 hex and compared in constant time. Permissions are ordered:
 `read` < `write` < `admin`.
 
 The first start prints an admin key to stderr, once. `database.admin_key_file`
-reads it from a file instead, for Docker secrets.
+reads it from a file instead, for a secret mount.
 
 Ten failed authentications from one address within a minute block that address for
 a minute. SRT handshakes, stats requests and API calls count separately, so an
@@ -98,9 +98,8 @@ token, like `live_hsgif789`; a path is rejected with 400.
 `passphrase` is stored per stream, encrypted, and returned by `GET`. It does **not**
 configure the listener: the SRT passphrase is one secret per listening port
 (`ingest.passphrase`), because libsrt does the key exchange before a stream is known.
-A value here is therefore accepted and preserved for compatibility with an imported
-SLS database, but it does not gate the handshake. Use `ingest.passphrase` or
-`SLS_INGEST_PASSPHRASE` for that.
+A value here is stored and returned, but it does not gate the handshake. Use
+`ingest.passphrase` or `SLS_INGEST_PASSPHRASE` for that.
 
 ```json
 {"id":1,"publisher_key":"live_hsgif789",
@@ -169,20 +168,25 @@ anything unknown is `null`, never `0`.
 
 Requires `admin`. Every stream.
 
-## The SLS-compatible stats route (NOALBS)
+## The stats route (`/stats`)
 
 ### `GET /stats?key=<stats_key>`
 
-No bearer token. The key is the stream's own `sk_…` key, in the query string,
-because that is what a NOALBS `SrtLiveServer` configuration can carry:
+No bearer token. The key is the stream's own `sk_…` key in the query string.
+Without a flag the body is `stats.v1`, this server's own format, the one a new
+stats client would be written against:
 
 ```json
-{"type":"SrtLiveServer",
- "statsUrl":"http://host:8080/stats?key=sk_…",
- "publisher":"live_hsgif789"}
+{"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
+ "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":0,
+ "pkt_loss_rate":0.0,"pkt_dropped_total":0,"pkt_retrans_total":0,
+ "pkt_reorder_distance":0,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":120,
+ "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
+ "health":0.9}
 ```
 
-Response, with the publisher's key as the key:
+`&slsstats` returns the classic SLS shape instead, the one NOALBS'
+`SrtLiveServer` adapter reads:
 
 ```json
 {"status":"ok","publishers":{"live_hsgif789":{
@@ -191,11 +195,27 @@ Response, with the publisher's key as the key:
   "mbpsBandwidth":8.4,"throughput":1706,"uptime":68,"latency":120}}}
 ```
 
-Offline publisher:
+Offline publisher in the SLS shape:
 
 ```json
 {"status":"ok","message":"Publisher is currently not streaming","publishers":{}}
 ```
+
+`&openirlstats` returns OpenIRL's default shape, the one NOALBS' `OpenIRL`
+adapter reads:
+
+```json
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":120,
+ "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
+ "peers":[{"connection_id":"0a1b2c3d","bitrate":900,"throughput":1000,
+ "jitter":0.4,"uptime":60}]}}
+```
+
+`peers` appears only for an SRTLA publisher. If both flags are given,
+`slsstats` wins. Both flags work on `/stats/{publisher}` too.
+
+For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` plus the
+`publisher` key, `OpenIRL` needs `&openirlstats` and no publisher field.
 
 **Without a valid key the answer is 404, not 401.** A 401 would confirm that a
 publisher exists. A wrong key and an unknown stream are indistinguishable.

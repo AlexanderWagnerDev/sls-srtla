@@ -123,14 +123,27 @@ jobs:
         with:
           name: android-${{ matrix.app }}
           path: artifacts/${{ matrix.app }}
+      - name: Report the Android outcome
+        if: always()
+        run: |
+          {
+            echo "### Android app smoke (${{ matrix.app }})"
+            echo ""
+            if [ "${{ steps.stage.outputs.found }}" = "true" ]; then
+              echo "- App package found, installed and driven on the emulator."
+            else
+              echo "- **Skipped**: app package not found. Set the repository variable \`IRL_APP_DIR\`."
+            fi
+            echo "- Artifact: \`android-${{ matrix.app }}\` (UI dump, logcat, server log)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   moblin-appium:
     name: Moblin publishes to the SRTLA server (Appium)
-    # Manual only, and allowed to fail: Moblin's dependency VRMKit does not
-    # compile with the runner's Swift ("invalid conversion from throwing
-    # function ..."), which is upstream of this project. A permanently red
-    # check on every push would hide real failures.
-    if: github.event_name == 'workflow_dispatch'
+    # Allowed to fail: Moblin's dependency VRMKit does not compile with the
+    # runner's Swift ("invalid conversion from throwing function ..."), which is
+    # upstream of this project. A permanently red check on every push would hide
+    # real failures. It runs on push and on the weekly schedule, and its outcome
+    # is written to the job summary even when it is allowed to fail.
     continue-on-error: true
     runs-on: macos-latest
     steps:
@@ -228,6 +241,11 @@ jobs:
 
           "$VENV_PY" scripts/moblin-app-stream.py "$APP" "$KEY" "$SRTLA" artifacts/moblin || true
 
+          echo "--- server log ---"
+          tail -40 "$WORK/srv.log" || true
+          echo "--- appium log ---"
+          tail -20 "$WORK/appium.log" || true
+
           LIVE=0
           for _ in $(seq 1 60); do
             if curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" | grep -q '"state":"live"'; then
@@ -235,6 +253,7 @@ jobs:
             fi
             sleep 1
           done
+          echo "LIVE=$LIVE" >> "$GITHUB_ENV"
           mkdir -p artifacts/moblin
           cp "$WORK/srv.log" "$WORK/appium.log" artifacts/moblin/ 2>/dev/null || true
           if [ "$LIVE" -eq 1 ]; then
@@ -243,6 +262,19 @@ jobs:
             echo "::error::Moblin did not publish; see artifacts/moblin"
             exit 1
           fi
+      - name: Report the Moblin outcome
+        if: always()
+        run: |
+          {
+            echo "### Moblin Appium"
+            echo ""
+            if [ "${LIVE:-0}" = "1" ]; then
+              echo "- Result: **published** to the SRTLA server."
+            else
+              echo "- Result: **did not publish** (allowed to fail, see the job log and the artifact)."
+            fi
+            echo "- Artifact: \`moblin-appium\` (server and Appium logs)."
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
