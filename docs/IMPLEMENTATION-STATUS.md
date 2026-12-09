@@ -49,8 +49,11 @@ dedicated hardware is not done.
   this rule Moblin cells were green with 0 kbit/s: the iOS simulator has no
   camera and Moblin connected without sending anything. The pinned test build
   of Moblin therefore starts with camera "None" (`patch-moblin-source.py`);
-  Moblin then encodes black frames and real video flows. Moblin's own
-  streaming code is not changed.
+  Moblin then encodes black frames. Its MPEG-TS writer also needs an audio
+  format before it writes anything, and the macOS runner has no audio input,
+  so the workflow installs the virtual device BlackHole as the default input
+  (a CI tool, not part of this project). Moblin's own streaming code is not
+  changed.
 - `srtla_send` also runs the matrix profile `link-flap`: its two uplinks drop
   out in turn for 15 s (iptables on loopback) and come back. The stream must
   be live in every sample, the server must remove the silent link (10 s link
