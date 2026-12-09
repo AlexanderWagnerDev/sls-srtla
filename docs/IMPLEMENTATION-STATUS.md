@@ -42,7 +42,9 @@ dedicated hardware is not done.
   `limits.max_bitrate_kbps`; the cell passes only when the publisher arrived
   and the server disconnected it (`scripts/interop-server.sh`): the warning
   `bitrate limit exceeded` and the worker's own record of the removal
-  (`why=Evicted`) are both required. Fork pull requests skip this workflow
+  (`why=Evicted`) are both required. The limit is 300 kbit/s, 100 for IRL
+  Pro (its emulated camera streams about 280 kbit/s) and 40 for Moblin
+  (black frames in the simulator). Fork pull requests skip this workflow
   (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
   test (`srtla_send` publishes, a player receives). All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
