@@ -312,9 +312,52 @@ pub struct StreamCounters {
     pub packets_dropped: std::sync::atomic::AtomicU64,
     pub packets_lost: std::sync::atomic::AtomicU64,
     pub packets_retransmitted: std::sync::atomic::AtomicU64,
+    /// The worker's last closed bitrate window: its kbit/s, when it closed
+    /// (`clock_ms`, 0 = never) and how long it was.
+    pub window_kbps: std::sync::atomic::AtomicU64,
+    pub window_closed_ms: std::sync::atomic::AtomicU64,
+    pub window_len_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Milliseconds on a process-wide monotonic clock, never 0.
+fn clock_ms(at: Instant) -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(at.saturating_duration_since(epoch).as_millis())
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
 }
 
 impl StreamCounters {
+    /// Record a closed bitrate window.
+    pub fn record_window(&self, kbps: u64, window: Duration, now: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.window_kbps.store(kbps, Relaxed);
+        self.window_len_ms.store(
+            u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        self.window_closed_ms.store(clock_ms(now), Relaxed);
+    }
+
+    /// kbit/s of the last window that closed after `since` (the publisher's
+    /// start). `None` before the first one; `Some(0)` when no window has
+    /// closed for three window lengths, because the worker closes windows
+    /// only when media arrives.
+    #[must_use]
+    pub fn window_kbps_since(&self, since: Instant, now: Instant) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let closed = self.window_closed_ms.load(Relaxed);
+        if closed == 0 || closed < clock_ms(since) {
+            return None;
+        }
+        let len = self.window_len_ms.load(Relaxed).max(1000);
+        if clock_ms(now).saturating_sub(closed) > len.saturating_mul(3) {
+            return Some(0);
+        }
+        Some(self.window_kbps.load(Relaxed))
+    }
+
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -407,6 +450,50 @@ mod tests {
         let _ = map.get_or_create(3);
         let ids: Vec<i64> = map.snapshot().into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![3, 9], "snapshot is ordered by stream id");
+    }
+
+    #[test]
+    fn bitrate_is_the_last_window_not_the_average_since_connect() {
+        let c = StreamCounters::default();
+        let start = Instant::now();
+        let w = Duration::from_secs(2);
+        // 60 s at 2500 kbit/s, then a window at 100 kbit/s: the average would
+        // still be near 2500, the last window says 100.
+        c.record_window(2500, w, start + Duration::from_secs(60));
+        c.record_window(100, w, start + Duration::from_secs(62));
+        assert_eq!(
+            c.window_kbps_since(start, start + Duration::from_secs(63)),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn bitrate_is_unknown_until_a_window_of_this_publisher_closed() {
+        let c = StreamCounters::default();
+        let t0 = Instant::now();
+        assert_eq!(c.window_kbps_since(t0, t0), None, "no window yet");
+        // A window of the previous publisher on the same stream does not count.
+        c.record_window(900, Duration::from_secs(2), t0);
+        let next = t0 + Duration::from_secs(5);
+        assert_eq!(
+            c.window_kbps_since(next, next + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn bitrate_is_zero_when_no_window_closed_for_three_window_lengths() {
+        let c = StreamCounters::default();
+        let t0 = Instant::now();
+        c.record_window(2500, Duration::from_secs(2), t0 + Duration::from_secs(2));
+        let fresh = t0 + Duration::from_secs(7);
+        assert_eq!(c.window_kbps_since(t0, fresh), Some(2500));
+        let silent = t0 + Duration::from_secs(9);
+        assert_eq!(
+            c.window_kbps_since(t0, silent),
+            Some(0),
+            "no media for > 6 s"
+        );
     }
 
     #[test]

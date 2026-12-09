@@ -570,24 +570,32 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 /// Build a `stats.v1` snapshot for one stream.
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     let entry = shared.registry.get(stream.id);
-    let (state, players, uptime, publisher_connected, bitrate) = match &entry {
+    let counters = shared.counters.get(stream.id);
+    let (state, players, uptime, publisher_connected, rates) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
             let state = e.state();
             let uptime = publisher.as_ref().map_or(0, |p| p.uptime().as_secs());
             let connected = state == StreamState::Live && publisher.is_some();
-            let bitrate = publisher.as_ref().and_then(|p| {
-                average_kbps(
+            // bitrate_kbps is the last bitrate window the worker closed for
+            // this publisher; throughput_kbps the average since it connected.
+            let now = Instant::now();
+            let rates = publisher.as_ref().map(|p| {
+                let window = counters
+                    .as_ref()
+                    .and_then(|c| c.window_kbps_since(p.started, now));
+                let average = average_kbps(
                     p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
                     p.uptime(),
-                )
+                );
+                (window, average)
             });
-            (state, e.player_count(), uptime, connected, bitrate)
+            (state, e.player_count(), uptime, connected, rates)
         }
         None => (StreamState::Gone, 0, 0, false, None),
     };
-    let throughput = bitrate;
-    let dropped = shared.counters.get(stream.id).map_or(0, |c| {
+    let (bitrate, throughput) = rates.unwrap_or((None, None));
+    let dropped = counters.as_ref().map_or(0, |c| {
         c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed)
     });
     // SRTLA link statistics, when the receiver knows this stream. A plain SRT

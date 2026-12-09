@@ -477,9 +477,13 @@ impl Worker {
         let Some(conn) = self.publishers.get_mut(&stream_id) else {
             return;
         };
-        let Some(kbps) = conn.meter.exceeded(now) else {
+        let Some(kbps) = conn.meter.close(now) else {
             return;
         };
+        conn.counters.record_window(kbps, conn.meter.window(), now);
+        if !conn.meter.over_limit(kbps) {
+            return;
+        }
         tracing::warn!(
             stream = stream_id,
             kbps,
