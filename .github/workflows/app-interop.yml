@@ -195,10 +195,10 @@ jobs:
           # checkout read-only.
           chmod -R u+w build/SourcePackages/checkouts/VRMKit
           python3 ../scripts/patch-moblin-vrmkit.py build/SourcePackages/checkouts/VRMKit
-          # One expression in Moblin's own code exceeds the Swift type checker's
-          # time budget on this toolchain.
-          python3 ../scripts/patch-moblin-scene-editor.py \
-            Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.swift
+          # Moblin's own code needs two fixes for this toolchain: one expression
+          # exceeds the type checker's time budget, and closures need explicit
+          # self in Swift 6 mode.
+          python3 ../scripts/patch-moblin-source.py .
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
