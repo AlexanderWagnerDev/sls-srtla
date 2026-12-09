@@ -141,6 +141,12 @@ jobs:
           - client: moblin
             profile: over-limit
             limit: 40
+          # IRL Pro in the emulator streams the emulated camera at about
+          # 280 kbit/s whatever the setting (measured in the live cells), so
+          # 300 kbit/s is not "over" for it either.
+          - client: irl-pro
+            profile: over-limit
+            limit: 100
           # srtla_send only: uplinks drop out in turn and come back.
           - client: srtla_send
             profile: link-flap
