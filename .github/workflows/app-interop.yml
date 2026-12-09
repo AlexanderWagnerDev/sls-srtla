@@ -450,3 +450,27 @@ jobs:
             plutil -extract CFBundleURLTypes json -o - /Applications/Moblin.app/Contents/Info.plist || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The SRTLA path itself, on macOS: two uplinks from the real third-party
+  # sender through the receiver to a player.
+  srtla-mac:
+    name: SRTLA on macOS with a third-party sender
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: brew install cmake ninja pkg-config openssl@3 ffmpeg
+      - name: Build the server
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          cargo build --release --bin sls-srtla
+      - name: Build the third-party sender
+        run: |
+          git clone --depth 1 https://github.com/irlserver/srtla_send.git "$RUNNER_TEMP/srtla_send"
+          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
+      - name: Run the SRTLA interop test
+        run: |
+          bash scripts/interop-srtla-send.sh \
+            "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
+            target/release/sls-srtla
