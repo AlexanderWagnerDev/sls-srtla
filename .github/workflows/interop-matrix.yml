@@ -83,6 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: eerimoq/moblin
+          # renovate: datasource=git-refs depName=moblin packageName=https://github.com/eerimoq/moblin branch=main
           ref: bd7209c5fa705889c61619f7d6a714d53cbdff5e
           path: moblin
       - name: Select Xcode 26.3
@@ -309,8 +310,13 @@ jobs:
       # --- srtla_send ---------------------------------------------------
       - name: Build srtla_send
         if: matrix.client == 'srtla_send'
+        env:
+          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
+          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
         run: |
-          git clone --depth 1 https://github.com/irlserver/srtla_send.git "$RUNNER_TEMP/srtla_send"
+          git init -q "$RUNNER_TEMP/srtla_send"
+          git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
+          git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
           git -C "$RUNNER_TEMP/srtla_send" log --oneline -1
           cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
       - name: Run srtla_send against the server
@@ -400,9 +406,14 @@ jobs:
           echo "MOBLIN_BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
       - name: Install Appium and its XCUITest driver
         if: matrix.client == 'moblin'
+        env:
+          # renovate: datasource=npm depName=appium
+          APPIUM_VERSION: 4.1.0
+          # renovate: datasource=npm depName=appium-xcuitest-driver
+          XCUITEST_DRIVER_VERSION: 13.9.1
         run: |
-          npm install -g appium
-          appium driver install xcuitest
+          npm install -g "appium@$APPIUM_VERSION"
+          appium driver install "xcuitest@$XCUITEST_DRIVER_VERSION"
           # Build WebDriverAgent now, not inside the first session: on a fresh
           # runner the build outlasts Appium's 60 s launch timeout and the
           # session fails before Moblin is even started.

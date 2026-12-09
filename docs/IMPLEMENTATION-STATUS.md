@@ -64,6 +64,12 @@ dedicated hardware is not done.
   every 30 s; red on any non-live sample, an early disconnect or RSS growth
   above the given percentage. Runnable once the file is on `main`
   (`workflow_dispatch` needs it there).
+- Pinned test targets: the Moblin and `srtla_send` commits and the Appium and
+  XCUITest driver versions sit in the workflows with a `# renovate:` comment;
+  `renovate.json` (`customManagers`) opens update PRs for them, and the PR runs
+  the interop matrix. Not covered by Renovate: the IRL apps (private APK
+  packages), Xcode 26.3 (held back: the newest Xcode crashes the Swift
+  compiler on Moblin) and the emulator's Android API level.
 
 ## Open work
 
