@@ -23,6 +23,7 @@ dedicated hardware is not done.
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
 | libsrt log bridge | done | the server installs it at startup (before, libsrt wrote straight to stderr); libsrt logs at warning, or debug when tracing is at debug; the idle `srt_accept` poll ("no pending connection") is forwarded at debug, so it no longer floods the server log |
+| Per-stream stats and metrics | fixed | the stream counters were an empty, read-only map: `bitrate_kbps` in `/stats` and `/api/v1/stats` was always null and `/metrics` had no per-stream lines. Now the accept path creates each stream's counters on first use (`CounterMap`), and `bitrate_kbps` is the current publisher's average since it connected |
 
 ## Verified by running
 

@@ -18,9 +18,8 @@ use crate::egress::{self, Egress, PlayerGate};
 use crate::ingest::{self, Ingest, PublisherGate};
 use crate::registry::Registry;
 use crate::srtla_glue::RealPeer;
-use crate::stats::StreamCounters;
+use crate::stats::{CounterMap, StreamCounters};
 use crate::worker::{self, WorkerConfig, WorkerHandle};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +36,7 @@ pub struct Shared {
     pub auth: Arc<Auth>,
     pub registry: Arc<Registry>,
     pub real_peer: Arc<RealPeer>,
-    pub counters: Arc<HashMap<i64, Arc<StreamCounters>>>,
+    pub counters: Arc<CounterMap>,
     pub started: Instant,
     /// True once shutdown has begun; `/healthz` reports `draining`.
     pub draining: Arc<AtomicBool>,
@@ -60,7 +59,7 @@ pub struct Server {
     internal: Option<Arc<Ingest>>,
     egress: Option<Arc<Egress>>,
     srtla: Option<crate::srtla_glue::SrtlaHandle>,
-    counters: Arc<HashMap<i64, Arc<StreamCounters>>>,
+    counters: Arc<CounterMap>,
     webhooks: Option<Arc<crate::webhook_delivery::WebhookHandle>>,
     /// The one status object the internal gate writes and the API reads.
     srtla_status: Arc<crate::srtla_glue::SrtlaStatus>,
@@ -131,7 +130,7 @@ impl Server {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
-        let counters: Arc<HashMap<i64, Arc<StreamCounters>>> = Arc::new(HashMap::new());
+        let counters: Arc<CounterMap> = Arc::new(CounterMap::default());
         // Created before the gates so the internal one can bind groups to streams.
         let srtla_status = Arc::new(crate::srtla_glue::SrtlaStatus::default());
 
@@ -469,12 +468,7 @@ impl Server {
 
     /// Counters for one stream, created on first use.
     pub fn counters_for(&self, stream_id: i64) -> Arc<StreamCounters> {
-        // The map is populated at startup from the snapshot, so the hot path only
-        // reads. A missing entry means a stream created through the API while
-        // running; those are handled by the caller with a fresh allocation.
-        self.counters
-            .get(&stream_id)
-            .map_or_else(|| Arc::new(StreamCounters::default()), Arc::clone)
+        self.counters.get_or_create(stream_id)
     }
 
     /// Spawn the periodic control tick: registry state machine, log retention,
@@ -574,7 +568,7 @@ fn spawn_accept_ingest(
     ingest: Arc<Ingest>,
     workers: Vec<WorkerHandle>,
     registry: Arc<Registry>,
-    counters: Arc<HashMap<i64, Arc<StreamCounters>>>,
+    counters: Arc<CounterMap>,
     stop: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>, StartError> {
     std::thread::Builder::new()
@@ -584,9 +578,7 @@ fn spawn_accept_ingest(
                 match ingest.accept() {
                     Ok((socket, accepted, _peer)) => {
                         let stream_id = accepted.stream.id;
-                        let stream_counters = counters
-                            .get(&stream_id)
-                            .map_or_else(|| Arc::new(StreamCounters::default()), Arc::clone);
+                        let stream_counters = counters.get_or_create(stream_id);
                         ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
                     }
                     Err(e) if e.is(srt::ffi::SRT_EASYNCRCV) => {

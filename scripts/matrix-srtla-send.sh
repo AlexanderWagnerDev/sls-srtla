@@ -119,6 +119,7 @@ if [ "$FLAP_DOWN" -gt 0 ]; then
 fi
 
 echo "== encoder: ${BITRATE} kbit/s, latency ${LATENCY} ms, ${DURATION} s"
+ENCODER_END=$(($(date +%s) + DURATION))
 "$CALLER" "$LOCAL" "$KEY" "$BITRATE" "$LATENCY" "$DURATION" > "$WORK/encoder.log" 2>&1 &
 ENCODER=$!
 PIDS+=("$ENCODER")
@@ -162,7 +163,9 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       NEXT_FLAP=$((now + FLAP_UP))
     fi
   fi
-  if [ "$now" -ge "$NEXT_SAMPLE" ]; then
+  # The encoder closes its connection when its time is up, before the process
+  # exits; samples stop 2 s before that so the planned end is not a failure.
+  if [ "$now" -ge "$NEXT_SAMPLE" ] && [ "$now" -lt $((ENCODER_END - 2)) ]; then
     s=$(state)
     SAMPLES=$((SAMPLES + 1))
     if [ "$s" != live ]; then

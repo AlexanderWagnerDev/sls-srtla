@@ -325,6 +325,46 @@ impl StreamCounters {
     }
 }
 
+/// Per-stream counters shared by the accept loops, the workers and the API.
+///
+/// The accept path creates a stream's entry the first time a publisher
+/// arrives, including streams created through the API while running; every
+/// later publisher of the same stream reuses it. Readers (API, metrics) see
+/// the same `Arc` the worker counts into.
+#[derive(Debug, Default)]
+pub struct CounterMap {
+    inner: parking_lot::RwLock<std::collections::HashMap<i64, std::sync::Arc<StreamCounters>>>,
+}
+
+impl CounterMap {
+    /// The counters for `stream_id`, created on first use.
+    pub fn get_or_create(&self, stream_id: i64) -> std::sync::Arc<StreamCounters> {
+        if let Some(c) = self.inner.read().get(&stream_id) {
+            return std::sync::Arc::clone(c);
+        }
+        std::sync::Arc::clone(self.inner.write().entry(stream_id).or_default())
+    }
+
+    /// The counters for `stream_id`, if a publisher of it ever arrived.
+    #[must_use]
+    pub fn get(&self, stream_id: i64) -> Option<std::sync::Arc<StreamCounters>> {
+        self.inner.read().get(&stream_id).cloned()
+    }
+
+    /// Every stream's counters, ordered by stream id.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(i64, std::sync::Arc<StreamCounters>)> {
+        let mut all: Vec<_> = self
+            .inner
+            .read()
+            .iter()
+            .map(|(id, c)| (*id, std::sync::Arc::clone(c)))
+            .collect();
+        all.sort_by_key(|(id, _)| *id);
+        all
+    }
+}
+
 /// Derive a health value from measurable signals.
 ///
 /// The weightings are a policy, not a measurement, so the result is documented as
@@ -346,6 +386,28 @@ pub fn health(loss_rate_pct: Option<f64>, buffer_ms: Option<u32>, latency_ms: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_map_hands_every_publisher_of_a_stream_the_same_counters() {
+        let map = CounterMap::default();
+        let first = map.get_or_create(7);
+        first
+            .bytes
+            .fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+        let second = map.get_or_create(7);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(map.get(7).map(|c| c.bytes()), Some(100));
+    }
+
+    #[test]
+    fn counter_map_knows_a_stream_only_after_a_publisher_arrived() {
+        let map = CounterMap::default();
+        assert!(map.get(3).is_none());
+        let _ = map.get_or_create(9);
+        let _ = map.get_or_create(3);
+        let ids: Vec<i64> = map.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![3, 9], "snapshot is ordered by stream id");
+    }
 
     #[test]
     fn a_rate_is_unknown_until_the_window_has_two_samples() {

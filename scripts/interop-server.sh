@@ -128,6 +128,12 @@ assert)
   . "$WORK/env"
   EXPECT=${PROFILE_EXPECT:-live}
   streams() { curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN"; }
+  # Average kbit/s of the current publisher as the server measured it.
+  measured() {
+    curl -fsS "http://127.0.0.1:$API/api/v1/stats" -H "authorization: Bearer $ADMIN" 2>/dev/null |
+      sed -n 's/.*"bitrate_kbps":\([0-9][0-9]*\).*/\1/p' | head -1
+  }
+  peak=
   result=fail
   for _ in $(seq 1 "$TIMEOUT"); do
     case "$EXPECT" in
@@ -154,8 +160,13 @@ assert)
         exit 2
         ;;
     esac
+    m=$(measured)
+    if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
     sleep 1
   done
+  m=$(measured)
+  if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
+  echo "measured publisher bitrate: ${peak:-none} kbit/s (highest average seen), limit ${PROFILE_LIMIT_KBPS:-0} kbit/s"
   echo "--- streams ---"
   streams | head -c 600; echo
   echo "--- server log (tail) ---"
@@ -177,7 +188,7 @@ assert)
       exit 1
       ;;
     rejected:*)
-      echo "::error::the server never saw an over-limit publisher (did the client publish at all?)"
+      echo "::error::the server never saw an over-limit publisher: it measured ${peak:-no} kbit/s against a limit of ${PROFILE_LIMIT_KBPS:-0} (did the client publish at all?)"
       exit 1
       ;;
   esac
