@@ -184,6 +184,18 @@ def field_after(nodes, label_pattern):
     return min(fields, key=lambda n: n["center"][1] - y, default=None)
 
 
+def screen_signature(nodes):
+    """What identifies a screen well enough to tell whether a tap changed it."""
+    return tuple((n["class"], n["id"], n["text"], n["desc"]) for n in nodes)
+
+
+def broadcast_button(nodes):
+    """IRL Pro's round start button: the main screen's only plain Button (the
+    others are ImageButtons: settings, camera, menu). Take the lowest one."""
+    buttons = [n for n in nodes if n["class"] == "android.widget.Button" and n["clickable"]]
+    return max(buttons, key=lambda n: n["center"][1], default=None)
+
+
 def irl_pro(nodes):
     """IRL Pro: Settings > Connections > New connection, then broadcast.
 
@@ -260,19 +272,23 @@ def irl_pro(nodes):
         tap(box)
         nodes = dump("irl pro: activated")
 
-    for _ in range(3):
+    # Back to the main screen. "Navigate up" sometimes does not react on the
+    # settings screen; when the screen stays the same, use the system back key.
+    for _ in range(5):
         up = next((n for n in nodes if n["desc"].strip().lower() == "navigate up"), None)
         if up is None:
             break
+        before = screen_signature(nodes)
         tap(up)
         time.sleep(1)
         nodes = dump("irl pro: back")
+        if screen_signature(nodes) == before:
+            print("irl pro: 'Navigate up' did nothing, pressing back", flush=True)
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+            time.sleep(1)
+            nodes = dump("irl pro: back key")
 
-    # The round button at the bottom of the main screen starts the broadcast.
-    # It is the only plain Button there (the others are ImageButtons:
-    # settings, camera, menu); take the lowest one.
-    buttons = [n for n in nodes if n["class"] == "android.widget.Button" and n["clickable"]]
-    start = max(buttons, key=lambda n: n["center"][1], default=None)
+    start = broadcast_button(nodes)
     if start is None:
         raise SystemExit("irl pro: no broadcast button on the main screen")
     print(f"irl pro: tapping {start['id'] or start['class']} at {start['center']}", flush=True)
