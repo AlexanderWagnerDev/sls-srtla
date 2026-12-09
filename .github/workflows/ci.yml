@@ -121,8 +121,13 @@ jobs:
       # against it is what proves the protocol, not our reading of it: it found a
       # return-path bug that every self-authored test had agreed with.
       - name: Build the third-party sender
+        env:
+          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
+          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
         run: |
-          git clone --depth 1 https://github.com/irlserver/srtla_send.git /tmp/srtla_send
+          git init -q /tmp/srtla_send
+          git -C /tmp/srtla_send fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
+          git -C /tmp/srtla_send checkout -q FETCH_HEAD
           cargo build --release --manifest-path /tmp/srtla_send/Cargo.toml
       - name: Run the interop test
         run: |
