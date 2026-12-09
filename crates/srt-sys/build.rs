@@ -223,11 +223,10 @@ fn link_openssl() {
                 .arg("--prefix")
                 .arg("openssl@3")
                 .output()
+                && out.status.success()
             {
-                if out.status.success() {
-                    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    println!("cargo:rustc-link-search=native={prefix}/lib");
-                }
+                let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                println!("cargo:rustc-link-search=native={prefix}/lib");
             }
             println!("cargo:rustc-link-lib=crypto");
         }

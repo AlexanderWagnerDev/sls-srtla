@@ -490,12 +490,12 @@ impl Config {
         }
         // libsrt refuses a passphrase shorter than 10 or longer than 79 bytes, and
         // the failure would only surface at the handshake. Reject it at startup.
-        if let Some(pass) = self.ingest.effective_passphrase() {
-            if !(10..=79).contains(&pass.len()) {
-                return Err(ConfigError::Invalid(
-                    "ingest.passphrase must be 10..79 bytes (libsrt's limit)".into(),
-                ));
-            }
+        if let Some(pass) = self.ingest.effective_passphrase()
+            && !(10..=79).contains(&pass.len())
+        {
+            return Err(ConfigError::Invalid(
+                "ingest.passphrase must be 10..79 bytes (libsrt's limit)".into(),
+            ));
         }
         if self.egress.max_players_per_stream == 0 {
             return Err(ConfigError::Invalid(

@@ -75,10 +75,10 @@ impl PlayerGate {
             return Err(RejectReason::Unauthorized);
         }
         // A player must not claim the publish mode.
-        if let Some(mode) = info.mode() {
-            if mode == "publish" {
-                return Err(RejectReason::Forbidden);
-            }
+        if let Some(mode) = info.mode()
+            && mode == "publish"
+        {
+            return Err(RejectReason::Forbidden);
         }
         // A player connects to the public egress listener, so libsrt reports the
         // real client address and no group lookup is involved.

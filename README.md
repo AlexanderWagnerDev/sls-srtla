@@ -89,7 +89,7 @@ for a systemd unit, kernel limits and the first start.
 
 ## Build requirements
 
-- Rust stable (2024 edition, 1.85 or newer).
+- Rust stable (2024 edition, 1.95 or newer).
 - A C++ toolchain and CMake 3.16+: libsrt is compiled from the vendored tree.
 - OpenSSL development headers: libsrt uses them for stream encryption.
 
