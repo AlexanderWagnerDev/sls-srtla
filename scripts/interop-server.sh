@@ -9,6 +9,12 @@
 #   interop-server.sh assert <work-dir> [timeout-seconds]
 #   interop-server.sh stop   <work-dir>
 #
+# The server's bitrate window, used by the config and by the verdict.
+WINDOW_S=2
+# How long a client may take after connecting before its first media arrives
+# (encoder start, first keyframe).
+ENCODER_START_S=10
+#
 # The profile comes from the environment (the workflow matrix sets it):
 #   PROFILE_LATENCY_MS   ingest latency offered and required by the server.
 #                        SRT negotiates the larger of both sides, so this is the
@@ -93,7 +99,7 @@ publisher_exit_delay = "1s"
 
 [limits]
 max_bitrate_kbps = $LIMIT
-bitrate_window = "2s"
+bitrate_window = "${WINDOW_S}s"
 bitrate_action = "disconnect"
 EOF
   # The verdicts read the server log, so its filter is set here and not
@@ -171,11 +177,11 @@ assert)
       live)
         if streams | grep -q '"state":"live"'; then
           # Live is not enough: the publisher must send media. The server
-          # reports a rate only once a bitrate window (5 s) has closed, and a
-          # client may start its encoder after connecting, so give it three
-          # windows. A connection without media is not a publisher.
+          # reports a rate only once a bitrate window has closed with media
+          # in it, and a client may start its encoder after connecting. A
+          # connection without media is not a publisher.
           result=no-media
-          MEDIA_DEADLINE=$((SECONDS + 3 * 5 + 2))
+          MEDIA_DEADLINE=$((SECONDS + ENCODER_START_S + 3 * WINDOW_S))
           while [ "$SECONDS" -lt "$MEDIA_DEADLINE" ]; do
             sleep 1
             if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
