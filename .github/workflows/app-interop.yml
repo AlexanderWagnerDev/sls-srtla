@@ -231,8 +231,8 @@ jobs:
       - name: Drive Moblin and assert that the server sees a publisher
         run: |
           set -euo pipefail
-          APP=$(find moblin/build -name 'Moblin.app' -maxdepth 6 | head -1)
-          test -n "$APP" || { echo "::error::Moblin.app not found"; exit 1; }
+          APP=moblin/build/Build/Products/Debug-iphonesimulator/Moblin.app
+          test -d "$APP" || { echo "::error::Moblin.app not found"; exit 1; }
           BUNDLE=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
           echo "app $APP, bundle $BUNDLE"
           for perm in camera microphone photos; do
