@@ -208,25 +208,61 @@ impl Default for LiveOptions {
 impl LiveOptions {
     /// Configure a listener socket before binding.
     pub fn apply_listener(&self, socket: &crate::Socket) -> Result<(), crate::SrtError> {
-        socket.set_int(srt_sys::SRTO_TRANSTYPE, srt_sys::SRTT_LIVE)?;
-        socket.set_int(srt_sys::SRTO_RCVLATENCY, self.latency_ms as i32)?;
-        socket.set_int(srt_sys::SRTO_PEERLATENCY, self.peer_latency_ms as i32)?;
-        socket.set_int(srt_sys::SRTO_LOSSMAXTTL, self.loss_max_ttl)?;
-        socket.set_int(srt_sys::SRTO_PAYLOADSIZE, self.payload_size)?;
+        fn opt<T>(
+            name: &'static str,
+            result: Result<T, crate::SrtError>,
+        ) -> Result<T, crate::SrtError> {
+            result.inspect_err(|e| tracing::error!(option = name, error = %e, "SRT option failed"))
+        }
+        opt(
+            "SRTO_TRANSTYPE",
+            socket.set_int(srt_sys::SRTO_TRANSTYPE, srt_sys::SRTT_LIVE),
+        )?;
+        opt(
+            "SRTO_RCVLATENCY",
+            socket.set_int(srt_sys::SRTO_RCVLATENCY, self.latency_ms as i32),
+        )?;
+        opt(
+            "SRTO_PEERLATENCY",
+            socket.set_int(srt_sys::SRTO_PEERLATENCY, self.peer_latency_ms as i32),
+        )?;
+        opt(
+            "SRTO_LOSSMAXTTL",
+            socket.set_int(srt_sys::SRTO_LOSSMAXTTL, self.loss_max_ttl),
+        )?;
+        opt(
+            "SRTO_PAYLOADSIZE",
+            socket.set_int(srt_sys::SRTO_PAYLOADSIZE, self.payload_size),
+        )?;
         // SRTO_MAXBW is an int64 option: passing an i32 makes libsrt reject the
         // length as bad parameters.
-        socket.set_i64(srt_sys::SRTO_MAXBW, 0)?;
-        socket.set_bool(srt_sys::SRTO_RCVSYN, false)?;
-        socket.set_bool(srt_sys::SRTO_SNDSYN, false)?;
-        socket.set_bool(srt_sys::SRTO_TLPKTDROP, true)?;
+        opt("SRTO_MAXBW", socket.set_i64(srt_sys::SRTO_MAXBW, 0))?;
+        opt("SRTO_RCVSYN", socket.set_bool(srt_sys::SRTO_RCVSYN, false))?;
+        opt("SRTO_SNDSYN", socket.set_bool(srt_sys::SRTO_SNDSYN, false))?;
+        opt(
+            "SRTO_TLPKTDROP",
+            socket.set_bool(srt_sys::SRTO_TLPKTDROP, true),
+        )?;
         if let Some(ms) = self.peer_idle_timeout_ms {
-            socket.set_int(srt_sys::SRTO_PEERIDLETIMEO, ms)?;
+            opt(
+                "SRTO_PEERIDLETIMEO",
+                socket.set_int(srt_sys::SRTO_PEERIDLETIMEO, ms),
+            )?;
         }
-        self.buffers.apply(socket)?;
+        opt("buffers", self.buffers.apply(socket))?;
         if let Some(pass) = &self.passphrase {
-            socket.set_string(srt_sys::SRTO_PASSPHRASE, pass)?;
-            socket.set_int(srt_sys::SRTO_PBKEYLEN, i32::from(self.pbkeylen))?;
-            socket.set_bool(srt_sys::SRTO_ENFORCEDENCRYPTION, self.enforced_encryption)?;
+            opt(
+                "SRTO_PASSPHRASE",
+                socket.set_string(srt_sys::SRTO_PASSPHRASE, pass),
+            )?;
+            opt(
+                "SRTO_PBKEYLEN",
+                socket.set_int(srt_sys::SRTO_PBKEYLEN, i32::from(self.pbkeylen)),
+            )?;
+            opt(
+                "SRTO_ENFORCEDENCRYPTION",
+                socket.set_bool(srt_sys::SRTO_ENFORCEDENCRYPTION, self.enforced_encryption),
+            )?;
         }
         Ok(())
     }
