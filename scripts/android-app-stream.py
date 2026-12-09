@@ -60,6 +60,8 @@ def parse_ui(xml):
                 "focusable": node.get("focusable") == "true",
                 "clickable": node.get("clickable") == "true",
                 "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                "checkable": node.get("checkable") == "true",
+                "checked": node.get("checked") == "true",
             }
         )
     return nodes
@@ -130,6 +132,14 @@ def open_connection(nodes):
     return dump("after opening the connection")
 
 
+def skip_setup(nodes):
+    """The wizard's "Skip setup" control, if it is on screen."""
+    return next(
+        (n for n in nodes if re.fullmatch(r"(?i)skip setup", n["text"].strip() or n["desc"].strip())),
+        None,
+    )
+
+
 def fill_next(nodes, value, label):
     node = empty_field(nodes)
     if node is None:
@@ -137,6 +147,107 @@ def fill_next(nodes, value, label):
         return False, nodes
     fill(node, value)
     return True, dump(f"after filling {label}")
+
+
+def find_text(nodes, pattern):
+    rx = re.compile(pattern)
+    return next((n for n in nodes if rx.search(n["text"].strip() or n["desc"].strip())), None)
+
+
+def field_after(nodes, label_pattern):
+    """The text field closest below (or level with) a label."""
+    label = find_text(nodes, label_pattern)
+    if label is None:
+        return None
+    y = label["center"][1]
+    fields = [n for n in nodes if is_field(n) and n["center"][1] >= y - 20]
+    return min(fields, key=lambda n: n["center"][1] - y, default=None)
+
+
+def irl_pro(nodes):
+    """IRL Pro: Settings > Connections > New connection, then broadcast.
+
+    The steps follow the public setup guides: the URL takes
+    srtla://host:port, the key goes into the separate streamid field (a URL
+    with ?streamid= is refused), Save, tick the connection, go back and start
+    the broadcast with the round button.
+    """
+    tap(find_text(nodes, r"(?i)^connections$"))
+    time.sleep(1)
+    nodes = dump("irl pro: connections")
+    new = find_text(nodes, r"(?i)new connection|add connection|^add$|^\+$")
+    if new is None:
+        new = next((n for n in nodes if "fab" in n["id"].lower() or "add" in n["id"].lower()), None)
+    if new is None:
+        raise SystemExit("irl pro: no 'New connection' control")
+    tap(new)
+    time.sleep(1)
+    nodes = dump("irl pro: new connection")
+
+    for label, value in (
+        (r"(?i)^name$", "sls-srtla"),
+        (r"(?i)^(url|server url|server)$", f"srtla://{HOST}:{PORT}"),
+        (r"(?i)^stream ?id$", KEY),
+    ):
+        field = field_after(nodes, label)
+        if field is None:
+            print(f"irl pro: no field for {label}", flush=True)
+            continue
+        fill(field, value, clear=True)
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")  # close the keyboard
+        time.sleep(0.5)
+        nodes = dump(f"irl pro: filled {label}")
+
+    save = find_text(nodes, r"(?i)^save$")
+    if save is None:
+        raise SystemExit("irl pro: no Save control in the connection form")
+    tap(save)
+    time.sleep(1)
+    nodes = dump("irl pro: saved")
+    # The checkbox picks the active connection.
+    box = next(
+        (n for n in nodes if n["checkable"] and not n["checked"] and "CheckBox" in n["class"]),
+        None,
+    )
+    if box is not None:
+        print("irl pro: activating the connection", flush=True)
+        tap(box)
+        nodes = dump("irl pro: activated")
+
+    for _ in range(3):
+        up = next((n for n in nodes if n["desc"].strip().lower() == "navigate up"), None)
+        if up is None:
+            break
+        tap(up)
+        time.sleep(1)
+        nodes = dump("irl pro: back")
+
+    # The round button at the bottom of the main screen starts the broadcast.
+    start = next(
+        (
+            n
+            for n in nodes
+            if re.search(r"(?i)(broadcast|stream|record|start|go)", n["id"].split("/")[-1])
+            and n["clickable"]
+        ),
+        None,
+    )
+    if start is None:
+        start = next((n for n in nodes if n["class"].endswith("Button") and n["clickable"]), None)
+    if start is None:
+        raise SystemExit("irl pro: no broadcast button on the main screen")
+    print(f"irl pro: tapping {start['id'] or start['class']} at {start['center']}", flush=True)
+    tap(start)
+    time.sleep(2)
+    nodes = dump("irl pro: after the broadcast button")
+    for _ in range(2):
+        confirm = find_text(nodes, r"(?i)^(start broadcast|start|ok|allow)$")
+        if confirm is None:
+            break
+        print(f"irl pro: confirming {confirm['text'] or confirm['desc']!r}", flush=True)
+        tap(confirm)
+        time.sleep(3)
+        nodes = dump("irl pro: after confirming")
 
 
 def main():
@@ -152,7 +263,9 @@ def main():
         # submit it empty.
         if any(is_field(n) for n in nodes):
             break
-        step = next(
+        # "Skip setup" wins over "Continue": both can be on screen, and
+        # Continue would walk into the setup wizard instead of the main screen.
+        step = skip_setup(nodes) or next(
             (
                 n
                 for n in nodes
@@ -192,6 +305,11 @@ def main():
         tap(target)
         time.sleep(1)
         nodes = dump("opened")
+
+    # IRL Pro's settings are a preference list; it has its own path.
+    if find_text(nodes, r"(?i)^connections$") is not None and not any(is_field(n) for n in nodes):
+        irl_pro(nodes)
+        return
 
     # A chooser may sit between the main screen and the form: scan, paste or
     # build manually. Only the manual path can be driven here.
@@ -259,7 +377,16 @@ def main():
     nodes = dump("leaving the form")
 
     # Walk back to the main screen, where "Go live" is.
-    for _ in range(5):
+    for _ in range(6):
+        # A missed tap during onboarding can leave the setup wizard open behind
+        # the saved connection; the connection is kept, the wizard is skipped.
+        wizard = skip_setup(nodes)
+        if wizard is not None:
+            print("setup wizard: tapping 'SKIP SETUP'", flush=True)
+            tap(wizard)
+            time.sleep(1)
+            nodes = dump("after skipping the setup wizard")
+            continue
         save = next((n for n in nodes if n["text"].strip().upper() == "SAVE"), None)
         if save is not None:
             print("saving the connection", flush=True)
