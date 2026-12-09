@@ -73,9 +73,14 @@ class _Hrefs(html.parser.HTMLParser):
                     self.hrefs.append(value)
 
 
-def listing_names(page):
-    """File names in a directory listing: an HTML index, a JSON index
-    (nginx autoindex_format json, Caddy browse) or an S3 ListBucket answer."""
+def listing_entries(page):
+    """File names in a directory listing (an HTML index, a JSON index such as
+    nginx autoindex_format json or Caddy browse, or an S3 ListBucket answer),
+    each with where to download it from, relative to the listing's URL.
+
+    The name (the last path segment) selects the package and names the local
+    file; the locator keeps the full href or S3 key, so a key under a prefix
+    is downloaded from that prefix."""
     hrefs = []
     text = page.lstrip()
     if text.startswith(("[", "{")):
@@ -86,9 +91,13 @@ def listing_names(page):
         items = data if isinstance(data, list) else (data or {}).get("items", [])
         for item in items if isinstance(items, list) else []:
             if isinstance(item, dict):
-                hrefs.append(str(item.get("name") or item.get("url") or ""))
+                if item.get("url"):
+                    hrefs.append(str(item["url"]))
+                elif item.get("name"):
+                    hrefs.append(urllib.parse.quote(str(item["name"]), safe="/+"))
     elif "<ListBucketResult" in page:
-        hrefs = re.findall(r"<Key>([^<]+)</Key>", page)
+        keys = re.findall(r"<Key>([^<]+)</Key>", page)
+        hrefs = [urllib.parse.quote(html.unescape(k), safe="/+") for k in keys]
     else:
         parser = _Hrefs()
         try:
@@ -96,13 +105,18 @@ def listing_names(page):
         except Exception:  # a malformed page is just a page without a listing
             return []
         hrefs = parser.hrefs
-    out = []
+    out = {}
     for href in hrefs:
         path = urllib.parse.urlsplit(href).path
         name = urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1])
         if name and name not in out:
-            out.append(name)
+            out[name] = href
     return out
+
+
+def listing_names(page):
+    """The file names of a directory listing, see listing_entries."""
+    return list(listing_entries(page))
 
 
 # HTTP goes through curl, the client the earlier staging step used
@@ -175,19 +189,22 @@ def from_url(url, directory, names, pattern):
         return dest
     base = url if url.endswith("/") else url + "/"
     page = _listing(base)
-    candidates = listing_names(page) if page else []
-    pick = choose(candidates, names, pattern)
+    entries = listing_entries(page) if page else {}
+    pick = choose(list(entries), names, pattern)
     if not pick:
         print(
             "stage: the listing names no matching package; trying the plain names "
             + ", ".join(plain_names(names)),
             file=sys.stderr,
         )
-    tries = [pick] if pick else plain_names(names)
-    for name in tries:
+    if pick:
+        tries = [(pick, urllib.parse.urljoin(base, entries[pick]))]
+    else:
+        tries = [(n, base + urllib.parse.quote(n, safe="/+")) for n in plain_names(names)]
+    for name, source in tries:
         dest = os.path.join(directory, name)
         try:
-            _download(base + urllib.parse.quote(name, safe="/+"), dest)
+            _download(source, dest)
             return dest
         except OSError:
             pass
@@ -220,6 +237,12 @@ def self_test():
     assert choose(listing_names(page), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever.apk"
     s3 = "<ListBucketResult><Contents><Key>apps/IRLwhatever-v2-2.0.0-alpha.21.apk</Key></Contents></ListBucketResult>"
     assert listing_names(s3) == ["IRLwhatever-v2-2.0.0-alpha.21.apk"], listing_names(s3)
+    # A key under a prefix is downloaded from that prefix, not the bucket root.
+    root = "https://bucket.example/"
+    got = urllib.parse.urljoin(root, listing_entries(s3)["IRLwhatever-v2-2.0.0-alpha.21.apk"])
+    assert got == root + "apps/IRLwhatever-v2-2.0.0-alpha.21.apk", got
+    got = urllib.parse.urljoin(root + "apps/", listing_entries(page)["IRL+Pro_3.6.0.xapk"])
+    assert got == root + "apps/IRL%2BPro_3.6.0.xapk", got
     js = '[{"name":"IRLwhatever-v2-2.0.0-alpha.19.apk","type":"file"},{"name":"IRLwhatever-v2-2.0.0-alpha.21.apk","type":"file"}]'
     assert choose(listing_names(js), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever-v2-2.0.0-alpha.21.apk"
     print("stage-android-app: self-test passed")

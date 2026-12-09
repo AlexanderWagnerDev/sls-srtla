@@ -182,6 +182,9 @@ while kill -0 "$ENCODER" 2>/dev/null; do
     elif [ -z "$DOWN_IP" ]; then
       DOWN_IP=${UPLINKS[$((FLAP_I % ${#UPLINKS[@]}))]}
       FLAP_I=$((FLAP_I + 1))
+      # The baseline is read before the uplink goes down: a slow read after
+      # it could already include this removal.
+      REMOVED_BEFORE=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
       # Both directions of that uplink's traffic to and from the SRTLA port.
       RULES=("-o lo -p udp -s $DOWN_IP --dport $SRTLA -j DROP" "-o lo -p udp -d $DOWN_IP --sport $SRTLA -j DROP")
       for r in "${RULES[@]}"; do
@@ -189,7 +192,6 @@ while kill -0 "$ENCODER" 2>/dev/null; do
         $SUDO iptables -I OUTPUT $r
       done
       echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
-      REMOVED_BEFORE=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
       NEXT_FLAP=$((now + FLAP_DOWN))
     else
       removed_now=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
@@ -211,16 +213,20 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       NEXT_FLAP=$((now + FLAP_UP))
     fi
   fi
-  added_now=$(metric srtla_links_added_total)
-  if [ -n "$PENDING_ADDED" ] && [ -n "$added_now" ] && [ "$added_now" -gt "$PENDING_ADDED" ]; then
-    RECOVERED=$((RECOVERED + 1))
-    echo "$(date -u +%T) uplink back after $((now - UP_AT)) s"
-    PENDING_ADDED=
+  if [ -n "$PENDING_ADDED" ]; then
+    added_now=$(metric srtla_links_added_total)
+    if [ -n "$added_now" ] && [ "$added_now" -gt "$PENDING_ADDED" ]; then
+      RECOVERED=$((RECOVERED + 1))
+      echo "$(date -u +%T) uplink back after $((now - UP_AT)) s"
+      PENDING_ADDED=
+    fi
   fi
   # The encoder closes its connection when its time is up, before the process
   # exits; samples stop 2 s before that so the planned end is not a failure.
-  if [ "$now" -ge "$NEXT_SAMPLE" ] && [ "$now" -lt $((ENCODER_END - 2)) ]; then
-    s=$(state)
+  # The time is read again after the request: a slow answer that arrives
+  # after the cutoff is dropped, not counted against the planned end.
+  if [ "$now" -ge "$NEXT_SAMPLE" ] && [ "$now" -lt $((ENCODER_END - 2)) ] &&
+    { s=$(state) || true; } && [ "$(date +%s)" -lt $((ENCODER_END - 2)) ]; then
     SAMPLES=$((SAMPLES + 1))
     if [ "$s" != live ]; then
       NOT_LIVE=$((NOT_LIVE + 1))

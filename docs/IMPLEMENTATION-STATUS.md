@@ -55,7 +55,8 @@ dedicated hardware is not done.
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
 - A `live` cell needs media, not only a connection: the server must measure
-  at least 50 kbit/s from the publisher (20 for Moblin, see below). Before
+  at least 50 kbit/s from the publisher (20 for Moblin, see below) and the
+  stream must stay live for 5 s after that first measured window. Before
   this rule Moblin cells were green with 0 kbit/s: the iOS simulator has no
   camera and Moblin connected without sending anything. The pinned test build
   of Moblin therefore starts with camera "None" (`patch-moblin-source.py`);
@@ -68,8 +69,10 @@ dedicated hardware is not done.
 - `srtla_send` also runs the matrix profile `link-flap`: its two uplinks drop
   out in turn for 15 s (iptables on loopback) and come back. The stream must
   be live in every sample, the server must remove the silent link (10 s link
-  timeout) and accept it again. Verified locally: 2 drop-outs in 75 s, live in
-  24 of 24 samples, links added 4, removed 2, RSS flat.
+  timeout) and accept it again. Verified locally: 2 drop-outs in 90 s, live in
+  16 of 16 samples, links added 4, removed 2. The removal baseline is read
+  before the uplink goes down, and a sample whose answer arrives after the
+  planned end is dropped.
 - Soak test (`.github/workflows/soak-test.yml`, manual only): 1 to 5 hours of
   `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
   every 30 s; red on any non-live sample, an early disconnect or RSS growth
@@ -82,7 +85,8 @@ dedicated hardware is not done.
   packages; `scripts/stage-android-app.py` takes any `.apk`/`.xapk` name:
   a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
   the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
-  directory URL's listing: HTML index, JSON index or S3 ListBucket; without a
+  directory URL's listing: HTML index, JSON index or S3 ListBucket, downloaded
+  from the listed href or full S3 key; without a
   listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 
