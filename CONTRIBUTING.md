@@ -27,6 +27,9 @@ public protocol facts and the documents in this repository.
 
 - Commit messages and PR descriptions are in English and follow Conventional Commits.
 - PR description: Summary, Tests, Breaking changes, Open questions.
+- A change that an operator, a client or a script can notice adds a line under
+  `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md). What counts as a
+  breaking change is defined in [`VERSIONING.md`](VERSIONING.md).
 - Before you open a PR, run `cargo fmt --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo deny check licenses bans sources` and

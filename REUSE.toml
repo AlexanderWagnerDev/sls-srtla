@@ -18,6 +18,7 @@ path = [
   "CONTRIBUTING.md",
   "SECURITY.md",
   "CHANGELOG.md",
+  "VERSIONING.md",
   "renovate.json",
   "docs/**",
   "scripts/**",

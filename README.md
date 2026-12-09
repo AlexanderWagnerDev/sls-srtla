@@ -69,6 +69,8 @@ With SRTLA, point a sender (`srtla_send`, Moblin, IRL Pro, BELABOX) at UDP port
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | Deployment, limits, troubleshooting |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Moving from SLS, and rolling back |
 | [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md) | What works, what is open |
+| [`VERSIONING.md`](VERSIONING.md) | Version scheme, compatibility promise, release procedure |
+| [`CHANGELOG.md`](CHANGELOG.md) | Changes per version |
 
 ## Configuration
 
