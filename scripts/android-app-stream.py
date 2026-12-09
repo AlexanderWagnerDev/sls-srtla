@@ -184,19 +184,28 @@ def irl_pro(nodes):
     time.sleep(1)
     nodes = dump("irl pro: new connection")
 
-    for label, value in (
-        (r"(?i)^name$", "sls-srtla"),
-        (r"(?i)^(url|server url|server)$", f"srtla://{HOST}:{PORT}"),
-        (r"(?i)^stream ?id$", KEY),
+    # The form's fields have stable resource ids. The latency and streamid
+    # fields only appear once the URL names a protocol, so they are looked up
+    # again after each step.
+    latency = os.environ.get("PROFILE_LATENCY_MS", "")
+    for suffix, value in (
+        ("conn_name", "sls-srtla"),
+        ("conn_uri", f"srtla://{HOST}:{PORT}"),
+        ("conn_latency", latency),
+        ("conn_streamid", KEY),
     ):
-        field = field_after(nodes, label)
-        if field is None:
-            print(f"irl pro: no field for {label}", flush=True)
+        if not value:
             continue
+        field = next((n for n in nodes if is_field(n) and n["id"].endswith(suffix)), None)
+        if field is None:
+            raise SystemExit(f"irl pro: no field {suffix} in the connection form")
         fill(field, value, clear=True)
         adb("shell", "input", "keyevent", "KEYCODE_BACK")  # close the keyboard
         time.sleep(0.5)
-        nodes = dump(f"irl pro: filled {label}")
+        nodes = dump(f"irl pro: filled {suffix}")
+        check = next((n for n in nodes if n["id"].endswith(suffix)), None)
+        if check is not None and check["text"] != value:
+            raise SystemExit(f"irl pro: {suffix} holds {check['text']!r}, not {value!r}")
 
     save = find_text(nodes, r"(?i)^save$")
     if save is None:
@@ -205,8 +214,19 @@ def irl_pro(nodes):
     time.sleep(1)
     nodes = dump("irl pro: saved")
     # The checkbox picks the active connection.
+    for n in nodes:
+        if n["checkable"]:
+            print(f"  checkable {n['class']} at={n['center']} checked={n['checked']}", flush=True)
+    title = find_text(nodes, r"^sls-srtla$")
     box = next(
-        (n for n in nodes if n["checkable"] and not n["checked"] and "CheckBox" in n["class"]),
+        (
+            n
+            for n in nodes
+            if n["checkable"]
+            and not n["checked"]
+            and title is not None
+            and abs(n["center"][1] - title["center"][1]) < 40
+        ),
         None,
     )
     if box is not None:
@@ -223,17 +243,10 @@ def irl_pro(nodes):
         nodes = dump("irl pro: back")
 
     # The round button at the bottom of the main screen starts the broadcast.
-    start = next(
-        (
-            n
-            for n in nodes
-            if re.search(r"(?i)(broadcast|stream|record|start|go)", n["id"].split("/")[-1])
-            and n["clickable"]
-        ),
-        None,
-    )
-    if start is None:
-        start = next((n for n in nodes if n["class"].endswith("Button") and n["clickable"]), None)
+    # It is the only plain Button there (the others are ImageButtons:
+    # settings, camera, menu); take the lowest one.
+    buttons = [n for n in nodes if n["class"] == "android.widget.Button" and n["clickable"]]
+    start = max(buttons, key=lambda n: n["center"][1], default=None)
     if start is None:
         raise SystemExit("irl pro: no broadcast button on the main screen")
     print(f"irl pro: tapping {start['id'] or start['class']} at {start['center']}", flush=True)
