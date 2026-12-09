@@ -28,7 +28,7 @@ PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 
 ONBOARD_WORDS = re.compile(
-    r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|get started)"
+    r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|^ok$|get started)"
 )
 CONNECTION_WORDS = re.compile(r"(?i)(add one|connection:)")
 BUILD_WORDS = re.compile(r"(?i)(build\.|pick your relay|fill in the blanks)")
