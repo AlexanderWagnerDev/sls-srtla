@@ -60,6 +60,7 @@ def parse_ui(xml):
                 "focusable": node.get("focusable") == "true",
                 "clickable": node.get("clickable") == "true",
                 "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                "box": (x1, y1, x2, y2),
                 "checkable": node.get("checkable") == "true",
                 "checked": node.get("checked") == "true",
             }
@@ -104,6 +105,25 @@ def fill(node, text, clear=False):
     # `input text` does not take every character literally; spaces must be %s.
     adb("shell", "input", "text", text.replace(" ", "%s"))
     time.sleep(0.5)
+
+
+def scroll_until(nodes, predicate, label, tries=4):
+    """Return the first node matching `predicate`, scrolling down for it.
+
+    Forms taller than the screen keep their lower fields out of the dump until
+    they are scrolled into view. Swipes inside the window's middle column.
+    """
+    for attempt in range(tries + 1):
+        found = next((n for n in nodes if predicate(n)), None)
+        if found is not None or attempt == tries or not nodes:
+            return found, nodes
+        x1, y1, x2, y2 = nodes[0]["box"]
+        x = (x1 + x2) // 2
+        adb("shell", "input", "swipe", str(x), str(y1 + (y2 - y1) * 3 // 4),
+            str(x), str(y1 + (y2 - y1) // 4), "400")
+        time.sleep(0.8)
+        nodes = dump(f"scrolled for {label}")
+    return None, nodes
 
 
 def is_field(node):
@@ -196,7 +216,9 @@ def irl_pro(nodes):
     ):
         if not value:
             continue
-        field = next((n for n in nodes if is_field(n) and n["id"].endswith(suffix)), None)
+        field, nodes = scroll_until(
+            nodes, lambda n, s=suffix: is_field(n) and n["id"].endswith(s), suffix
+        )
         if field is None:
             raise SystemExit(f"irl pro: no field {suffix} in the connection form")
         fill(field, value, clear=True)
@@ -207,7 +229,11 @@ def irl_pro(nodes):
         if check is not None and check["text"] != value:
             raise SystemExit(f"irl pro: {suffix} holds {check['text']!r}, not {value!r}")
 
-    save = find_text(nodes, r"(?i)^save$")
+    save, nodes = scroll_until(
+        nodes,
+        lambda n: re.fullmatch(r"(?i)save", n["text"].strip() or n["desc"].strip()) is not None,
+        "Save",
+    )
     if save is None:
         raise SystemExit("irl pro: no Save control in the connection form")
     tap(save)
