@@ -343,7 +343,10 @@ impl BitrateWindow {
             u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
             Relaxed,
         );
-        self.closed_ms.store(clock_ms(now), Relaxed);
+        // Release: a reader that sees this close time also sees the rate
+        // and length stored above (Acquire in `kbps`).
+        self.closed_ms
+            .store(clock_ms(now), std::sync::atomic::Ordering::Release);
     }
 
     /// kbit/s of the last closed window. `None` before the first one;
@@ -352,7 +355,7 @@ impl BitrateWindow {
     #[must_use]
     pub fn kbps(&self, now: Instant) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
-        let closed = self.closed_ms.load(Relaxed);
+        let closed = self.closed_ms.load(std::sync::atomic::Ordering::Acquire);
         if closed == 0 {
             return None;
         }
