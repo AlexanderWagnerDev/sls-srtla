@@ -114,6 +114,24 @@ def start_button(nodes):
     )
 
 
+def open_connection(nodes):
+    """Tap the connection chip when the app starts on its main screen."""
+    opener = next(
+        (
+            n
+            for n in nodes
+            if re.search(r"(?i)(add one|new connection|connection:)", n["text"] + " " + n["desc"])
+        ),
+        None,
+    )
+    if opener is None:
+        return nodes
+    print(f"opening {opener['text'] or opener['desc']!r}", flush=True)
+    tap(opener)
+    time.sleep(1)
+    return dump("after opening the connection")
+
+
 def fill_next(nodes, value, label):
     node = empty_field(nodes)
     if node is None:
@@ -151,6 +169,11 @@ def main():
         tap(step)
         time.sleep(1)
         nodes = dump("after onboarding")
+
+    for _ in range(2):
+        if any(is_field(n) for n in nodes):
+            break
+        nodes = open_connection(nodes)
 
     srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
     if srtla is not None:
