@@ -16,6 +16,12 @@
 # "disconnect") and, where the client takes it, the client's bitrate and SRT
 # latency. The Android apps stream at their own default bitrate.
 #
+# srtla_send has one more profile, link-flap: its two uplinks drop out in turn
+# for 15 s (longer than the server's 10 s link timeout) and come back, for 75 s.
+# The stream must stay live in every sample, the server must remove the silent
+# link and accept it again. scripts/matrix-srtla-send.sh does the drop-outs with
+# iptables. The long version of this is the manual soak workflow (soak.yml).
+#
 # Expected outcome per profile:
 # - live:     the publisher must be live and stay under the limit.
 # - rejected: the client sends more than the configured maximum; the server
@@ -159,11 +165,25 @@ jobs:
             bitrate: 3000
             limit: 300
             expect: rejected
+          # srtla_send only: uplinks drop out in turn and come back.
+          - client: srtla_send
+            profile: link-flap
+            runner: ubuntu-latest
+            platform: linux
+            latency: 500
+            bitrate: 2500
+            limit: 20000
+            expect: live
+            duration: 75
+            flap_down: 15
     env:
       PROFILE_LATENCY_MS: ${{ matrix.latency }}
       PROFILE_BITRATE_KBPS: ${{ matrix.bitrate }}
       PROFILE_LIMIT_KBPS: ${{ matrix.limit }}
       PROFILE_EXPECT: ${{ matrix.expect }}
+      # Empty outside link-flap: the driver's defaults apply.
+      DURATION_S: ${{ matrix.duration }}
+      FLAP_DOWN_S: ${{ matrix.flap_down }}
       ARTIFACT_DIR: artifacts/${{ matrix.client }}-${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
