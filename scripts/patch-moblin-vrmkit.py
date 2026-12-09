@@ -51,9 +51,11 @@ def replace(path, pairs):
 def main(root: str, skip_missing: bool = False) -> int:
     scene = os.path.join(root, "Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift")
     if not os.path.exists(scene):
-        print(f"{scene}: not found", file=sys.stderr)
-        return 1
-    if replace(scene, [(old, SKELETON_NEW) for old in SKELETON_OLD]):
+        if not skip_missing:
+            print(f"{scene}: not found", file=sys.stderr)
+            return 1
+        print(f"{scene}: not found, Optional.map patch skipped")
+    elif replace(scene, [(old, SKELETON_NEW) for old in SKELETON_OLD]):
         print(f"{scene}: Optional.map disambiguated")
     elif skip_missing:
         print(f"{scene}: Optional.map patch no longer applies, skipped")

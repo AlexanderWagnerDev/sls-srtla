@@ -115,7 +115,9 @@ jobs:
             echo ""
             echo "| latency | bitrate | drop-outs | result |"
             echo "|---|---|---|---|"
-            flaps=$(grep -c ' up$' "$ARTIFACT_DIR/flap.log" 2>/dev/null)
+            # steady and high-bitrate have no flap.log; grep's non-zero exit
+            # must not end the report under bash -e.
+            flaps=$(grep -c ' up$' "$ARTIFACT_DIR/flap.log" 2>/dev/null || true)
             echo "| ${PROFILE_LATENCY_MS} ms | ${PROFILE_BITRATE_KBPS} kbit/s | ${flaps:-0} | **${{ job.status }}** |"
             if [ -f "$csv" ]; then
               echo ""

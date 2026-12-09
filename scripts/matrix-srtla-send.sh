@@ -74,7 +74,12 @@ bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 # shellcheck disable=SC1091
 . "$WORK/env"
 
-metric() { curl -fsS "http://127.0.0.1:$API/metrics" 2>/dev/null | awk -v m="$1" '$1==m{print $2; exit}'; }
+# A counter from /metrics; 0 while it is missing or the API does not answer.
+metric() {
+  local v
+  v=$(curl -fsS --max-time 5 "http://127.0.0.1:$API/metrics" 2>/dev/null | awk -v m="$1" '$1==m{print $2; exit}')
+  echo "${v:-0}"
+}
 state() {
   curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" 2>/dev/null |
     sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' | head -1
@@ -141,6 +146,15 @@ FLAP_I=0
 FLAPS=0
 NOT_LIVE=0
 SAMPLES=0
+# Every drop-out is checked on its own: the server must remove the silent link
+# while it is down and take it back after it returns. Totals alone would let a
+# second link that never came back hide behind the first one's recovery.
+REMOVED_BEFORE=0
+DROPPED=0
+PENDING_ADDED=
+UP_AT=0
+RECOVERED=0
+UNCHECKED=0
 while kill -0 "$ENCODER" 2>/dev/null; do
   now=$(date +%s)
   if [ "$FLAP_DOWN" -gt 0 ] && [ "$now" -ge "$NEXT_FLAP" ]; then
@@ -154,14 +168,31 @@ while kill -0 "$ENCODER" 2>/dev/null; do
         $SUDO iptables -I OUTPUT $r
       done
       echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
+      REMOVED_BEFORE=$(metric srtla_links_removed_total)
       NEXT_FLAP=$((now + FLAP_DOWN))
     else
+      if [ "$(metric srtla_links_removed_total)" -gt "${REMOVED_BEFORE:-0}" ]; then
+        DROPPED=$((DROPPED + 1))
+      else
+        echo "$(date -u +%T) uplink $DOWN_IP: the server kept the silent link"
+      fi
+      if [ -n "$PENDING_ADDED" ]; then
+        echo "$(date -u +%T) the previous uplink never came back"
+        PENDING_ADDED=
+      fi
+      PENDING_ADDED=$(metric srtla_links_added_total)
+      UP_AT=$now
       unblock_all
       echo "$(date -u +%T) uplink $DOWN_IP up" | tee -a "$WORK/flap.log"
       DOWN_IP=
       FLAPS=$((FLAPS + 1))
       NEXT_FLAP=$((now + FLAP_UP))
     fi
+  fi
+  if [ -n "$PENDING_ADDED" ] && [ "$(metric srtla_links_added_total)" -gt "$PENDING_ADDED" ]; then
+    RECOVERED=$((RECOVERED + 1))
+    echo "$(date -u +%T) uplink back after $((now - UP_AT)) s"
+    PENDING_ADDED=
   fi
   # The encoder closes its connection when its time is up, before the process
   # exits; samples stop 2 s before that so the planned end is not a failure.
@@ -183,6 +214,10 @@ while kill -0 "$ENCODER" 2>/dev/null; do
   sleep 1
 done
 unblock_all
+# A link that returned in the last seconds of the run had no time to register.
+if [ -n "$PENDING_ADDED" ] && [ $((ENCODER_END - UP_AT)) -lt 10 ]; then
+  UNCHECKED=1
+fi
 
 echo "--- encoder ---"
 cat "$WORK/encoder.log"
@@ -197,7 +232,10 @@ if ! grep -q '(time ran out)' "$WORK/encoder.log"; then
   echo "::error::the encoder's connection ended before its time was up"
   fail=1
 fi
-if [ "$NOT_LIVE" -gt 0 ]; then
+if [ "$SAMPLES" -lt 1 ]; then
+  echo "::error::no health sample was taken: the run is too short to judge"
+  fail=1
+elif [ "$NOT_LIVE" -gt 0 ]; then
   echo "::error::the stream was not live in $NOT_LIVE of $SAMPLES samples"
   fail=1
 fi
@@ -208,12 +246,15 @@ fi
 if [ "$FLAP_DOWN" -gt 0 ]; then
   added=$(metric srtla_links_added_total)
   removed=$(metric srtla_links_removed_total)
-  echo "drop-outs: $FLAPS, links added $added, removed $removed"
+  echo "drop-outs: $FLAPS, silent link removed in $DROPPED, back in $RECOVERED (links added $added, removed $removed)"
   if [ "$FLAPS" -lt 1 ]; then
     echo "::error::the run was too short for a single drop-out"
     fail=1
-  elif [ "${removed:-0}" -lt 1 ] || [ "${added:-0}" -le "${#UPLINKS[@]}" ]; then
-    echo "::error::the server did not drop a silent link and take it back when it returned"
+  elif [ "$DROPPED" -lt "$FLAPS" ]; then
+    echo "::error::the server kept a silent link in $((FLAPS - DROPPED)) of $FLAPS drop-outs"
+    fail=1
+  elif [ "$RECOVERED" -lt $((FLAPS - UNCHECKED)) ]; then
+    echo "::error::a returned uplink was not taken back in $((FLAPS - UNCHECKED - RECOVERED)) of $FLAPS drop-outs"
     fail=1
   fi
 fi
@@ -221,11 +262,15 @@ if [ "$RSS_LIMIT" -gt 0 ]; then
   rows=$(($(wc -l < "$WORK/samples.csv") - 1))
   base=$(awk -F, -v n="$((rows / 10 + 1))" 'NR==n+1{print $3}' "$WORK/samples.csv")
   last=$(awk -F, 'END{print $3}' "$WORK/samples.csv")
-  if [ -n "$base" ] && [ -n "$last" ] && [ "$base" -gt 0 ]; then
+  if [ -z "$base" ] || [ -z "$last" ] || ! [ "$base" -gt 0 ] 2>/dev/null || ! [ "$last" -gt 0 ] 2>/dev/null; then
+    echo "::error::no usable RSS samples (warm-up '${base}', end '${last}')"
+    fail=1
+  else
     growth=$(( (last - base) * 100 / base ))
     echo "server RSS: ${base} kB after warm-up, ${last} kB at the end (${growth} %)"
-    if [ "$growth" -gt "$RSS_LIMIT" ]; then
-      echo "::error::server RSS grew ${growth} %, more than ${RSS_LIMIT} %"
+    # Compared before rounding: 50.5 % is more than a limit of 50.
+    if [ $(( (last - base) * 100 )) -gt $(( RSS_LIMIT * base )) ]; then
+      echo "::error::server RSS grew more than ${RSS_LIMIT} % (${growth} % rounded down)"
       fail=1
     fi
   fi
