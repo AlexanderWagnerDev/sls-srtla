@@ -93,9 +93,13 @@ def tap(node):
     time.sleep(0.5)
 
 
-def fill(node, text):
+def fill(node, text, clear=False):
     tap(node)
     adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+    if clear:
+        # The field may already hold a default; DEL has no "clear all".
+        for _ in range(32):
+            adb("shell", "input", "keyevent", "KEYCODE_DEL")
     # `input text` does not take every character literally; spaces must be %s.
     adb("shell", "input", "text", text.replace(" ", "%s"))
     time.sleep(0.5)
@@ -214,8 +218,34 @@ def main():
         time.sleep(1)
         nodes = dump("after selecting SRTLA")
 
-    for value, label in ((HOST, "server"), (PORT, "port")):
+    for value, label in ((HOST, "server"),):
         _, nodes = fill_next(nodes, value, label)
+
+    # The port field is last and may already show a default, so it is set
+    # explicitly instead of filled only when empty.
+    port_field = next((n for n in reversed(nodes) if is_field(n)), None)
+    if port_field is not None:
+        fill(port_field, PORT, clear=True)
+        nodes = dump("after filling the port")
+
+    NEXT_WORDS = re.compile(r"(?i)(next|save|done|create|add)")
+    for _ in range(3):
+        nxt = next(
+            (
+                n
+                for n in nodes
+                if not is_field(n)
+                and NEXT_WORDS.search(n["text"] + " " + n["desc"])
+                and (n["clickable"] or n["text"])
+            ),
+            None,
+        )
+        if nxt is None:
+            break
+        print(f"advancing: tapping {nxt['text'] or nxt['desc']!r}", flush=True)
+        tap(nxt)
+        time.sleep(1)
+        nodes = dump("after advancing")
 
     # The stream key and the start control may be below the fold.
     width, height = screen_size()
