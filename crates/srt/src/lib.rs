@@ -167,6 +167,7 @@ unsafe extern "C" fn log_handler(
     }
     // SAFETY: libsrt passes NUL-terminated static strings for file, area and message.
     let msg = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    let level = effective_level(level, &msg);
     let area = if area.is_null() {
         String::new()
     } else {
@@ -199,9 +200,40 @@ unsafe extern "C" fn log_handler(
     }
 }
 
+/// Message libsrt logs as an error on every non-blocking `srt_accept` that
+/// finds an empty backlog. The accept loops poll, so this is the normal idle
+/// state, not a fault.
+const IDLE_ACCEPT_POLL: &str = "no pending connection available at the moment";
+
+/// Level a libsrt message is forwarded at: idle accept polls drop to debug.
+fn effective_level(level: c_int, msg: &str) -> c_int {
+    if msg.contains(IDLE_ACCEPT_POLL) {
+        srt_sys::SRT_LOG_LEVEL_DEBUG
+    } else {
+        level
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_accept_poll_is_logged_at_debug_not_error() {
+        let msg = "srt_accept: no pending connection available at the moment";
+        assert_eq!(
+            effective_level(srt_sys::SRT_LOG_LEVEL_ERROR, msg),
+            srt_sys::SRT_LOG_LEVEL_DEBUG
+        );
+    }
+
+    #[test]
+    fn other_libsrt_errors_keep_their_level() {
+        assert_eq!(
+            effective_level(srt_sys::SRT_LOG_LEVEL_ERROR, "Connection rejected"),
+            srt_sys::SRT_LOG_LEVEL_ERROR
+        );
+    }
 
     #[test]
     fn version_string_formats() {

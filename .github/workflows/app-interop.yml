@@ -345,10 +345,15 @@ jobs:
           fi
           mkdir -p "$ARTIFACT_DIR"
           # The driver's own result is informative only; the server decides.
+          # Moblin binds one SRTLA connection per physical interface, so a
+          # loopback target is unreachable; use the runner's LAN address.
+          SERVER_HOST=$(ipconfig getifaddr en0 || route -n get default | awk '/interface:/{print $2}' | xargs ipconfig getifaddr || echo 127.0.0.1)
+          echo "SRTLA target for Moblin: $SERVER_HOST:$SRTLA"
+          export SERVER_HOST
           "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
             "$MOBLIN_BUNDLE" "$KEY" "$SRTLA" "$ARTIFACT_DIR" || echo "driver: exit $?"
-          bash scripts/interop-server.sh assert "$WORK" 60
-          rc=$?
+          rc=0
+          bash scripts/interop-server.sh assert "$WORK" 60 || rc=$?
           cp "$WORK/server.log" "$WORK/config.toml" "$WORK/appium.log" "$ARTIFACT_DIR/" 2>/dev/null || true
           exit $rc
 
