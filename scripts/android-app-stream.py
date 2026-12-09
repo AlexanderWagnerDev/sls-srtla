@@ -245,7 +245,23 @@ def main():
             print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
             tap(live)
             time.sleep(3)
-            dump("after going live")
+            nodes = dump("after going live")
+            # The first go-live asks for notification permission.
+            for _ in range(3):
+                allow = next(
+                    (
+                        n
+                        for n in nodes
+                        if n["text"].strip().lower().startswith("allow")
+                    ),
+                    None,
+                )
+                if allow is None:
+                    break
+                print(f"permission: tapping {allow['text']!r}", flush=True)
+                tap(allow)
+                time.sleep(2)
+                nodes = dump("after the permission")
             return
         back = next((n for n in nodes if n["desc"].strip().lower() == "back"), None)
         if back is None:
