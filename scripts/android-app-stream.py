@@ -79,6 +79,9 @@ def dump(label):
                 f"  {n['class'].split('.')[-1]:20} text={n['text'][:40]!r:42} desc={n['desc'][:30]!r:32} at={n['center']}",
                 flush=True,
             )
+        elif n["clickable"]:
+            # Icon-only controls have no label; their position is the only handle.
+            print(f"  {n['class'].split('.')[-1]:20} (icon) at={n['center']}", flush=True)
     return nodes
 
 
@@ -215,8 +218,13 @@ def main():
         fill(port_field, PORT, clear=True)
         nodes = dump("after filling the port")
 
-    # Back closes the keyboard first; the rest of the form is then visible.
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    # The connection form is only reached when a server field existed. Without
+    # it, Back would close the app instead of a form.
+    reached_form = any(is_field(n) for n in nodes)
+    if not reached_form:
+        print("the connection form was not reached; leaving the app open", flush=True)
+        return
+
     time.sleep(1)
     nodes = dump("keyboard closed")
 

@@ -60,6 +60,12 @@ PATCHES = [
         "                pongReceived = true",
         "                self.pongReceived = true",
     ),
+    # Swift 6 sees Double and CGFloat in one min/max expression.
+    (
+        "Moblin/VideoEffects/ShapeEffect.swift",
+        "max(min(max(borderWidth.rounded(), 1), ((min(size.height, size.width) - 1) / 2).rounded(.down)), 0)",
+        "max(min(max(CGFloat(borderWidth).rounded(), 1), ((min(size.height, size.width) - 1) / 2).rounded(.down)), 0)",
+    ),
 ]
 
 
