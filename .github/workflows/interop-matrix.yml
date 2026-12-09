@@ -20,7 +20,7 @@
 # for 15 s (longer than the server's 10 s link timeout) and come back, for 75 s.
 # The stream must stay live in every sample, the server must remove the silent
 # link and accept it again. scripts/matrix-srtla-send.sh does the drop-outs with
-# iptables. The long version of this is the manual soak workflow (soak.yml).
+# iptables. The long version of this is the manual soak workflow (soak-test.yml).
 #
 # Expected outcome per profile:
 # - live:     the publisher must be live and stay under the limit.
@@ -42,12 +42,21 @@
 #
 #   IRL+Pro_3.5.23_APKPure.xapk
 #   IRLwhatever-v2-2.0.0-alpha.19.apk
-name: Interop matrix (apps + srtla_send)
+name: Interop matrix (IRLwhatever, IRL Pro, Moblin, srtla_send)
 
 on:
   workflow_dispatch:
   push:
     branches: [main, "research/**"]
+  # A pull request that touches the server, the drivers or this file gets
+  # the full matrix before it merges.
+  pull_request:
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - "srt-patches/**"
+      - "Cargo.lock"
+      - ".github/workflows/interop-matrix.yml"
   # Weekly check against Moblin's latest main. Pinned commits keep the gate
   # reproducible; that job is the early warning when upstream moves.
   schedule:
@@ -55,6 +64,11 @@ on:
 
 permissions:
   contents: read
+
+# A new push to the same pull request supersedes the running matrix.
+concurrency:
+  group: interop-matrix-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Moblin is built once for the simulator; every Moblin cell of the matrix
@@ -457,7 +471,7 @@ jobs:
   # here means upstream moved, not that this server broke.
   moblin-latest:
     name: Moblin main branch builds
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
