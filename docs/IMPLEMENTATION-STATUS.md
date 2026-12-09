@@ -46,8 +46,9 @@ dedicated hardware is not done.
   (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
   test (`srtla_send` publishes, a player receives). All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
-  for a separate build job. A `live` cell waits up to three bitrate
-  windows (5 s each) for the server's first measurement. Verified
+  for a separate build job. A `live` cell waits up to 10 s for the
+  client's encoder plus three bitrate windows (2 s each in the matrix
+  config) for the server's first measurement. Verified
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
