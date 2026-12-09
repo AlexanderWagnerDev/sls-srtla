@@ -266,8 +266,13 @@ jobs:
           EOF
           target/release/sls-srtla --config "$WORK/c.toml" > "$WORK/srv.log" 2>&1 &
           SRV=$!
-          trap 'kill -9 $SRV 2>/dev/null || true; kill -9 $APPIUM 2>/dev/null || true' EXIT
+          trap 'kill -9 ${SRV:-} 2>/dev/null || true; kill -9 ${APPIUM:-} 2>/dev/null || true' EXIT
           for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+          if ! curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1; then
+            echo "::error::the server did not start"
+            cat "$WORK/srv.log" || true
+            exit 1
+          fi
           ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/srv.log" | head -1)
           KEY=$(curl -fsS -X POST "http://127.0.0.1:$API/api/v1/streams" \
             -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
@@ -277,6 +282,11 @@ jobs:
           appium --port 4723 > "$WORK/appium.log" 2>&1 &
           APPIUM=$!
           for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:4723/status >/dev/null 2>&1 && break; sleep 1; done
+          if ! curl -fsS http://127.0.0.1:4723/status >/dev/null 2>&1; then
+            echo "::error::Appium did not start"
+            cat "$WORK/appium.log" || true
+            exit 1
+          fi
 
           "$VENV_PY" scripts/moblin-app-stream.py "$APP" "$KEY" "$SRTLA" artifacts/moblin || true
 
