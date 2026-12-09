@@ -22,6 +22,7 @@ dedicated hardware is not done.
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
+| libsrt log bridge | done | the idle `srt_accept` poll ("no pending connection") is forwarded at debug, not error, so it no longer floods the server log |
 
 ## Verified by running
 
