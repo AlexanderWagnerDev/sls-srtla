@@ -19,6 +19,7 @@ import sys
 
 SCENE_EDITOR = "Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.swift"
 WEBSOCKET = "Moblin/Various/Network/WebSocketClient.swift"
+AUDIO_UNIT = "Moblin/Media/HaishinKit/Media/Audio/AudioUnit.swift"
 
 PATCHES = [
     # The type checker cannot handle the chained expression in reasonable time.
@@ -82,6 +83,51 @@ PATCHES = [
     #endif
     var scene = SettingsScene(name: String(localized: "Back"))
     scene.videoSource.cameraPosition = defaultBackCameraPosition""",
+    ),
+    # Test build only: the simulator's microphone delivers no samples on the
+    # runner, so Moblin never learns an audio format and its MPEG-TS writer
+    # (which needs audio and video) sends nothing. Moblin already outputs
+    # silence while the microphone is interrupted, but only after a first real
+    # sample. In the simulator, seed that path with one silent 48 kHz buffer
+    # and start its timer; real microphone samples, if any, still take over.
+    (
+        AUDIO_UNIT,
+        """    func startRunning() {
+        session.startRunning()
+        processorPipelineQueue.async {
+            self.isOutputtingSilence = false
+        }
+    }""",
+        """    func startRunning() {
+        session.startRunning()
+        processorPipelineQueue.async {
+            self.isOutputtingSilence = false
+            #if targetEnvironment(simulator)
+            self.startSimulatorSilence()
+            #endif
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    private func startSimulatorSilence() {
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000,
+                                         channels: 1, interleaved: true),
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)
+        else {
+            return
+        }
+        buffer.frameLength = 1024
+        let start = currentPresentationTimeStamp()
+        guard let sampleBuffer = buffer.makeSampleBuffer(start) else {
+            return
+        }
+        latestBuiltinSampleBuffer = sampleBuffer
+        latestBuiltinPresentationTimeStamp = start
+        silenceTimer.startPeriodic(interval: 0.1, initial: 0) { [weak self] in
+            self?.outputSilenceWhileInterrupted()
+        }
+    }
+    #endif""",
     ),
     # Swift 6 sees Double and CGFloat in one min/max expression.
     (
