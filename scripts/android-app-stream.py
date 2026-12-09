@@ -97,9 +97,9 @@ def fill(node, text, clear=False):
     tap(node)
     adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
     if clear:
-        # The field may already hold a default; DEL has no "clear all".
-        for _ in range(32):
-            adb("shell", "input", "keyevent", "KEYCODE_DEL")
+        # The field may already hold a default; select all, then delete.
+        adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+        adb("shell", "input", "keyevent", "KEYCODE_DEL")
     # `input text` does not take every character literally; spaces must be %s.
     adb("shell", "input", "text", text.replace(" ", "%s"))
     time.sleep(0.5)
@@ -228,24 +228,20 @@ def main():
         fill(port_field, PORT, clear=True)
         nodes = dump("after filling the port")
 
-    NEXT_WORDS = re.compile(r"(?i)(next|save|done|create|add)")
-    for _ in range(3):
-        nxt = next(
-            (
-                n
-                for n in nodes
-                if not is_field(n)
-                and NEXT_WORDS.search(n["text"] + " " + n["desc"])
-                and (n["clickable"] or n["text"])
-            ),
-            None,
-        )
-        if nxt is None:
-            break
-        print(f"advancing: tapping {nxt['text'] or nxt['desc']!r}", flush=True)
-        tap(nxt)
-        time.sleep(1)
-        nodes = dump("after advancing")
+    # The connection is written as you type; Back returns to the main screen.
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    time.sleep(1)
+    nodes = dump("back from the connection")
+
+    live = next(
+        (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])),
+        None,
+    )
+    if live is not None:
+        print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
+        tap(live)
+        time.sleep(3)
+        nodes = dump("after going live")
 
     # The stream key and the start control may be below the fold.
     width, height = screen_size()
