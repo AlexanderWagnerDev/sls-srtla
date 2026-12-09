@@ -4,7 +4,7 @@
 # Build, test, lint and cross-platform checks.
 #
 # Every third-party action is pinned to a commit, never a tag: a tag can move.
-name: ci
+name: CI (build, test, lint)
 
 on:
   push:

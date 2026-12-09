@@ -36,7 +36,7 @@
 #
 #   IRL+Pro_3.5.23_APKPure.xapk
 #   IRLwhatever-v2-2.0.0-alpha.19.apk
-name: app interop
+name: Interop matrix (apps + srtla_send)
 
 on:
   workflow_dispatch:
@@ -54,7 +54,7 @@ jobs:
   # Moblin is built once for the simulator; every Moblin cell of the matrix
   # installs this build.
   moblin-build:
-    name: Moblin build (iOS simulator)
+    name: Build Moblin for the iOS simulator
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,7 +108,7 @@ jobs:
           retention-days: 3
 
   interop:
-    name: interop (${{ matrix.client }}, ${{ matrix.profile }})
+    name: matrix ${{ matrix.client }} / ${{ matrix.profile }}
     needs: moblin-build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -379,7 +379,7 @@ jobs:
   # Early warning only: the same build against Moblin's current main. A red run
   # here means upstream moved, not that this server broke.
   moblin-latest:
-    name: Moblin latest main (warning only)
+    name: Moblin main branch builds
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
