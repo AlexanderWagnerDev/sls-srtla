@@ -70,9 +70,11 @@ dedicated hardware is not done.
   out in turn for 15 s (iptables on loopback) and come back. The stream must
   be live in every sample, the server must remove the silent link (10 s link
   timeout) and accept it again. Verified locally: 2 drop-outs in 90 s, live in
-  16 of 16 samples, links added 4, removed 2. The removal baseline is read
-  before the uplink goes down, and a sample whose answer arrives after the
-  planned end is dropped.
+  16 of 16 samples, links added 4, removed 2. Every uplink must drop out and
+  come back at least once (`MIN_FLAPS`, default: the number of uplinks). The
+  removal baseline is read before the uplink goes down, the outage is timed
+  from when the DROP rules are in place, and a sample whose answer arrives
+  after the planned end is dropped.
 - Soak test (`.github/workflows/soak-test.yml`, manual only): 1 to 5 hours of
   `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
   every 30 s; red on any non-live sample, an early disconnect or RSS growth

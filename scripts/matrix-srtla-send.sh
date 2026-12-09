@@ -112,6 +112,9 @@ if [ "$(uname)" = "Darwin" ]; then
 else
   UPLINKS+=(127.0.0.2)
 fi
+# Every uplink must drop out and come back at least once (MIN_FLAPS lowers
+# that for short custom runs).
+MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
 echo "== srtla_send ($(tr '\n' ' ' < "$WORK/uplinks.txt")) -> :$SRTLA"
 RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
@@ -185,14 +188,22 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       # The baseline is read before the uplink goes down: a slow read after
       # it could already include this removal.
       REMOVED_BEFORE=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
-      # Both directions of that uplink's traffic to and from the SRTLA port.
-      RULES=("-o lo -p udp -s $DOWN_IP --dport $SRTLA -j DROP" "-o lo -p udp -d $DOWN_IP --sport $SRTLA -j DROP")
-      for r in "${RULES[@]}"; do
-        # shellcheck disable=SC2086
-        $SUDO iptables -I OUTPUT $r
-      done
-      echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
-      NEXT_FLAP=$((now + FLAP_DOWN))
+      # That read can be slow: the remaining time is checked again, and the
+      # drop-out is timed from when the rules are in place.
+      if [ $(($(date +%s) + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]; then
+        DOWN_IP=
+        FLAP_I=$((FLAP_I - 1))
+        NEXT_FLAP=$ENCODER_END
+      else
+        # Both directions of that uplink's traffic to and from the SRTLA port.
+        RULES=("-o lo -p udp -s $DOWN_IP --dport $SRTLA -j DROP" "-o lo -p udp -d $DOWN_IP --sport $SRTLA -j DROP")
+        for r in "${RULES[@]}"; do
+          # shellcheck disable=SC2086
+          $SUDO iptables -I OUTPUT $r
+        done
+        echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
+        NEXT_FLAP=$(($(date +%s) + FLAP_DOWN))
+      fi
     else
       removed_now=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
       if [ "$removed_now" -gt "$REMOVED_BEFORE" ]; then
@@ -276,13 +287,13 @@ if [ "$FLAP_DOWN" -gt 0 ]; then
   added=$(metric srtla_links_added_total)
   removed=$(metric srtla_links_removed_total)
   echo "drop-outs: $FLAPS, silent link removed in $DROPPED, back in $RECOVERED (links added $added, removed $removed)"
-  if [ "$FLAPS" -lt 1 ]; then
-    echo "::error::the run was too short for a single drop-out"
+  if [ "$FLAPS" -lt "$MIN_FLAPS" ]; then
+    echo "::error::only $FLAPS drop-outs, $MIN_FLAPS required (the run was too short)"
     fail=1
   elif [ "$DROPPED" -lt "$FLAPS" ]; then
     echo "::error::the server kept a silent link in $((FLAPS - DROPPED)) of $FLAPS drop-outs"
     fail=1
-  elif [ "$RECOVERED" -lt $((FLAPS - UNCHECKED)) ]; then
+  elif [ "$RECOVERED" -lt "$MIN_FLAPS" ] || [ "$RECOVERED" -lt $((FLAPS - UNCHECKED)) ]; then
     echo "::error::a returned uplink was not taken back in $((FLAPS - UNCHECKED - RECOVERED)) of $FLAPS drop-outs"
     fail=1
   fi
