@@ -32,6 +32,7 @@ ONBOARD_WORDS = re.compile(
 )
 CONNECTION_WORDS = re.compile(r"(?i)(add one|connection:)")
 BUILD_WORDS = re.compile(r"(?i)(build\.|pick your relay|fill in the blanks)")
+SETTINGS_WORDS = re.compile(r"(?i)(settings|config|srtla|server|stream|network)")
 
 
 def adb(*args):
@@ -53,6 +54,7 @@ def parse_ui(xml):
         nodes.append(
             {
                 "class": node.get("class", ""),
+                "id": node.get("resource-id", ""),
                 "text": node.get("text", ""),
                 "desc": node.get("content-desc", ""),
                 "focusable": node.get("focusable") == "true",
@@ -76,7 +78,7 @@ def dump(label):
     for n in nodes:
         if n["text"] or n["desc"] or "EditText" in n["class"]:
             print(
-                f"  {n['class'].split('.')[-1]:20} text={n['text'][:40]!r:42} desc={n['desc'][:30]!r:32} at={n['center']}",
+                f"  {n['class'].split('.')[-1]:20} id={n['id'][:34]!r:36} text={n['text'][:40]!r:42} desc={n['desc'][:30]!r:32} at={n['center']}",
                 flush=True,
             )
         elif n["clickable"]:
@@ -170,6 +172,26 @@ def main():
         if any(is_field(n) for n in nodes):
             break
         nodes = open_connection(nodes)
+
+    # A main screen without fields: open the settings entry by its resource id
+    # or label (IRL Pro exposes app.irlpro.android:id/srtla).
+    for _ in range(3):
+        if any(is_field(n) for n in nodes):
+            break
+        target = next(
+            (
+                n
+                for n in nodes
+                if n["clickable"] and SETTINGS_WORDS.search(n["id"] + " " + n["text"] + " " + n["desc"])
+            ),
+            None,
+        )
+        if target is None:
+            break
+        print(f"opening {target['id'] or target['text'] or target['desc']!r}", flush=True)
+        tap(target)
+        time.sleep(1)
+        nodes = dump("opened")
 
     # A chooser may sit between the main screen and the form: scan, paste or
     # build manually. Only the manual path can be driven here.
