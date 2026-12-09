@@ -34,7 +34,7 @@ dedicated hardware is not done.
   SRT retransmits.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test and the conformance probe run in CI.
-- Interop matrix (`.github/workflows/app-interop.yml`, job `interop`): the
+- Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
   clients `srtla_send`, IRLwhatever, IRL Pro and Moblin, each with the
   profiles `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
