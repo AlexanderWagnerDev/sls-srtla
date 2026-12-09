@@ -175,7 +175,7 @@ impl Server {
         let ingest = Arc::new(ingest);
         let ingest_addr = ingest
             .local_addr()
-            .map_err(|e| StartError::Srt(e.to_string()))?;
+            .map_err(|e| StartError::Srt(format!("ingest local address: {e}")))?;
 
         // Internal listener for SRTLA groups. Loopback only, and every peer must be
         // a known group port: a local process cannot impersonate a publisher.
@@ -209,7 +209,7 @@ impl Server {
             .map_err(|e| StartError::Srt(format!("internal SRTLA listener: {e}")))?;
             let addr = listener
                 .local_addr()
-                .map_err(|e| StartError::Srt(e.to_string()))?;
+                .map_err(|e| StartError::Srt(format!("internal SRTLA local address: {e}")))?;
             tracing::info!(addr = %addr, "internal SRTLA listener bound");
             Some((Arc::new(listener), addr))
         } else {
@@ -236,7 +236,7 @@ impl Server {
         let egress = Arc::new(egress);
         let egress_addr = egress
             .local_addr()
-            .map_err(|e| StartError::Srt(e.to_string()))?;
+            .map_err(|e| StartError::Srt(format!("egress local address: {e}")))?;
 
         tracing::info!(
             ingest = %ingest_addr,
