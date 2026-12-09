@@ -14,8 +14,10 @@
 #                        SRT negotiates the larger of both sides, so this is the
 #                        lower bound of the connection's latency for every app.
 #   PROFILE_LIMIT_KBPS   limits.max_bitrate_kbps; the action is "disconnect".
-#   PROFILE_EXPECT       live     - the publisher must be live and must never
-#                                   exceed the limit;
+#   PROFILE_EXPECT       live     - the publisher must be live, must send
+#                                   media (at least PROFILE_MIN_KBPS, default
+#                                   50, as the server measures it) and must
+#                                   never exceed the limit;
 #                        rejected - the publisher must arrive and the server
 #                                   must disconnect it for exceeding the limit.
 #
@@ -144,7 +146,14 @@ assert)
           if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
             result=over-limit
           elif streams | grep -q '"state":"live"'; then
-            result=pass
+            # A connection without media is not a publisher: some clients
+            # connect and then have nothing to send.
+            m=$(measured)
+            if [ "${m:-0}" -ge "${PROFILE_MIN_KBPS:-50}" ]; then
+              result=pass
+            else
+              result=no-media
+            fi
           fi
           break
         fi
@@ -178,6 +187,10 @@ assert)
     rejected:pass)
       echo "ok: the publisher arrived, exceeded limits.max_bitrate_kbps and the server disconnected it (expected)"
       grep -m1 'bitrate limit exceeded' "$WORK/server.log"
+      ;;
+    live:no-media)
+      echo "::error::the publisher connected but sent no media: ${peak:-0} kbit/s, at least ${PROFILE_MIN_KBPS:-50} required"
+      exit 1
       ;;
     live:over-limit)
       echo "::error::the publisher exceeded the limit in a profile that must stay under it"

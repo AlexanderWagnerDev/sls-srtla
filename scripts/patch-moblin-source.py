@@ -64,6 +64,25 @@ PATCHES = [
         "                pongReceived = true",
         "                self.pongReceived = true",
     ),
+    # Test build only: the simulator has no camera, so with the default "Back"
+    # scene Moblin connects but sends no media. Camera "None" is a buffered
+    # source; Moblin's frame timer then encodes black frames, so real video
+    # flows. Only the image source changes, not the streaming code under test.
+    (
+        "Moblin/Various/Settings/Settings.swift",
+        """    #else
+    var scene = SettingsScene(name: String(localized: "Back"))
+    scene.videoSource.cameraPosition = defaultBackCameraPosition""",
+        """    #else
+    #if targetEnvironment(simulator)
+    let simulatorScene = SettingsScene(name: String(localized: "Back"))
+    simulatorScene.videoSource.cameraPosition = .none
+    database.scenes.append(simulatorScene)
+    return
+    #endif
+    var scene = SettingsScene(name: String(localized: "Back"))
+    scene.videoSource.cameraPosition = defaultBackCameraPosition""",
+    ),
     # Swift 6 sees Double and CGFloat in one min/max expression.
     (
         "Moblin/VideoEffects/ShapeEffect.swift",

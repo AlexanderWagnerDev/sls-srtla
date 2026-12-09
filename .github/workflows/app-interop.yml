@@ -141,6 +141,9 @@ jobs:
           - client: moblin
             runner: macos-latest
             platform: ios
+            # The test build's camera is "None": Moblin encodes black frames,
+            # which compress to a few dozen kbit/s whatever the setting.
+            min_kbps: 20
           # What each profile sets and expects. limit is
           # limits.max_bitrate_kbps; bitrate is what the client is asked to
           # send (srtla_send, moblin).
@@ -165,10 +168,10 @@ jobs:
             bitrate: 3000
             limit: 300
             expect: rejected
-          # Moblin in the simulator has no camera: it encodes a still picture
-          # and sends far below its configured bitrate, so 300 kbit/s is not
-          # "over" for it. Its over-limit threshold is lower; the log prints
-          # the bitrate the server measured.
+          # Moblin in the simulator encodes black frames (no camera) and sends
+          # far below its configured bitrate, so 300 kbit/s is not "over" for
+          # it. Its over-limit threshold is lower; the log prints the bitrate
+          # the server measured.
           - client: moblin
             profile: over-limit
             limit: 40
@@ -188,6 +191,8 @@ jobs:
       PROFILE_BITRATE_KBPS: ${{ matrix.bitrate }}
       PROFILE_LIMIT_KBPS: ${{ matrix.limit }}
       PROFILE_EXPECT: ${{ matrix.expect }}
+      # Media the server must measure for "live"; empty means 50 kbit/s.
+      PROFILE_MIN_KBPS: ${{ matrix.min_kbps }}
       # Empty outside link-flap: the driver's defaults apply.
       DURATION_S: ${{ matrix.duration }}
       FLAP_DOWN_S: ${{ matrix.flap_down }}
