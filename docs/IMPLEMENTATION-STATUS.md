@@ -92,6 +92,20 @@ dedicated hardware is not done.
   listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 
+## Versioning and releases
+
+- [`VERSIONING.md`](../VERSIONING.md) defines the scheme (SemVer, one
+  workspace version, tags `vX.Y.Z[-alpha.N|-beta.N|-rc.N]`), what counts as a
+  breaking change, and the release procedure. The crates are `publish = false`;
+  nothing goes to crates.io.
+- `.github/workflows/release.yml` builds a GitHub Release from a tag (or a
+  manual run that creates it): tag, `Cargo.toml`, `Cargo.lock` and
+  `CHANGELOG.md` are checked by `scripts/release-check.py` (self-test in the CI
+  `docs` job), then fmt, clippy, tests, the live smoke test and the license
+  gate run on the tagged commit; Linux x86_64 and aarch64 binaries, the source
+  archive, an SBOM and checksums go into a draft that is published only when
+  every asset is there. Not yet run end to end: no version has been tagged.
+
 ## Open work
 
 | ID | Item | Why it matters |

@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# Release: builds and publishes a tagged version as a GitHub Release.
+#
+# Push a tag like `v0.1.0` (or run by hand with a tag) to verify the tagged
+# commit, build `sls-srtla` for Linux x86_64 and aarch64, and publish binary and
+# source tarballs, checksums and an SBOM. The release notes are the version's
+# section of CHANGELOG.md. Nothing is published to crates.io. The procedure and
+# the rules for the version number are in VERSIONING.md.
+#
+# Order: check -> verify + licenses -> draft release -> build + source ->
+# publish. The release stays a draft until every archive and checksum is
+# uploaded, so a failed build never leaves a half-filled public release.
+#
+# Every third-party action is pinned to a commit, never a tag: a tag can move.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to release (e.g. v0.1.0). Created on the selected branch tip if it does not exist yet.'
+        required: true
+
+permissions:
+  contents: read
+
+# One run per tag. A release run is never cancelled half-way: that could leave
+# a draft with only some of its assets.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+jobs:
+  ensure-tag:
+    name: ensure release tag exists
+    # Only manual runs need this: a `push: tags:` run only fires once the tag
+    # exists. The `tag` input is just a string, so create and push the tag here
+    # before any other job checks it out. A tag pushed with GITHUB_TOKEN does
+    # not start this workflow a second time.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Create and push tag if missing
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists, nothing to do."
+            exit 0
+          fi
+
+          # Refuse to create a tag the release would reject anyway.
+          python3 scripts/release-check.py --tag "${TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+  check:
+    name: check tag, version and changelog
+    needs: ensure-tag
+    # On `push: tags:` ensure-tag is skipped; on workflow_dispatch it must
+    # succeed so nothing checks out a tag that was never created.
+    if: always() && (needs.ensure-tag.result == 'success' || needs.ensure-tag.result == 'skipped')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve the tagged commit
+        id: sha
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+          # The reusable license workflow checks out github.sha. On a manual run
+          # that is the selected branch tip, so it must be the tagged commit too.
+          if [ "${SHA}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Tag ${TAG} points at ${SHA}, but this run is for ${GITHUB_SHA}. Push the tag, or pick the tag under 'Use workflow from'."
+            exit 1
+          fi
+
+          # Releases are cut from the default branch only (VERSIONING.md §4).
+          git fetch --no-tags origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          if ! git merge-base --is-ancestor "${SHA}" "origin/${DEFAULT_BRANCH}"; then
+            echo "::error::Tag ${TAG} (${SHA}) is not on ${DEFAULT_BRANCH}."
+            exit 1
+          fi
+
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
+            echo "::warning::Tag ${TAG} is a lightweight tag; VERSIONING.md asks for an annotated one."
+          fi
+
+      - name: Check Cargo.toml, Cargo.lock and CHANGELOG.md
+        id: check
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          python3 scripts/release-check.py --self-test
+          python3 scripts/release-check.py --tag "${TAG}" --notes release-notes.md
+          cat release-notes.md
+
+  verify:
+    name: verify before release
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --workspace --all-targets
+
+      - name: Doc tests
+        run: cargo test --locked --workspace --doc
+
+      - name: Build the release binary
+        run: cargo build --locked --release --bin sls-srtla
+
+      - name: Live smoke test
+        run: bash scripts/smoke-test.sh target/release/sls-srtla
+
+  licenses:
+    name: license gate
+    needs: check
+    # "No release may ship while this workflow fails" (license.yml).
+    uses: ./.github/workflows/license.yml
+    permissions:
+      contents: read
+
+  draft:
+    name: create draft release
+    needs: [check, verify, licenses]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Extract release notes
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: python3 scripts/release-check.py --tag "${TAG}" --notes release-notes.md
+
+      - name: Create or update the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          if STATE=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null); then
+            # A published release is never changed by a re-run: its files may
+            # already have been downloaded and verified (VERSIONING.md §4).
+            if [ "${STATE}" != "true" ]; then
+              echo "::error::Release ${TAG} is already published; release a new version instead."
+              exit 1
+            fi
+            gh release edit "${TAG}" \
+              --title "sls-srtla ${VERSION}" \
+              --notes-file release-notes.md \
+              --prerelease="${PRERELEASE}"
+          else
+            FLAGS=()
+            if [ "${PRERELEASE}" = "true" ]; then FLAGS+=(--prerelease); fi
+            gh release create "${TAG}" \
+              --draft \
+              --verify-tag \
+              --title "sls-srtla ${VERSION}" \
+              --notes-file release-notes.md \
+              "${FLAGS[@]}"
+          fi
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: [check, draft]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Built on 24.04 rather than the newest image so the binaries run on
+          # every distribution with glibc 2.39 or newer.
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --locked --release --bin sls-srtla
+
+      - name: Check the binary runs and reports its version
+        run: |
+          ./target/release/sls-srtla --version | tee version.txt
+          grep -qF "${VERSION}" version.txt || {
+            echo "::error::sls-srtla --version does not report ${VERSION}"
+            exit 1
+          }
+
+      - name: Stage and pack
+        run: |
+          NAME="sls-srtla-${VERSION}-${TARGET}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          install -m 0755 target/release/sls-srtla "${STAGE}/"
+          cp README.md CHANGELOG.md VERSIONING.md LICENSE LICENSING.md "${STAGE}/"
+          cp -r LICENSES docs examples "${STAGE}/"
+          # Reproducible archive: fixed order, owner and mtime (the commit time).
+          MTIME=$(git log -1 --format=%ct)
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@${MTIME}" -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+          cat "dist/${NAME}.tar.gz.sha256"
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${TAG}" --clobber \
+            "dist/sls-srtla-${VERSION}-${TARGET}.tar.gz" \
+            "dist/sls-srtla-${VERSION}-${TARGET}.tar.gz.sha256"
+
+  source:
+    name: source archive and SBOM
+    needs: [check, draft]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+
+      # The binaries link libsrt (MPL-2.0) statically; this archive is the
+      # complete corresponding source, vendored libsrt included.
+      - name: Source tarball
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="sls-srtla-${VERSION}/" \
+            -o "dist/sls-srtla-${VERSION}-src.tar.gz" "refs/tags/${TAG}"
+          tar -tzf "dist/sls-srtla-${VERSION}-src.tar.gz" \
+            | grep -q "^sls-srtla-${VERSION}/third_party/srt/LICENSE$" || {
+              echo "::error::source archive has no third_party/srt/LICENSE"
+              exit 1
+            }
+          (cd dist && sha256sum "sls-srtla-${VERSION}-src.tar.gz" > "sls-srtla-${VERSION}-src.tar.gz.sha256")
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      # DEPENDENCY-POLICY §4: an SBOM ships next to the licenses.
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+
+      - name: SBOM
+        run: |
+          cargo cyclonedx --format json --spec-version 1.5 --all
+          SBOM=$(find crates/server -maxdepth 1 -name '*.cdx.json' | head -n 1)
+          test -n "${SBOM}" || { echo "::error::cargo-cyclonedx wrote no SBOM for crates/server"; exit 1; }
+          cp "${SBOM}" "dist/sls-srtla-${VERSION}.cdx.json"
+          (cd dist && sha256sum "sls-srtla-${VERSION}.cdx.json" > "sls-srtla-${VERSION}.cdx.json.sha256")
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${TAG}" --clobber dist/*
+
+  publish:
+    name: publish release
+    needs: [check, build, source]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+    steps:
+      - name: Verify every asset and write SHA256SUMS
+        run: |
+          mkdir assets && cd assets
+          gh release download "${TAG}" --pattern '*'
+          rm -f SHA256SUMS
+          for f in \
+            "sls-srtla-${VERSION}-linux-x86_64.tar.gz" \
+            "sls-srtla-${VERSION}-linux-aarch64.tar.gz" \
+            "sls-srtla-${VERSION}-src.tar.gz" \
+            "sls-srtla-${VERSION}.cdx.json"; do
+            test -f "$f" && test -f "$f.sha256" || {
+              echo "::error::release ${TAG} is missing $f or $f.sha256"
+              exit 1
+            }
+            sha256sum -c "$f.sha256"
+            cat "$f.sha256" >> SHA256SUMS
+          done
+          cat SHA256SUMS
+          gh release upload "${TAG}" --clobber SHA256SUMS
+
+      - name: Publish
+        run: |
+          LATEST=true
+          if [ "${PRERELEASE}" = "true" ]; then LATEST=false; fi
+          gh release edit "${TAG}" --draft=false --latest="${LATEST}"
+          gh release view "${TAG}" --json url --jq .url
