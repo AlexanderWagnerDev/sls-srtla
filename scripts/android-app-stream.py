@@ -248,14 +248,24 @@ def main():
             nodes = dump("after going live")
             # The first go-live asks for notification permission.
             for _ in range(3):
+                # The button, not the dialog's text label above it.
                 allow = next(
                     (
                         n
                         for n in nodes
-                        if n["text"].strip().lower().startswith("allow")
+                        if n["clickable"] and n["text"].strip().lower() == "allow"
                     ),
                     None,
                 )
+                if allow is None:
+                    allow = next(
+                        (
+                            n
+                            for n in nodes
+                            if n["text"].strip().lower().startswith("allow")
+                        ),
+                        None,
+                    )
                 if allow is None:
                     break
                 print(f"permission: tapping {allow['text']!r}", flush=True)
