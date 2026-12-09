@@ -40,14 +40,12 @@
 # - host them as release assets in a private repository and set IRL_APPS_REPO
 #   plus the secret IRL_APPS_TOKEN (contents: read); the latest release is used.
 #
-# File names carry no version, so a newer upload replaces the old one:
-#
-#   IRLwhatever.apk
-#   IRL-Pro.xapk
-#
-# Versioned names still work in a directory or a release
-# (IRLwhatever-v2-2.0.0-alpha.19.apk, IRL+Pro_3.5.23_APKPure.xapk): when the
-# plain name is missing, the highest version matching the pattern is taken.
+# Any file name works, .apk or .xapk (scripts/stage-android-app.py): a plain
+# name (IRLwhatever.apk, IRL+Pro.xapk, IRL-Pro.xapk) wins, otherwise the
+# highest version matching IRLwhatever* or IRL*Pro* is taken
+# (IRL+Pro_3.10.1_APKPure.xapk beats IRL+Pro_3.5.23_APKPure.xapk). For a
+# directory URL the server's listing is read; without a listing only the
+# plain names can be found.
 name: Interop matrix (IRLwhatever, IRL Pro, Moblin, srtla_send)
 
 on:
@@ -152,15 +150,13 @@ jobs:
           - client: irlwhatever
             runner: ubuntu-latest
             platform: android
-            package: IRLwhatever.apk
-            package_pattern: "IRLwhatever*.apk"
-            kind: apk
+            package_names: IRLwhatever
+            package_pattern: "IRLwhatever*"
           - client: irl-pro
             runner: ubuntu-latest
             platform: android
-            package: IRL-Pro.xapk
-            package_pattern: "IRL*Pro*.xapk"
-            kind: xapk
+            package_names: "IRL+Pro,IRL-Pro,IRLPro"
+            package_pattern: "IRL*Pro*"
           - client: moblin
             runner: macos-latest
             platform: ios
@@ -228,47 +224,15 @@ jobs:
         env:
           APP_DIR: ${{ vars.IRL_APP_DIR }}
           APPS_REPO: ${{ vars.IRL_APPS_REPO }}
-          APPS_TOKEN: ${{ secrets.IRL_APPS_TOKEN }}
+          GH_TOKEN: ${{ secrets.IRL_APPS_TOKEN }}
           APPS_URL: ${{ vars.IRL_APPS_URL || secrets.IRL_APPS_URL }}
-          PACKAGE: ${{ matrix.package }}
+          NAMES: ${{ matrix.package_names }}
           PATTERN: ${{ matrix.package_pattern }}
         run: |
-          dir=${APP_DIR:-$HOME/irl-apps}
-          # The plain name if it is there, else the highest version that
-          # matches the pattern (sort -V).
-          pick() {
-            if [ -f "$dir/$PACKAGE" ]; then echo "$dir/$PACKAGE"; return; fi
-            find "$dir" -maxdepth 1 -type f -name "$PATTERN" 2>/dev/null | sort -V | tail -1
-          }
-          src=$(pick)
-          # Not on the runner: fetch it from the latest private release instead
-          # of committing a closed third-party app to this repository.
-          if [ -z "$src" ] && [ -n "$APPS_REPO" ] && [ -n "$APPS_TOKEN" ]; then
-            mkdir -p "$dir"
-            GH_TOKEN="$APPS_TOKEN" gh release download \
-              --repo "$APPS_REPO" --pattern "$PATTERN" --dir "$dir" --clobber || true
-            src=$(pick)
-          fi
-          # Or a plain download URL. A URL that already ends in a file name is
-          # used as is (a direct link); otherwise it is a directory and the
-          # plain package name is appended.
-          if [ -z "$src" ] && [ -n "$APPS_URL" ]; then
-            mkdir -p "$dir"
-            url="$APPS_URL"
-            case "$url" in
-              *.apk|*.xapk) ;;
-              *) url="${url%/}/$PACKAGE" ;;
-            esac
-            curl -fL --retry 3 -A "sls-srtla-ci" -o "$dir/$PACKAGE" "$url"
-            src=$(pick)
-          fi
-          if [ -z "$src" ]; then
-            echo "::error::no $PACKAGE (or $PATTERN) in $dir; set IRL_APP_DIR, IRL_APPS_URL or IRL_APPS_REPO + IRL_APPS_TOKEN."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-          echo "using $(basename "$src") ($(sha256sum "$src" | cut -c1-16))"
-          cp "$src" "./$PACKAGE"
+          # Closed third-party apps: fetched at run time, never committed.
+          python3 scripts/stage-android-app.py \
+            --names "$NAMES" --pattern "$PATTERN" \
+            --dir "$APP_DIR" --repo "$APPS_REPO" --url "$APPS_URL" --out .
           echo "found=true" >> "$GITHUB_OUTPUT"
       - name: The runner needs KVM and an Android SDK
         if: steps.stage.outputs.found == 'true'
@@ -376,7 +340,7 @@ jobs:
           # Runs on the host, with adb available. android-interop.sh starts the
           # server with the profile, installs the app, drives its UI and
           # asserts the profile's expected outcome.
-          script: bash scripts/android-interop.sh target/release/sls-srtla "${{ matrix.package }}" "${{ matrix.kind }}" "$ARTIFACT_DIR"
+          script: bash scripts/android-interop.sh target/release/sls-srtla "${{ steps.stage.outputs.file }}" "${{ steps.stage.outputs.kind }}" "$ARTIFACT_DIR"
 
       # --- Moblin -------------------------------------------------------
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

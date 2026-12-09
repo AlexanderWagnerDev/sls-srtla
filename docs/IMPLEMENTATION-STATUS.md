@@ -68,9 +68,10 @@ dedicated hardware is not done.
   XCUITest driver versions sit in the workflows with a `# renovate:` comment;
   `renovate.json` (`customManagers`) opens update PRs for them, and the PR runs
   the interop matrix. Not covered by Renovate: the IRL apps (private APK
-  packages; they are staged as `IRLwhatever.apk` and `IRL-Pro.xapk`, so a
-  newer upload replaces the old one, and versioned names fall back to the
-  highest version found), Xcode 26.3 (held back: the newest Xcode crashes the Swift
+  packages; `scripts/stage-android-app.py` takes any `.apk`/`.xapk` name:
+  a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
+  the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
+  directory URL's listing), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 
 ## Open work
