@@ -25,7 +25,10 @@
 # configuration allows and the server enforced it. It is never a pass when the
 # client did not publish at all: `bitrate limit exceeded` is only logged for a
 # publisher whose media reached a worker, so an app that never connected fails
-# both expectations.
+# both expectations. "rejected" also needs the server's own record of the
+# eviction (`publisher socket closed ... why=Evicted`, a debug line this
+# script enables for the worker): a warning alone, or a publisher that left
+# for another reason, is not proof that the limit was enforced.
 #
 # `start` writes <work-dir>/env with API, ADMIN, KEY, SRTLA, INGEST, EGRESS and
 # PID, for the client drivers to source.
@@ -33,12 +36,16 @@ set -uo pipefail
 
 cmd=${1:?start|assert|stop}
 
+# One free port per argument: tcp or udp, probed with that protocol (the API
+# is TCP, the transports are UDP). All stay open until every port is chosen,
+# so the ports are distinct.
 free_ports() {
-  python3 - "$1" <<'PY'
+  python3 - "$@" <<'PY'
 import socket, sys
+kinds = {"tcp": socket.SOCK_STREAM, "udp": socket.SOCK_DGRAM}
 socks, ports = [], []
-for _ in range(int(sys.argv[1])):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0))
+for kind in sys.argv[1:]:
+    s = socket.socket(socket.AF_INET, kinds[kind]); s.bind(("127.0.0.1", 0))
     socks.append(s); ports.append(s.getsockname()[1])
 print(*ports)
 PY
@@ -51,7 +58,7 @@ start)
   mkdir -p "$WORK"
   LATENCY=${PROFILE_LATENCY_MS:-500}
   LIMIT=${PROFILE_LIMIT_KBPS:-0}
-  read -r API INGEST EGRESS SRTLA <<< "$(free_ports 4)"
+  read -r API INGEST EGRESS SRTLA <<< "$(free_ports tcp udp udp udp)"
   # SRTLA listens on every interface: the Android emulator reaches the host at
   # 10.0.2.2, the iOS simulator shares the host's loopback.
   cat > "$WORK/config.toml" <<EOF
@@ -89,8 +96,13 @@ max_bitrate_kbps = $LIMIT
 bitrate_window = "2s"
 bitrate_action = "disconnect"
 EOF
-  "$SERVER" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
+  # The verdicts read the server log, so its filter is set here and not
+  # inherited: info for the warnings, debug for the worker's removal records.
+  RUST_LOG="info,server::worker=debug" \
+    "$SERVER" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
   PID=$!
+  # Known to `stop` from now on, whatever fails below.
+  echo "PID=$PID" > "$WORK/env"
   for _ in $(seq 1 100); do
     curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 && break
     sleep 0.1
@@ -109,9 +121,10 @@ EOF
   if [ -z "$KEY" ]; then
     echo "::error::stream not created"
     cat "$WORK/stream.json"
+    kill -9 "$PID" 2>/dev/null
     exit 1
   fi
-  cat > "$WORK/env" <<EOF
+  if ! cat > "$WORK/env" <<EOF
 API=$API
 ADMIN=$ADMIN
 KEY=$KEY
@@ -120,6 +133,11 @@ INGEST=$INGEST
 EGRESS=$EGRESS
 PID=$PID
 EOF
+  then
+    echo "::error::could not write $WORK/env"
+    kill -9 "$PID" 2>/dev/null
+    exit 1
+  fi
   echo "server: SRTLA :$SRTLA, latency ${LATENCY} ms, limit ${LIMIT} kbps, stream key $KEY"
   ;;
 
@@ -129,15 +147,26 @@ assert)
   # shellcheck disable=SC1091
   . "$WORK/env"
   EXPECT=${PROFILE_EXPECT:-live}
-  streams() { curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN"; }
-  # Average kbit/s of the current publisher as the server measured it.
+  # The timeout is wall-clock time and every request is capped, so a
+  # stalled API cannot hold the verdict back.
+  DEADLINE=$((SECONDS + TIMEOUT))
+  api() { curl -fsS --max-time 5 "http://127.0.0.1:$API$1" -H "authorization: Bearer $ADMIN"; }
+  streams() { api /api/v1/streams; }
+  # The server warned and then removed the publisher for exactly that reason.
+  # The log is coloured; the fields are matched without the escape codes.
+  plain_log() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/server.log"; }
+  evicted() {
+    grep -q 'bitrate limit exceeded' "$WORK/server.log" &&
+      plain_log | grep 'publisher socket closed' | grep -q 'why=Evicted'
+  }
+  # kbit/s of the current publisher's last bitrate window, as the server measured it.
   measured() {
-    curl -fsS "http://127.0.0.1:$API/api/v1/stats" -H "authorization: Bearer $ADMIN" 2>/dev/null |
+    api /api/v1/stats 2>/dev/null |
       sed -n 's/.*"bitrate_kbps":\([0-9][0-9]*\).*/\1/p' | head -1
   }
   peak=
   result=fail
-  for _ in $(seq 1 "$TIMEOUT"); do
+  while [ "$SECONDS" -lt "$DEADLINE" ]; do
     case "$EXPECT" in
       live)
         if streams | grep -q '"state":"live"'; then
@@ -159,7 +188,7 @@ assert)
         fi
         ;;
       rejected)
-        if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+        if evicted; then
           result=pass
           break
         fi
@@ -175,7 +204,7 @@ assert)
   done
   m=$(measured)
   if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
-  echo "measured publisher bitrate: ${peak:-none} kbit/s (highest average seen), limit ${PROFILE_LIMIT_KBPS:-0} kbit/s"
+  echo "measured publisher bitrate: ${peak:-none} kbit/s (highest bitrate window seen), limit ${PROFILE_LIMIT_KBPS:-0} kbit/s"
   echo "--- streams ---"
   streams | head -c 600; echo
   echo "--- server log (tail) ---"
@@ -187,6 +216,7 @@ assert)
     rejected:pass)
       echo "ok: the publisher arrived, exceeded limits.max_bitrate_kbps and the server disconnected it (expected)"
       grep -m1 'bitrate limit exceeded' "$WORK/server.log"
+      plain_log | grep 'publisher socket closed' | grep -m1 'why=Evicted'
       ;;
     live:no-media)
       echo "::error::the publisher connected but sent no media: ${peak:-0} kbit/s, at least ${PROFILE_MIN_KBPS:-50} required"
@@ -201,6 +231,10 @@ assert)
       exit 1
       ;;
     rejected:*)
+      if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+        echo "::error::the server warned about the limit but never evicted the publisher"
+        exit 1
+      fi
       echo "::error::the server never saw an over-limit publisher: it measured ${peak:-no} kbit/s against a limit of ${PROFILE_LIMIT_KBPS:-0} (did the client publish at all?)"
       exit 1
       ;;

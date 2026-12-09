@@ -79,6 +79,9 @@ jobs:
   # installs this build.
   moblin-build:
     name: Build Moblin for the iOS simulator
+    # Pull requests from forks get no secrets, so the app packages cannot be
+    # fetched; they run ci.yml (including srtla_send) instead of this matrix.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,6 +138,9 @@ jobs:
   interop:
     name: matrix ${{ matrix.client }} / ${{ matrix.profile }}
     needs: moblin-build
+    # Not skipped when the Moblin build fails: the Android and srtla_send
+    # cells still report, the Moblin cells go red at the missing build.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -432,7 +438,11 @@ jobs:
           # The driver's own result is informative only; the server decides.
           # Moblin binds one SRTLA connection per physical interface, so a
           # loopback target is unreachable; use the runner's LAN address.
-          SERVER_HOST=$(ipconfig getifaddr en0 || route -n get default | awk '/interface:/{print $2}' | xargs ipconfig getifaddr || echo 127.0.0.1)
+          SERVER_HOST=$(ipconfig getifaddr en0 || route -n get default | awk '/interface:/{print $2}' | xargs ipconfig getifaddr || true)
+          if [ -z "$SERVER_HOST" ]; then
+            echo "::error::the runner has no LAN address for Moblin to reach (en0 and the default route have none)"
+            exit 1
+          fi
           echo "SRTLA target for Moblin: $SERVER_HOST:$SRTLA"
           export SERVER_HOST
           "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
@@ -465,7 +475,8 @@ jobs:
   # here means upstream moved, not that this server broke.
   moblin-latest:
     name: Moblin main branch builds
-    if: github.event_name != 'push'
+    # Upstream early warning: weekly and on demand, never part of a PR verdict.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -504,11 +515,45 @@ jobs:
             echo "- This job warns, it does not block: a failure here means upstream changed, not that this server broke."
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The matrix runs srtla_send on Linux (iptables for the drop-outs). This
+  # keeps the server itself covered on macOS: a third-party sender publishes
+  # through SRTLA and a player receives the media.
+  srtla-mac:
+    name: srtla_send on macOS (server smoke)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: brew install cmake ninja pkg-config openssl@3 ffmpeg
+      - name: Build the server
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          cargo build --release --bin sls-srtla
+      - name: Build srtla_send
+        env:
+          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
+          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
+        run: |
+          git init -q "$RUNNER_TEMP/srtla_send"
+          git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
+          git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
+          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
+      - name: Publish through SRTLA and play
+        run: |
+          bash scripts/interop-srtla-send.sh \
+            "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
+            target/release/sls-srtla
+
   # The prebuilt Mac app avoids building Moblin at all. This job proves the
   # download, install and launch work and records what the app exposes (URL
   # schemes, remote control) for the automation that follows.
   moblin-mac:
     name: Moblin for Mac starts
+    # The latest upstream release: an early warning like moblin-latest.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
