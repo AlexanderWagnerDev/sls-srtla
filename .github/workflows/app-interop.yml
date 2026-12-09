@@ -366,12 +366,20 @@ jobs:
           path: moblin
       - name: Build the current main
         run: |
+          # Same toolchain and flags as the pinned build in moblin-build, but no
+          # source patches: those are tied to the pinned commit.
+          sudo xcode-select -s /Applications/Xcode_26.3.app
           cd moblin
           git log --oneline -1
-          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin
+          # Its README: the project expects a user xcconfig that is not under
+          # version control. Without it the build fails (exit 65).
+          cp User.template.xcconfig Config/User.xcconfig
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
-            -destination 'generic/platform=iOS Simulator' \
-            -configuration Debug CODE_SIGNING_ALLOWED=NO build
+            -destination 'generic/platform=iOS Simulator' -configuration Debug \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO \
+            SWIFT_STRICT_CONCURRENCY=minimal SWIFT_VERSION=5 build
       - name: Report
         run: |
           {
