@@ -214,16 +214,20 @@ impl Egress {
         let last = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
         let hook_gate = Arc::clone(&gate);
         let hook_last = Arc::clone(&last);
-        listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
-            match hook_gate.authenticate(info) {
-                Ok(accepted) => {
-                    hook_last.lock().push_back(accepted);
-                    Decision::Accept
+        listener
+            .set_hook(Arc::new(move |info: &HandshakeInfo| {
+                match hook_gate.authenticate(info) {
+                    Ok(accepted) => {
+                        hook_last.lock().push_back(accepted);
+                        Decision::Accept
+                    }
+                    Err(reason) => Decision::Reject(reason),
                 }
-                Err(reason) => Decision::Reject(reason),
-            }
-        }))?;
-        listener.listen(backlog)?;
+            }))
+            .inspect_err(|e| tracing::error!(error = %e, "egress listen callback failed"))?;
+        listener
+            .listen(backlog)
+            .inspect_err(|e| tracing::error!(%addr, error = %e, "egress listen failed"))?;
         Ok(Self {
             listener,
             gate,

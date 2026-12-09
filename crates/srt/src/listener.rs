@@ -105,8 +105,10 @@ impl Listener {
     /// # Errors
     /// Fails when libsrt cannot initialise or reject the version.
     pub fn builder() -> Result<Self, SrtError> {
-        crate::check_compatible()?;
-        let socket = Socket::new()?;
+        crate::check_compatible()
+            .inspect_err(|e| tracing::error!(error = %e, "libsrt compatibility check failed"))?;
+        let socket = Socket::new()
+            .inspect_err(|e| tracing::error!(error = %e, "srt_create_socket failed"))?;
         fn opt<T>(name: &'static str, result: Result<T, SrtError>) -> Result<T, SrtError> {
             result.inspect_err(
                 |e| tracing::error!(option = name, error = %e, "SRT builder option failed"),
