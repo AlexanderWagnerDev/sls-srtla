@@ -339,24 +339,6 @@ jobs:
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO \
             SWIFT_STRICT_CONCURRENCY=minimal SWIFT_VERSION=5 build
-      # Moblin's MPEG-TS writer starts only once it has both an audio and a
-      # video format (MpegTsWriter.canWriteFor). The runner has no audio input,
-      # so without one Moblin connects and sends nothing. BlackHole is a
-      # virtual audio device (a CI tool here, not part of this project); as
-      # the default input it gives the simulator's microphone silence.
-      - name: Give the runner an audio input
-        if: matrix.client == 'moblin'
-        run: |
-          brew install --cask blackhole-2ch
-          brew install switchaudio-osx
-          sudo killall coreaudiod || true
-          for _ in $(seq 1 20); do
-            SwitchAudioSource -a -t input 2>/dev/null | grep -q BlackHole && break
-            sleep 1
-          done
-          SwitchAudioSource -t input -s "BlackHole 2ch"
-          echo "default input: $(SwitchAudioSource -c -t input)"
-          SwitchAudioSource -c -t input | grep -q BlackHole || { echo "::error::no virtual audio input"; exit 1; }
       - name: Install Moblin on a simulator
         if: matrix.client == 'moblin'
         run: |
