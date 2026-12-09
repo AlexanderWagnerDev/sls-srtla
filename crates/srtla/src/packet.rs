@@ -352,7 +352,7 @@ impl<'a> Ack<'a> {
             });
         }
         let remainder = datagram.len() - ACK_HEADER_LEN;
-        if remainder % 4 != 0 {
+        if !remainder.is_multiple_of(4) {
             return Err(ParseError::BadLength {
                 ty: TYPE_ACK,
                 len: datagram.len(),
@@ -383,8 +383,10 @@ impl<'a> Ack<'a> {
         self.raw
             .get(ACK_HEADER_LEN..)
             .unwrap_or(&[])
-            .chunks_exact(4)
-            .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_be_bytes(*chunk))
     }
 }
 
@@ -766,11 +768,11 @@ mod tests {
 
         #[test]
         fn parsed_ack_rebuilds_identically(datagram in proptest::collection::vec(any::<u8>(), 0..60)) {
-            if let Ok(SrtlaPacket::Ack(parsed)) = SrtlaPacket::parse(&datagram) {
-                if parsed.reserved() == 0 {
-                    let sequences: Vec<u32> = parsed.sequence_numbers().collect();
-                    prop_assert_eq!(ack(&sequences), Some(datagram));
-                }
+            if let Ok(SrtlaPacket::Ack(parsed)) = SrtlaPacket::parse(&datagram)
+                && parsed.reserved() == 0
+            {
+                let sequences: Vec<u32> = parsed.sequence_numbers().collect();
+                prop_assert_eq!(ack(&sequences), Some(datagram));
             }
         }
     }

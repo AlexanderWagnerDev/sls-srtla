@@ -130,14 +130,12 @@ impl Class {
 impl ApiState {
     /// Client IP, honouring `X-Forwarded-For` only when configured.
     fn client_ip(&self, conn: &SocketAddr, headers: &HeaderMap) -> IpAddr {
-        if self.shared.api_runtime.load().trust_forwarded_for {
-            if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-                if let Some(first) = v.split(',').next() {
-                    if let Ok(ip) = first.trim().parse() {
-                        return ip;
-                    }
-                }
-            }
+        if self.shared.api_runtime.load().trust_forwarded_for
+            && let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(first) = v.split(',').next()
+            && let Ok(ip) = first.trim().parse()
+        {
+            return ip;
         }
         conn.ip()
     }
@@ -884,10 +882,10 @@ async fn patch_stream(
     Json(body): Json<PatchStream>,
 ) -> Result<Json<StreamView>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
-    if let Some(t) = body.takeover {
-        if !(0..=2).contains(&t) {
-            return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
-        }
+    if let Some(t) = body.takeover
+        && !(0..=2).contains(&t)
+    {
+        return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
     }
     let secrets = crate::secret::SecretBox::from_key_file(
         &state.shared.config.database.path.with_extension("key"),

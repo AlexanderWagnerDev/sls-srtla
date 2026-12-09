@@ -731,11 +731,11 @@ impl Receiver {
         let mut expired_groups = Vec::new();
         let mut expired_links = Vec::new();
         for (key, group) in &self.groups {
-            if let GroupState::Pending { deadline, .. } = group.state {
-                if now >= deadline {
-                    expired_groups.push(*key);
-                    continue;
-                }
+            if let GroupState::Pending { deadline, .. } = group.state
+                && now >= deadline
+            {
+                expired_groups.push(*key);
+                continue;
             }
             for (address, link) in &group.links {
                 if now.duration_since(link.last_seen) >= link_timeout {
@@ -908,19 +908,19 @@ impl Receiver {
             return;
         };
         let now_ms = now.saturating_duration_since(self.started).as_millis();
-        if let Some(group) = self.groups.get_mut(&key) {
-            if let Some(link) = group.links.get_mut(&from) {
-                link.last_seen = now;
-                // Only forms that carry a timestamp, and only after the length
-                // check inside `timestamp`.
-                if let Some(timestamp) = keepalive.timestamp() {
-                    link.owd_raw_ms = Some(one_way_delay_raw(now_ms, timestamp));
-                }
-                // The extended form carries the sender's RTT estimate. `stats`
-                // returns it only after the magic and version were checked.
-                if let Some(stats) = keepalive.stats() {
-                    link.rtt_ms = Some(f64::from(stats.rtt));
-                }
+        if let Some(group) = self.groups.get_mut(&key)
+            && let Some(link) = group.links.get_mut(&from)
+        {
+            link.last_seen = now;
+            // Only forms that carry a timestamp, and only after the length
+            // check inside `timestamp`.
+            if let Some(timestamp) = keepalive.timestamp() {
+                link.owd_raw_ms = Some(one_way_delay_raw(now_ms, timestamp));
+            }
+            // The extended form carries the sender's RTT estimate. `stats`
+            // returns it only after the magic and version were checked.
+            if let Some(stats) = keepalive.stats() {
+                link.rtt_ms = Some(f64::from(stats.rtt));
             }
         }
         self.counters.keepalives_sent += 1;
@@ -1037,14 +1037,14 @@ impl Receiver {
         let Some(key) = self.by_receiver_id.get(&id).copied() else {
             return;
         };
-        if let Some(&other) = self.registered.get(&from) {
-            if other != key {
-                actions.push(Action::Send {
-                    to: from,
-                    datagram: packet::REG_ERR.to_vec(),
-                });
-                return;
-            }
+        if let Some(&other) = self.registered.get(&from)
+            && other != key
+        {
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::REG_ERR.to_vec(),
+            });
+            return;
         }
         let link_limit = self.config.max_links_per_group;
         let Some(group) = self.groups.get_mut(&key) else {
@@ -1071,10 +1071,10 @@ impl Receiver {
             GroupState::Established => None,
         };
         group.state = GroupState::Established;
-        if let Some(pending_from) = pending_from {
-            if self.pending_sources.get(&pending_from) == Some(&key) {
-                self.pending_sources.remove(&pending_from);
-            }
+        if let Some(pending_from) = pending_from
+            && self.pending_sources.get(&pending_from) == Some(&key)
+        {
+            self.pending_sources.remove(&pending_from);
         }
         self.registered.insert(from, key);
         if pending_from.is_some() {
@@ -1095,10 +1095,10 @@ impl Receiver {
         for address in group.links.keys() {
             self.registered.remove(address);
         }
-        if let GroupState::Pending { from, .. } = group.state {
-            if self.pending_sources.get(&from) == Some(&key) {
-                self.pending_sources.remove(&from);
-            }
+        if let GroupState::Pending { from, .. } = group.state
+            && self.pending_sources.get(&from) == Some(&key)
+        {
+            self.pending_sources.remove(&from);
         }
         actions.push(Action::CloseGroup { group: key });
     }

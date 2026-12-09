@@ -7,7 +7,7 @@
 //! stored encrypted with a key file, because the database is a backup target and a
 //! stream passphrase is a credential.
 
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng, rand_core::RngCore};
+use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -195,9 +195,14 @@ impl SecretBox {
                 "encryption key file must contain exactly 32 bytes",
             ));
         }
-        let key = Key::from_slice(&bytes);
+        let key = Key::try_from(bytes.as_slice()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "encryption key file must contain exactly 32 bytes",
+            )
+        })?;
         Ok(Self {
-            cipher: ChaCha20Poly1305::new(key),
+            cipher: ChaCha20Poly1305::new(&key),
         })
     }
 
@@ -207,7 +212,7 @@ impl SecretBox {
     /// Fails when the key is not 32 bytes.
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(Key::from_slice(bytes)),
+            cipher: ChaCha20Poly1305::new(&Key::from(*bytes)),
         }
     }
 
@@ -218,10 +223,10 @@ impl SecretBox {
     /// the sizes involved.
     pub fn seal(&self, plaintext: &str) -> Result<Vec<u8>, SecretError> {
         let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).map_err(|_| SecretError::NoEntropy)?;
         let ciphertext = self
             .cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .encrypt(&Nonce::from(nonce), plaintext.as_bytes())
             .map_err(|_| SecretError::BadCiphertext)?;
         let mut out = Vec::with_capacity(12 + ciphertext.len());
         out.extend_from_slice(&nonce);
@@ -238,9 +243,10 @@ impl SecretBox {
             return Err(SecretError::BadCiphertext);
         }
         let (nonce, ciphertext) = sealed.split_at(12);
+        let nonce = Nonce::try_from(nonce).map_err(|_| SecretError::BadCiphertext)?;
         let plaintext = self
             .cipher
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|_| SecretError::Decrypt)?;
         String::from_utf8(plaintext).map_err(|_| SecretError::BadCiphertext)
     }
