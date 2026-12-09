@@ -87,7 +87,7 @@ pub fn render(shared: &Shared) -> String {
         "counter",
         "Payload bytes received per stream",
         |w| {
-            for (id, c) in shared.counters.iter() {
+            for (id, c) in shared.counters.snapshot() {
                 let _ = writeln!(
                     w,
                     "srt_stream_bytes_received_total{{stream=\"{id}\"}} {}",
@@ -102,7 +102,7 @@ pub fn render(shared: &Shared) -> String {
         "counter",
         "Packets dropped per stream because a worker was behind",
         |w| {
-            for (id, c) in shared.counters.iter() {
+            for (id, c) in shared.counters.snapshot() {
                 let v = c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(w, "srt_stream_packets_dropped_total{{stream=\"{id}\"}} {v}");
             }
@@ -223,16 +223,14 @@ fn metric(out: &mut String, name: &str, kind: &str, help: &str, body: impl FnOnc
 #[must_use]
 pub fn counters_for(
     registry: &Registry,
-    known: &Arc<std::collections::HashMap<i64, Arc<StreamCounters>>>,
+    known: &crate::stats::CounterMap,
 ) -> Vec<(i64, Arc<StreamCounters>)> {
     registry
         .all()
         .into_iter()
         .map(|e| {
             let id = e.stream_id;
-            let c = known
-                .get(&id)
-                .map_or_else(|| Arc::new(StreamCounters::default()), Arc::clone);
+            let c = known.get(id).unwrap_or_default();
             (id, c)
         })
         .collect()
@@ -244,7 +242,6 @@ mod tests {
     use crate::auth::{Auth, BruteForce};
     use crate::config::Config;
     use crate::db::AuthSnapshot;
-    use std::collections::HashMap;
     use std::time::Duration;
 
     fn shared() -> Shared {
@@ -275,7 +272,7 @@ mod tests {
             auth,
             registry,
             real_peer: crate::srtla_glue::RealPeer::new(),
-            counters: Arc::new(HashMap::new()),
+            counters: Arc::new(crate::stats::CounterMap::default()),
             started: std::time::Instant::now(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             srtla: None,

@@ -165,6 +165,13 @@ jobs:
             bitrate: 3000
             limit: 300
             expect: rejected
+          # Moblin in the simulator has no camera: it encodes a still picture
+          # and sends far below its configured bitrate, so 300 kbit/s is not
+          # "over" for it. Its over-limit threshold is lower; the log prints
+          # the bitrate the server measured.
+          - client: moblin
+            profile: over-limit
+            limit: 40
           # srtla_send only: uplinks drop out in turn and come back.
           - client: srtla_send
             profile: link-flap
