@@ -196,6 +196,18 @@ def main():
             nodes = dump("after choosing the relay")
             break
 
+    # Then which software runs on it. `srtla_rec` is the SRTLA receiver this
+    # server speaks for; the others are plain SRT relays.
+    software = next(
+        (n for n in nodes if n["text"].strip().lower() in ("srtla_rec", "srt live server")),
+        None,
+    )
+    if software is not None:
+        print(f"relay software: tapping {software['text']!r}", flush=True)
+        tap(software)
+        time.sleep(1)
+        nodes = dump("after choosing the relay software")
+
     srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
     if srtla is not None:
         tap(srtla)
