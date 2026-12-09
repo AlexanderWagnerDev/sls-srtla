@@ -186,6 +186,16 @@ def main():
         time.sleep(1)
         nodes = dump("after choosing the manual builder")
 
+    # The builder may ask which relay first; only our own server is usable here.
+    for choice in ("MY OWN SERVER", "SOMETHING ELSE"):
+        relay = next((n for n in nodes if n["text"].strip().upper() == choice), None)
+        if relay is not None:
+            print(f"relay: tapping {choice!r}", flush=True)
+            tap(relay)
+            time.sleep(1)
+            nodes = dump("after choosing the relay")
+            break
+
     srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
     if srtla is not None:
         tap(srtla)
