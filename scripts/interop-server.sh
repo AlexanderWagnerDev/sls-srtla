@@ -170,20 +170,29 @@ assert)
     case "$EXPECT" in
       live)
         if streams | grep -q '"state":"live"'; then
-          # Live is not enough: stay live past one bitrate window.
-          sleep 5
-          if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
-            result=over-limit
-          elif streams | grep -q '"state":"live"'; then
-            # A connection without media is not a publisher: some clients
-            # connect and then have nothing to send.
+          # Live is not enough: the publisher must send media. The server
+          # reports a rate only once a bitrate window (5 s) has closed, and a
+          # client may start its encoder after connecting, so give it three
+          # windows. A connection without media is not a publisher.
+          result=no-media
+          MEDIA_DEADLINE=$((SECONDS + 3 * 5 + 2))
+          while [ "$SECONDS" -lt "$MEDIA_DEADLINE" ]; do
+            sleep 1
+            if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+              result=over-limit
+              break
+            fi
+            if ! streams | grep -q '"state":"live"'; then
+              result=fail
+              break
+            fi
             m=$(measured)
+            if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
             if [ "${m:-0}" -ge "${PROFILE_MIN_KBPS:-50}" ]; then
               result=pass
-            else
-              result=no-media
+              break
             fi
-          fi
+          done
           break
         fi
         ;;
