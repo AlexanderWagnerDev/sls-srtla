@@ -309,6 +309,24 @@ jobs:
             "$ARTIFACT_DIR"
 
       # --- Android apps -------------------------------------------------
+      - name: Preinstall the emulator and system image (with retries)
+        if: matrix.platform == 'android'
+        run: |
+          # The emulator action downloads these itself, without retries; one
+          # truncated download ("Premature EOF") failed a whole cell. With the
+          # packages already present its own install is a no-op.
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          sdkm=$(command -v sdkmanager || echo "$sdk/cmdline-tools/latest/bin/sdkmanager")
+          for attempt in 1 2 3 4; do
+            if "$sdkm" --install emulator platform-tools \
+                 'system-images;android-34;google_apis;x86_64' --channel=0 > /dev/null; then
+              exit 0
+            fi
+            echo "::warning::sdkmanager attempt $attempt failed, retrying"
+            sleep $((attempt * 10))
+          done
+          echo "::error::could not install the Android emulator"
+          exit 1
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         if: matrix.platform == 'android'
         with:
