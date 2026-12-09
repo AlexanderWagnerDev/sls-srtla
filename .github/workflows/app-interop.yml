@@ -321,6 +321,10 @@ jobs:
         run: |
           npm install -g appium
           appium driver install xcuitest
+          # Build WebDriverAgent now, not inside the first session: on a fresh
+          # runner the build outlasts Appium's 60 s launch timeout and the
+          # session fails before Moblin is even started.
+          appium driver run xcuitest build-wda
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install Appium-Python-Client
       - name: Drive Moblin against the server

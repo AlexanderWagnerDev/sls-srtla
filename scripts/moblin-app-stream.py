@@ -68,6 +68,11 @@ if UDID:
 options.set_capability("noReset", True)
 options.set_capability("newCommandTimeout", 180)
 options.set_capability("autoAcceptAlerts", True)
+# WebDriverAgent is prebuilt by the workflow; launching it on a cold simulator
+# can still take well over Appium's default 60 s.
+options.set_capability("wdaLaunchTimeout", 300_000)
+options.set_capability("wdaConnectionTimeout", 300_000)
+options.set_capability("wdaStartupRetries", 2)
 
 driver = webdriver.Remote(APPIUM_URL, options=options)
 driver.implicitly_wait(1)
