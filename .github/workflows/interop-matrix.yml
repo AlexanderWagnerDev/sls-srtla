@@ -158,11 +158,14 @@ jobs:
             platform: android
             package_names: IRLwhatever
             package_pattern: "IRLwhatever*"
+            # Tried newest first when the app host shows no directory listing.
+            package_known: "IRLwhatever-v2-2.0.0-alpha.21.apk,IRLwhatever-v2-2.0.0-alpha.19.apk"
           - client: irl-pro
             runner: ubuntu-latest
             platform: android
             package_names: "IRL+Pro,IRL-Pro,IRLPro"
             package_pattern: "IRL*Pro*"
+            package_known: "IRL+Pro_3.5.23_APKPure.xapk"
           - client: moblin
             runner: macos-latest
             platform: ios
@@ -234,10 +237,11 @@ jobs:
           APPS_URL: ${{ vars.IRL_APPS_URL || secrets.IRL_APPS_URL }}
           NAMES: ${{ matrix.package_names }}
           PATTERN: ${{ matrix.package_pattern }}
+          KNOWN: ${{ matrix.package_known }}
         run: |
           # Closed third-party apps: fetched at run time, never committed.
           python3 scripts/stage-android-app.py \
-            --names "$NAMES" --pattern "$PATTERN" \
+            --names "$NAMES" --pattern "$PATTERN" --known "$KNOWN" \
             --dir "$APP_DIR" --repo "$APPS_REPO" --url "$APPS_URL" --out .
           echo "found=true" >> "$GITHUB_OUTPUT"
       - name: The runner needs KVM and an Android SDK

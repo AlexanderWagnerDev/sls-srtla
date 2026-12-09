@@ -15,7 +15,8 @@ Sources, first hit wins:
   --dir   a directory on the runner
   --repo  the latest release of a private repository (gh, GH_TOKEN)
   --url   a direct file link, or a directory URL: its listing (an HTML index)
-          is read; without a listing the plain names are tried one by one.
+          is read; without a listing (many hosts answer 403) the plain names
+          are tried, then the --known file names, newest first.
 
 Writes file=<path> and kind=<apk|xapk> to $GITHUB_OUTPUT when set.
 Run with --self-test to check the selection rules.
@@ -132,7 +133,16 @@ def from_repo(repo, directory, names, pattern):
     return from_dir(directory, names, pattern)
 
 
-def from_url(url, directory, names, pattern):
+def fallback_names(names, known):
+    """Names to fetch blindly when the host shows no listing."""
+    out = []
+    for name in plain_names(names) + list(known):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def from_url(url, directory, names, pattern, known=()):
     os.makedirs(directory, exist_ok=True)
     tail = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
     if tail.lower().endswith(EXTS):
@@ -143,25 +153,19 @@ def from_url(url, directory, names, pattern):
     page = _listing(base)
     candidates = listing_names(page) if page else []
     pick = choose(candidates, names, pattern)
-    if not pick:
-        print(
-            "stage: the listing names no matching package; trying the plain names "
-            + ", ".join(plain_names(names)),
-            file=sys.stderr,
-        )
-    tries = [pick] if pick else plain_names(names)
+    tries = [pick] if pick else fallback_names(names, known)
     for name in tries:
         dest = os.path.join(directory, name)
         try:
             _download(base + urllib.parse.quote(name), dest)
             return dest
         except OSError:
-            pass
+            print(f"stage: {name} is not on the host", file=sys.stderr)
     if page is None:
         print(
-            "::error::IRL_APPS_URL shows no directory listing, so versioned file "
-            "names cannot be found there. Upload the package under a plain name "
-            f"({', '.join(plain_names(names))}) or enable the listing.",
+            "::error::the app host shows no directory listing and none of these "
+            f"files is there: {', '.join(tries)}. Add the uploaded file name to "
+            "package_known in interop-matrix.yml, or enable the listing.",
         )
     return None
 
@@ -182,6 +186,9 @@ def self_test():
     page = '<a href="../">..</a><a href="IRL%2BPro_3.6.0.xapk">x</a><a href="/apps/IRLwhatever.apk">y</a>'
     assert listing_names(page) == ["..", "IRL+Pro_3.6.0.xapk", "IRLwhatever.apk"], listing_names(page)
     assert choose(listing_names(page), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever.apk"
+    # Without a listing: plain names first, then the known names in the given order.
+    got = fallback_names(["IRLwhatever"], ["IRLwhatever-v2-2.0.0-alpha.21.apk", "IRLwhatever.apk"])
+    assert got == ["IRLwhatever.apk", "IRLwhatever.xapk", "IRLwhatever-v2-2.0.0-alpha.21.apk"], got
     print("stage-android-app: self-test passed")
 
 
@@ -190,6 +197,11 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--names", default="", help="comma-separated plain names, no extension")
     ap.add_argument("--pattern", default="", help="glob without extension, e.g. IRL*Pro*")
+    ap.add_argument(
+        "--known",
+        default="",
+        help="comma-separated full file names to try, newest first, when the host shows no listing",
+    )
     ap.add_argument("--dir", default="")
     ap.add_argument("--repo", default="")
     ap.add_argument("--url", default="")
@@ -201,6 +213,7 @@ def main():
     names = [n for n in args.names.split(",") if n]
     if not names or not args.pattern:
         ap.error("--names and --pattern are required")
+    known = [n for n in args.known.split(",") if n]
     directory = args.dir or os.path.join(os.path.expanduser("~"), "irl-apps")
 
     found = from_dir(directory, names, args.pattern)
@@ -208,7 +221,7 @@ def main():
         found = from_repo(args.repo, directory, names, args.pattern)
     if not found and args.url:
         try:
-            found = from_url(args.url, directory, names, args.pattern)
+            found = from_url(args.url, directory, names, args.pattern, known)
         except OSError as err:
             print(f"stage: download failed: {err}", file=sys.stderr)
     if not found:
