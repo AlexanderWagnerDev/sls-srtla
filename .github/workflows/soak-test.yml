@@ -16,7 +16,7 @@
 # coming back; or when the server's RSS grows by more than the allowed
 # percentage after the warm-up (first 10 % of the run). samples.csv in the
 # artifact has the whole time series (state, RSS, SRTLA links).
-name: Soak test (srtla_send, hours)
+name: Soak test (srtla_send, several hours)
 
 on:
   workflow_dispatch:
@@ -74,7 +74,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install native dependencies
         run: |
-          # Install only what is missing (see app-interop.yml).
+          # Install only what is missing (see interop-matrix.yml).
           need=()
           command -v cmake >/dev/null || need+=(cmake)
           command -v ninja >/dev/null || need+=(ninja-build)

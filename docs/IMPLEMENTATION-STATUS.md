@@ -35,7 +35,7 @@ dedicated hardware is not done.
   SRT retransmits.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test and the conformance probe run in CI.
-- Interop matrix (`.github/workflows/app-interop.yml`, job `interop`): the
+- Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
   clients `srtla_send`, IRLwhatever, IRL Pro and Moblin, each with the
   profiles `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
@@ -59,7 +59,7 @@ dedicated hardware is not done.
   be live in every sample, the server must remove the silent link (10 s link
   timeout) and accept it again. Verified locally: 2 drop-outs in 75 s, live in
   24 of 24 samples, links added 4, removed 2, RSS flat.
-- Soak test (`.github/workflows/soak.yml`, manual only): 1 to 5 hours of
+- Soak test (`.github/workflows/soak-test.yml`, manual only): 1 to 5 hours of
   `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
   every 30 s; red on any non-live sample, an early disconnect or RSS growth
   above the given percentage. Runnable once the file is on `main`
