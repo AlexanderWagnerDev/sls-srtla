@@ -234,7 +234,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install native dependencies (Linux)
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
+        run: |
+          # The hosted image ships cmake and ninja. Install only what is missing:
+          # one runner came up with only the Microsoft apt source, and an
+          # unconditional install of a preinstalled tool failed the job there.
+          need=()
+          command -v cmake >/dev/null || need+=(cmake)
+          command -v ninja >/dev/null || need+=(ninja-build)
+          pkg-config --exists openssl 2>/dev/null || need+=(libssl-dev)
+          if [ "${#need[@]}" -gt 0 ]; then
+            echo "installing: ${need[*]}"
+            sudo apt-get update
+            sudo apt-get install -y "${need[@]}"
+          fi
+          cmake --version | head -1
+          ninja --version
+          pkg-config --modversion openssl
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install cmake ninja pkg-config openssl@3
