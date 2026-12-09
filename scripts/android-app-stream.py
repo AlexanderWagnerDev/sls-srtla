@@ -3,11 +3,11 @@
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 """Drive a streaming app on an Android emulator without knowing its layout.
 
-The app is closed source, so the script adapts: it reads the UI hierarchy with
-uiautomator, selects SRTLA when the app offers a protocol choice, fills the empty
-text fields in order (server, port, stream key) and taps the first control whose
-text looks like "start streaming". Every step is dumped, so a failing run shows
-exactly which screen it could not handle.
+The app is closed source, so the script follows the wizard it shows: it
+dismisses the onboarding, opens the connection editor, picks SRTLA and the
+srtla_rec relay software, fills server, port and stream id, then goes live.
+Every step is dumped, so a failing run shows exactly which screen it could not
+handle.
 
 This is a best-effort harness. It can be wrong about an app's wording, and the
 workflow's assertion (did a publisher reach the server?) is what decides pass or
@@ -27,7 +27,6 @@ KEY = sys.argv[2]
 PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 
-START_WORDS = re.compile(r"(?i)\b(start|go live|stream|connect|live|publish|begin)\b")
 ONBOARD_WORDS = re.compile(
     r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|get started)"
 )
@@ -39,11 +38,6 @@ def adb(*args):
     return subprocess.run(
         ["adb", *args], capture_output=True, text=True, timeout=60
     ).stdout
-
-
-def screen_size():
-    m = re.search(r"(\d+)x(\d+)", adb("shell", "wm", "size"))
-    return (int(m.group(1)), int(m.group(2))) if m else (1080, 1920)
 
 
 def parse_ui(xml):
@@ -111,13 +105,6 @@ def is_field(node):
 
 def empty_field(nodes):
     return next((n for n in nodes if is_field(n) and not n["text"].strip()), None)
-
-
-def start_button(nodes):
-    return next(
-        (n for n in nodes if n["clickable"] and START_WORDS.search(n["text"] + " " + n["desc"])),
-        None,
-    )
 
 
 def open_connection(nodes):
@@ -228,42 +215,34 @@ def main():
         fill(port_field, PORT, clear=True)
         nodes = dump("after filling the port")
 
-    # The connection is written as you type; Back returns to the main screen.
+    # Back closes the keyboard first; the rest of the form is then visible.
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     time.sleep(1)
-    nodes = dump("back from the connection")
+    nodes = dump("keyboard closed")
+
+    _, nodes = fill_next(nodes, KEY, "stream key")
+
+    # Leave the form: another Back, or the arrow when Back only closed the
+    # keyboard again.
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    time.sleep(1)
+    nodes = dump("leaving the form")
+    back = next((n for n in nodes if n["desc"].strip().lower() == "back"), None)
+    if back is not None:
+        tap(back)
+        time.sleep(1)
+        nodes = dump("after the back arrow")
 
     live = next(
         (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])),
         None,
     )
-    if live is not None:
-        print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
-        tap(live)
-        time.sleep(3)
-        nodes = dump("after going live")
-
-    # The stream key and the start control may be below the fold.
-    width, height = screen_size()
-    key_filled = False
-    button = start_button(nodes)
-    for _ in range(4):
-        if not key_filled:
-            key_filled, nodes = fill_next(nodes, KEY, "stream key")
-        button = start_button(nodes)
-        if button is not None:
-            break
-        adb("shell", "input", "swipe", str(width // 2), str(height * 3 // 4),
-            str(width // 2), str(height // 4))
-        time.sleep(1)
-        nodes = dump("scrolled")
-
-    if button is None:
-        raise SystemExit("no start button found: add its wording to START_WORDS")
-    print(f"tapping {button['text'] or button['desc']!r}", flush=True)
-    tap(button)
+    if live is None:
+        raise SystemExit("no go-live control found")
+    print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
+    tap(live)
     time.sleep(3)
-    dump("after tapping start")
+    dump("after going live")
 
 
 if __name__ == "__main__":
