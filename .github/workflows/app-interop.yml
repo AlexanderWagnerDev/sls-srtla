@@ -356,7 +356,16 @@ jobs:
           # Build WebDriverAgent now, not inside the first session: on a fresh
           # runner the build outlasts Appium's 60 s launch timeout and the
           # session fails before Moblin is even started.
-          appium driver run xcuitest build-wda
+          # On a busy runner the first `xcrun --show-sdk-version` can take
+          # longer than the 15 s Appium allows it; a warm-up fills xcrun's cache.
+          time xcrun --sdk iphonesimulator --show-sdk-version
+          ok=0
+          for attempt in 1 2 3; do
+            if appium driver run xcuitest build-wda; then ok=1; break; fi
+            echo "build-wda attempt $attempt failed; retrying"
+            sleep 10
+          done
+          [ "$ok" = 1 ] || { echo "::error::WebDriverAgent did not build"; exit 1; }
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install Appium-Python-Client
       - name: Drive Moblin against the server
