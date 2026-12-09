@@ -44,6 +44,13 @@ dedicated hardware is not done.
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
+- A `live` cell needs media, not only a connection: the server must measure
+  at least 50 kbit/s from the publisher (20 for Moblin, see below). Before
+  this rule Moblin cells were green with 0 kbit/s: the iOS simulator has no
+  camera and Moblin connected without sending anything. The pinned test build
+  of Moblin therefore starts with camera "None" (`patch-moblin-source.py`);
+  Moblin then encodes black frames and real video flows. Moblin's own
+  streaming code is not changed.
 - `srtla_send` also runs the matrix profile `link-flap`: its two uplinks drop
   out in turn for 15 s (iptables on loopback) and come back. The stream must
   be live in every sample, the server must remove the silent link (10 s link
