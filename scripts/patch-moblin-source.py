@@ -7,7 +7,11 @@ Every patch is a literal replacement: the Moblin commit is pinned, so the text
 is stable. A patch that no longer matches fails the job instead of being
 skipped silently.
 
-Usage: patch-moblin-source.py <Moblin checkout>
+Usage: patch-moblin-source.py [--skip-missing] <Moblin checkout>
+
+--skip-missing is for Moblin's moving main branch: a patch whose text is gone
+(upstream fixed or rewrote that code) is reported and skipped. The build that
+follows decides whether anything is still broken.
 """
 
 import os
@@ -69,12 +73,20 @@ PATCHES = [
 ]
 
 
-def main(root: str) -> int:
+def main(root: str, skip_missing: bool = False) -> int:
     for rel, old, new in PATCHES:
         path = os.path.join(root, rel)
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        text = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        if skip_missing and new in text:
+            print(f"{path}: already fixed upstream, skipped")
+            continue
         if old not in text:
+            if skip_missing:
+                print(f"{path}: patch no longer applies, skipped")
+                continue
             print(f"{path}: the expected text is gone; update the patch", file=sys.stderr)
             return 1
         with open(path, "w", encoding="utf-8") as f:
@@ -84,4 +96,10 @@ def main(root: str) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    args = sys.argv[1:]
+    skip = "--skip-missing" in args
+    args = [a for a in args if a != "--skip-missing"]
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main(args[0], skip))
