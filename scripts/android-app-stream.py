@@ -222,19 +222,21 @@ def main():
 
     _, nodes = fill_next(nodes, KEY, "stream key")
 
-    # Leaving the form asks whether to keep the connection.
+    # Leaving the form asks whether to keep the connection, sometimes only
+    # after another back arrow, so the dialog is handled in the loop.
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     time.sleep(1)
     nodes = dump("leaving the form")
-    save = next((n for n in nodes if n["text"].strip().upper() == "SAVE"), None)
-    if save is not None:
-        print("saving the connection", flush=True)
-        tap(save)
-        time.sleep(1)
-        nodes = dump("after saving")
 
     # Walk back to the main screen, where "Go live" is.
-    for _ in range(3):
+    for _ in range(5):
+        save = next((n for n in nodes if n["text"].strip().upper() == "SAVE"), None)
+        if save is not None:
+            print("saving the connection", flush=True)
+            tap(save)
+            time.sleep(1)
+            nodes = dump("after saving")
+            continue
         live = next(
             (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])),
             None,
