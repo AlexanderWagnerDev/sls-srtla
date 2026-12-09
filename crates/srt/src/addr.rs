@@ -52,7 +52,7 @@ impl AddrStorage {
                 // is 28 bytes (== sizeof(sockaddr_in6) >= sizeof(sockaddr_in)),
                 // and the buffer has align(16) >= align(sockaddr_in).
                 let p = unsafe { &mut *s.bytes.as_mut_ptr().cast::<libc::sockaddr_in>() };
-                p.sin_family = AF_INET;
+                p.sin_family = AF_INET as _;
                 p.sin_port = v4.port().to_be();
                 p.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
             }
@@ -60,7 +60,7 @@ impl AddrStorage {
                 s.len = size_of::<libc::sockaddr_in6>() as u32;
                 // SAFETY: as above, with sizeof(sockaddr_in6) == 28 and align 16.
                 let p = unsafe { &mut *s.bytes.as_mut_ptr().cast::<libc::sockaddr_in6>() };
-                p.sin6_family = AF_INET6;
+                p.sin6_family = AF_INET6 as _;
                 p.sin6_port = v6.port().to_be();
                 p.sin6_addr.s6_addr = v6.ip().octets();
                 p.sin6_flowinfo = v6.flowinfo();
