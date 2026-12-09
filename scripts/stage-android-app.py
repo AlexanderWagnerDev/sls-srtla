@@ -29,9 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 
 EXTS = (".apk", ".xapk")
 USER_AGENT = "sls-srtla-ci"
@@ -87,14 +85,32 @@ def listing_names(page):
     return out
 
 
-def _get(url, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    return urllib.request.urlopen(req, timeout=timeout)
+# HTTP goes through curl, the client the earlier staging step used
+# successfully against the app host.
+def _curl(args, timeout):
+    return subprocess.run(
+        ["curl", "-fsSL", "--retry", "3", "-A", USER_AGENT, "--max-time", str(timeout), *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _listing(url):
+    """The directory's listing page, or None when the server shows none."""
+    result = _curl([url], 60)
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", "replace").strip().splitlines()
+        print(f"stage: no listing at the directory URL ({err[-1] if err else result.returncode})", file=sys.stderr)
+        return None
+    return result.stdout.decode("utf-8", "replace")
 
 
 def _download(url, dest):
-    with _get(url, timeout=600) as resp, open(dest, "wb") as out:
-        shutil.copyfileobj(resp, out)
+    result = _curl(["-o", dest, url], 600)
+    if result.returncode != 0:
+        if os.path.exists(dest):
+            os.remove(dest)
+        raise OSError(f"curl exited {result.returncode} for {url}")
 
 
 def from_dir(directory, names, pattern):
@@ -124,23 +140,29 @@ def from_url(url, directory, names, pattern):
         _download(url, dest)
         return dest
     base = url if url.endswith("/") else url + "/"
-    candidates = []
-    try:
-        with _get(base) as resp:
-            if "html" in resp.headers.get("Content-Type", ""):
-                candidates = listing_names(resp.read().decode("utf-8", "replace"))
-    except (urllib.error.URLError, OSError) as err:
-        print(f"stage: no listing at the directory URL ({err})", file=sys.stderr)
+    page = _listing(base)
+    candidates = listing_names(page) if page else []
     pick = choose(candidates, names, pattern)
+    if not pick:
+        print(
+            "stage: the listing names no matching package; trying the plain names "
+            + ", ".join(plain_names(names)),
+            file=sys.stderr,
+        )
     tries = [pick] if pick else plain_names(names)
     for name in tries:
         dest = os.path.join(directory, name)
         try:
             _download(base + urllib.parse.quote(name), dest)
             return dest
-        except (urllib.error.URLError, OSError):
-            if os.path.exists(dest):
-                os.remove(dest)
+        except OSError:
+            pass
+    if page is None:
+        print(
+            "::error::IRL_APPS_URL shows no directory listing, so versioned file "
+            "names cannot be found there. Upload the package under a plain name "
+            f"({', '.join(plain_names(names))}) or enable the listing.",
+        )
     return None
 
 
@@ -187,7 +209,7 @@ def main():
     if not found and args.url:
         try:
             found = from_url(args.url, directory, names, args.pattern)
-        except (urllib.error.URLError, OSError) as err:
+        except OSError as err:
             print(f"stage: download failed: {err}", file=sys.stderr)
     if not found:
         print(

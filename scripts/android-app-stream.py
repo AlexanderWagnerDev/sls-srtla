@@ -174,16 +174,6 @@ def find_text(nodes, pattern):
     return next((n for n in nodes if rx.search(n["text"].strip() or n["desc"].strip())), None)
 
 
-def field_after(nodes, label_pattern):
-    """The text field closest below (or level with) a label."""
-    label = find_text(nodes, label_pattern)
-    if label is None:
-        return None
-    y = label["center"][1]
-    fields = [n for n in nodes if is_field(n) and n["center"][1] >= y - 20]
-    return min(fields, key=lambda n: n["center"][1] - y, default=None)
-
-
 def screen_signature(nodes):
     """What identifies a screen well enough to tell whether a tap changed it."""
     return tuple((n["class"], n["id"], n["text"], n["desc"]) for n in nodes)

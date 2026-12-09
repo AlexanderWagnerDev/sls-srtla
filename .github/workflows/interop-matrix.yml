@@ -543,6 +543,10 @@ jobs:
           cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
       - name: Publish through SRTLA and play
         run: |
+          # The test uses two uplinks, 127.0.0.1 and 127.0.0.2. Linux routes
+          # all of 127/8 to loopback; macOS only has 127.0.0.1 until the
+          # second address is added.
+          sudo ifconfig lo0 alias 127.0.0.2 up
           bash scripts/interop-srtla-send.sh \
             "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
             target/release/sls-srtla
