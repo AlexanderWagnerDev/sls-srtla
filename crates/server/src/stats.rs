@@ -314,6 +314,59 @@ pub struct StreamCounters {
     pub packets_retransmitted: std::sync::atomic::AtomicU64,
 }
 
+/// One publisher's last closed bitrate window: its kbit/s, when it closed
+/// (`clock_ms`, 0 = never) and how long it was. It lives on the publisher's
+/// session, not on the stream, so a publisher that is being replaced cannot
+/// report its rate for its successor.
+#[derive(Debug, Default)]
+pub struct BitrateWindow {
+    kbps: std::sync::atomic::AtomicU64,
+    closed_ms: std::sync::atomic::AtomicU64,
+    len_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Milliseconds on a process-wide monotonic clock, never 0.
+fn clock_ms(at: Instant) -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(at.saturating_duration_since(epoch).as_millis())
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
+impl BitrateWindow {
+    /// Record a closed bitrate window.
+    pub fn record(&self, kbps: u64, window: Duration, now: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.kbps.store(kbps, Relaxed);
+        self.len_ms.store(
+            u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        // Release: a reader that sees this close time also sees the rate
+        // and length stored above (Acquire in `kbps`).
+        self.closed_ms
+            .store(clock_ms(now), std::sync::atomic::Ordering::Release);
+    }
+
+    /// kbit/s of the last closed window. `None` before the first one;
+    /// `Some(0)` when no window has closed for three window lengths, because
+    /// the worker closes windows only when media arrives.
+    #[must_use]
+    pub fn kbps(&self, now: Instant) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let closed = self.closed_ms.load(std::sync::atomic::Ordering::Acquire);
+        if closed == 0 {
+            return None;
+        }
+        let len = self.len_ms.load(Relaxed).max(1000);
+        if clock_ms(now).saturating_sub(closed) > len.saturating_mul(3) {
+            return Some(0);
+        }
+        Some(self.kbps.load(Relaxed))
+    }
+}
+
 impl StreamCounters {
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -322,6 +375,46 @@ impl StreamCounters {
     #[must_use]
     pub fn packets(&self) -> u64 {
         self.packets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Per-stream counters shared by the accept loops, the workers and the API.
+///
+/// The accept path creates a stream's entry the first time a publisher
+/// arrives, including streams created through the API while running; every
+/// later publisher of the same stream reuses it. Readers (API, metrics) see
+/// the same `Arc` the worker counts into.
+#[derive(Debug, Default)]
+pub struct CounterMap {
+    inner: parking_lot::RwLock<std::collections::HashMap<i64, std::sync::Arc<StreamCounters>>>,
+}
+
+impl CounterMap {
+    /// The counters for `stream_id`, created on first use.
+    pub fn get_or_create(&self, stream_id: i64) -> std::sync::Arc<StreamCounters> {
+        if let Some(c) = self.inner.read().get(&stream_id) {
+            return std::sync::Arc::clone(c);
+        }
+        std::sync::Arc::clone(self.inner.write().entry(stream_id).or_default())
+    }
+
+    /// The counters for `stream_id`, if a publisher of it ever arrived.
+    #[must_use]
+    pub fn get(&self, stream_id: i64) -> Option<std::sync::Arc<StreamCounters>> {
+        self.inner.read().get(&stream_id).cloned()
+    }
+
+    /// Every stream's counters, ordered by stream id.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(i64, std::sync::Arc<StreamCounters>)> {
+        let mut all: Vec<_> = self
+            .inner
+            .read()
+            .iter()
+            .map(|(id, c)| (*id, std::sync::Arc::clone(c)))
+            .collect();
+        all.sort_by_key(|(id, _)| *id);
+        all
     }
 }
 
@@ -346,6 +439,59 @@ pub fn health(loss_rate_pct: Option<f64>, buffer_ms: Option<u32>, latency_ms: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_map_hands_every_publisher_of_a_stream_the_same_counters() {
+        let map = CounterMap::default();
+        let first = map.get_or_create(7);
+        first
+            .bytes
+            .fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+        let second = map.get_or_create(7);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(map.get(7).map(|c| c.bytes()), Some(100));
+    }
+
+    #[test]
+    fn counter_map_knows_a_stream_only_after_a_publisher_arrived() {
+        let map = CounterMap::default();
+        assert!(map.get(3).is_none());
+        let _ = map.get_or_create(9);
+        let _ = map.get_or_create(3);
+        let ids: Vec<i64> = map.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![3, 9], "snapshot is ordered by stream id");
+    }
+
+    #[test]
+    fn bitrate_is_the_last_window_not_the_average_since_connect() {
+        let w = BitrateWindow::default();
+        let start = Instant::now();
+        let len = Duration::from_secs(2);
+        // 60 s at 2500 kbit/s, then a window at 100 kbit/s: the average would
+        // still be near 2500, the last window says 100.
+        w.record(2500, len, start + Duration::from_secs(60));
+        w.record(100, len, start + Duration::from_secs(62));
+        assert_eq!(w.kbps(start + Duration::from_secs(63)), Some(100));
+    }
+
+    #[test]
+    fn bitrate_is_unknown_until_a_window_closed() {
+        let w = BitrateWindow::default();
+        assert_eq!(w.kbps(Instant::now()), None);
+    }
+
+    #[test]
+    fn bitrate_is_zero_when_no_window_closed_for_three_window_lengths() {
+        let w = BitrateWindow::default();
+        let t0 = Instant::now();
+        w.record(2500, Duration::from_secs(2), t0 + Duration::from_secs(2));
+        assert_eq!(w.kbps(t0 + Duration::from_secs(7)), Some(2500));
+        assert_eq!(
+            w.kbps(t0 + Duration::from_secs(9)),
+            Some(0),
+            "no media for > 6 s"
+        );
+    }
 
     #[test]
     fn a_rate_is_unknown_until_the_window_has_two_samples() {

@@ -4,7 +4,7 @@
 # Build, test, lint and cross-platform checks.
 #
 # Every third-party action is pinned to a commit, never a tag: a tag can move.
-name: ci
+name: CI (build, test, lint)
 
 on:
   push:
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-26.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +88,9 @@ jobs:
       # A broken workflow is invisible until it is pushed, and a tag-pinned action
       # can move under us. Both are checked here.
       - run: pip install pyyaml && python3 scripts/yaml-check.py
+      # Which uploaded app file the interop matrix picks (plain name, highest
+      # version, directory listings).
+      - run: python3 scripts/stage-android-app.py --self-test
 
   conformance:
     name: SRTLA protocol conformance
@@ -121,8 +124,13 @@ jobs:
       # against it is what proves the protocol, not our reading of it: it found a
       # return-path bug that every self-authored test had agreed with.
       - name: Build the third-party sender
+        env:
+          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
+          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
         run: |
-          git clone --depth 1 https://github.com/irlserver/srtla_send.git /tmp/srtla_send
+          git init -q /tmp/srtla_send
+          git -C /tmp/srtla_send fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
+          git -C /tmp/srtla_send checkout -q FETCH_HEAD
           cargo build --release --manifest-path /tmp/srtla_send/Cargo.toml
       - name: Run the interop test
         run: |

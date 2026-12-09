@@ -9,8 +9,38 @@ use srt_sys::sockaddr;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-const AF_INET: u16 = 2;
-const AF_INET6: u16 = 10;
+// The family constants and the `sockaddr` layout differ between platforms:
+// Linux has a 16-bit `sa_family` and `AF_INET6 == 10`; macOS and the BSDs have an
+// 8-bit `sa_len` followed by an 8-bit `sa_family` and `AF_INET6 == 30`. Reading
+// the family as a raw `u16` at offset 0 is therefore wrong on macOS, so every
+// read goes through `libc::sockaddr::sa_family` and the `libc` constants.
+const AF_INET: libc::sa_family_t = libc::AF_INET as libc::sa_family_t;
+const AF_INET6: libc::sa_family_t = libc::AF_INET6 as libc::sa_family_t;
+
+/// The address family of a raw `sockaddr`, read with the platform's layout.
+///
+/// # Safety
+/// `ptr` must point to at least `size_of::<libc::sockaddr>()` readable bytes.
+unsafe fn family_at(ptr: *const u8) -> libc::sa_family_t {
+    // SAFETY: the caller guarantees a readable `sockaddr` header; the read is
+    // unaligned-safe because it uses `read_unaligned`.
+    unsafe { std::ptr::addr_of!((*ptr.cast::<libc::sockaddr>()).sa_family).read_unaligned() }
+}
+
+/// The size of the concrete `sockaddr_in`/`sockaddr_in6` behind a header that
+/// libsrt handed over, or `None` for any other family.
+///
+/// # Safety
+/// `header` must point to a `sockaddr` libsrt filled in.
+#[must_use]
+pub(crate) unsafe fn sockaddr_len(header: *const srt_sys::sockaddr) -> Option<usize> {
+    // SAFETY: forwarded from the caller.
+    match unsafe { family_at(header.cast::<u8>()) } {
+        AF_INET => Some(size_of::<libc::sockaddr_in>()),
+        AF_INET6 => Some(size_of::<libc::sockaddr_in6>()),
+        _ => None,
+    }
+}
 
 /// Owned storage for a socket address, aligned for `sockaddr_in6`.
 ///
@@ -52,7 +82,18 @@ impl AddrStorage {
                 // is 28 bytes (== sizeof(sockaddr_in6) >= sizeof(sockaddr_in)),
                 // and the buffer has align(16) >= align(sockaddr_in).
                 let p = unsafe { &mut *s.bytes.as_mut_ptr().cast::<libc::sockaddr_in>() };
-                p.sin_family = AF_INET as _;
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                {
+                    p.sin_len = size_of::<libc::sockaddr_in>() as u8;
+                }
+                p.sin_family = AF_INET;
                 p.sin_port = v4.port().to_be();
                 p.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
             }
@@ -60,7 +101,18 @@ impl AddrStorage {
                 s.len = size_of::<libc::sockaddr_in6>() as u32;
                 // SAFETY: as above, with sizeof(sockaddr_in6) == 28 and align 16.
                 let p = unsafe { &mut *s.bytes.as_mut_ptr().cast::<libc::sockaddr_in6>() };
-                p.sin6_family = AF_INET6 as _;
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                {
+                    p.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
+                }
+                p.sin6_family = AF_INET6;
                 p.sin6_port = v6.port().to_be();
                 p.sin6_addr.s6_addr = v6.ip().octets();
                 p.sin6_flowinfo = v6.flowinfo();
@@ -145,9 +197,8 @@ impl AddrStorage {
         if (self.len as usize) < 2 {
             return None;
         }
-        // SAFETY: reading the family requires only the first 2 bytes, which the
-        // len check above guarantees; the buffer is at least 2 bytes.
-        let family = unsafe { *self.bytes.as_ptr().cast::<u16>() };
+        // SAFETY: the buffer is 28 bytes, larger than `sockaddr` (16 bytes).
+        let family = unsafe { family_at(self.bytes.as_ptr()) };
         match family {
             AF_INET if (self.len as usize) >= size_of::<libc::sockaddr_in>() => {
                 // SAFETY: length checked against sizeof(sockaddr_in), buffer is
@@ -200,6 +251,35 @@ mod tests {
         let s = AddrStorage::new(&a);
         // Port sits right after the 2-byte family in sockaddr_in6.
         assert_eq!(&s.bytes[2..4], &[0x12, 0x34]);
+    }
+
+    #[test]
+    fn family_uses_the_platform_constants() {
+        let v4 = AddrStorage::new(&"127.0.0.1:1".parse().unwrap());
+        let v6 = AddrStorage::new(&"[::1]:1".parse().unwrap());
+        // SAFETY: both buffers are 28 bytes.
+        unsafe {
+            assert_eq!(
+                family_at(v4.bytes.as_ptr()),
+                libc::AF_INET as libc::sa_family_t
+            );
+            assert_eq!(
+                family_at(v6.bytes.as_ptr()),
+                libc::AF_INET6 as libc::sa_family_t
+            );
+            assert_eq!(sockaddr_len(v4.as_ptr()), Some(16));
+            assert_eq!(sockaddr_len(v6.as_ptr()), Some(28));
+        }
+    }
+
+    #[test]
+    fn bound_listener_reports_its_address() {
+        // Regression: on macOS the family was read as a Linux u16 and every
+        // local_addr() failed with SRT_EINVPARAM (5003).
+        let l = crate::Listener::bind(&"127.0.0.1:0".parse().unwrap(), 4).unwrap();
+        let a = l.local_addr().unwrap();
+        assert!(a.ip().is_loopback());
+        assert_ne!(a.port(), 0);
     }
 
     #[test]

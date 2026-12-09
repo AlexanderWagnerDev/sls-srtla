@@ -1,10 +1,20 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
-  "ignorePresets": ["group:monorepos", "group:recommended"],
-  "dependencyDashboard": { "enabled": true },
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "ignorePresets": [
+    "group:monorepos",
+    "group:recommended"
+  ],
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "dependencyDashboardApproval": false,
-  "vulnerabilityAlerts": { "enabled": true },
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
   "osvVulnerabilityAlerts": true,
   "baseBranchPatterns": [
     "$default",
@@ -25,9 +35,15 @@
   "packageRules": [
     {
       "description": "Haivision libsrt submodule (MPL-2.0): needs native CI and license review before merge",
-      "matchManagers": ["git-submodules"],
+      "matchManagers": [
+        "git-submodules"
+      ],
       "groupName": "libsrt",
-      "labels": ["dependencies", "libsrt", "needs-license-review"],
+      "labels": [
+        "dependencies",
+        "libsrt",
+        "needs-license-review"
+      ],
       "prBodyNotes": [
         "libsrt is linked statically. Before merging: run the native CI (ABI probe, layout asserts, patches in `srt-patches/`) and check the upstream changelog.",
         "The submodule must point to an official Haivision/srt release, never to a fork."
@@ -35,9 +51,55 @@
     },
     {
       "description": "Rust crates: a new version can change the license",
-      "matchManagers": ["cargo"],
+      "matchManagers": [
+        "cargo"
+      ],
       "prBodyNotes": [
         "Check that `cargo deny check` passes: a new crate version can change its license or add dependencies."
+      ]
+    },
+    {
+      "description": "Appium and its XCUITest driver move together (the driver pins a major of appium)",
+      "matchDepNames": [
+        "appium",
+        "appium-xcuitest-driver"
+      ],
+      "groupName": "appium"
+    },
+    {
+      "description": "Interop targets: the PR runs the interop matrix against the new commit",
+      "matchDepNames": [
+        "moblin",
+        "srtla_send"
+      ],
+      "labels": [
+        "dependencies",
+        "interop"
+      ],
+      "prBodyNotes": [
+        "The interop matrix runs on this PR. For Moblin, a red build usually means `scripts/patch-moblin-source.py` or `scripts/patch-moblin-vrmkit.py` needs an update."
+      ]
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Git commits pinned in workflows (Moblin, srtla_send): # renovate: datasource=git-refs depName=\u2026 packageName=<repo URL> branch=<branch> above a key holding the 40-hex commit",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>git-refs) depName=(?<depName>\\S+) packageName=(?<packageName>\\S+) branch=(?<currentValue>\\S+)\\s+[\\w-]+:\\s*(?<currentDigest>[0-9a-f]{40})"
+      ]
+    },
+    {
+      "description": "npm tools installed in workflows (Appium): # renovate: datasource=npm depName=\u2026 above a key holding the version",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>npm) depName=(?<depName>\\S+)\\s+[\\w-]+:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
       ]
     }
   ]

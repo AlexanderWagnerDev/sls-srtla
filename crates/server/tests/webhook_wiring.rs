@@ -99,6 +99,7 @@ fn a_publisher_transition_reaches_a_real_endpoint() {
         bytes_received: std::sync::atomic::AtomicU64::new(0),
         packets_received: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
+        bitrate: server::stats::BitrateWindow::default(),
     });
     registry.set_publisher(&entry, session);
 
@@ -190,6 +191,7 @@ fn an_offline_transition_is_published_too() {
         bytes_received: std::sync::atomic::AtomicU64::new(0),
         packets_received: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
+        bitrate: server::stats::BitrateWindow::default(),
     });
     shared.registry.set_publisher(&entry, session);
     shared.registry.clear_publisher(&entry);

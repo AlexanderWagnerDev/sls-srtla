@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 # License gate: every file has an SPDX header and every dependency's license is
 # allowed by deny.toml. No release may ship while this workflow fails.
-name: license
+name: License and dependency checks
 
 on:
   push:

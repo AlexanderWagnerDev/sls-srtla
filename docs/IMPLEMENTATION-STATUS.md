@@ -21,6 +21,9 @@ dedicated hardware is not done.
 | API v1, SLS stats, metrics | done | API tests |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
+| macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
+| libsrt log bridge | done | the server installs it at startup (before, libsrt wrote straight to stderr); libsrt logs at warning, or debug when tracing is at debug; the idle `srt_accept` poll ("no pending connection") is forwarded at debug, so it no longer floods the server log |
+| Per-stream stats and metrics | fixed | the stream counters were an empty, read-only map: `bitrate_kbps` in `/stats` and `/api/v1/stats` was always null and `/metrics` had no per-stream lines. Now the accept path creates each stream's counters on first use (`CounterMap`), and `bitrate_kbps` is the current publisher's last closed bitrate window (`limits.bitrate_window`, the window the limit is checked on; 0 after three windows without media), kept on the publisher's session so a publisher being taken over cannot report its rate for its successor, `throughput_kbps` its average since it connected |
 
 ## Verified by running
 
@@ -32,6 +35,62 @@ dedicated hardware is not done.
   SRT retransmits.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test and the conformance probe run in CI.
+- Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
+  clients `srtla_send`, IRLwhatever, IRL Pro and Moblin, each with the
+  profiles `low-latency` (200 ms), `default` (500 ms), `high-latency`
+  (2000 ms) and `over-limit`. In `over-limit` the client sends more than
+  `limits.max_bitrate_kbps`; the cell passes only when the publisher arrived
+  and the server disconnected it (`scripts/interop-server.sh`): the warning
+  `bitrate limit exceeded` and the worker's own record of the removal
+  (`why=Evicted`) are both required. The limit is 300 kbit/s, 100 for IRL
+  Pro (its emulated camera streams about 280 kbit/s) and 40 for Moblin
+  (black frames in the simulator). Fork pull requests skip this workflow
+  (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
+  test (`srtla_send` publishes, a player receives). All cells start at
+  once: each Moblin cell builds the pinned Moblin itself, so no cell waits
+  for a separate build job. A `live` cell waits up to 10 s for the
+  client's encoder plus three bitrate windows (2 s each in the matrix
+  config) for the server's first measurement. Verified
+  locally for `srtla_send` on Linux, including the negative checks (an
+  over-limit publisher in a `live` profile and a client that never publishes
+  are both red). The app cells are verified only in CI.
+- A `live` cell needs media, not only a connection: the server must measure
+  at least 50 kbit/s from the publisher (20 for Moblin, see below) and the
+  stream must stay live for 5 s after that first measured window. Before
+  this rule Moblin cells were green with 0 kbit/s: the iOS simulator has no
+  camera and Moblin connected without sending anything. The pinned test build
+  of Moblin therefore starts with camera "None" (`patch-moblin-source.py`);
+  Moblin then encodes black frames. Its MPEG-TS writer also needs an audio
+  format before it writes anything, and the simulator's microphone delivers
+  no samples on the runner (a virtual input device, BlackHole, did not change
+  that). The test build therefore seeds Moblin's existing "silence while the
+  microphone is interrupted" path with one silent 48 kHz buffer when capture
+  starts, simulator only. Moblin's own streaming code is not changed.
+- `srtla_send` also runs the matrix profile `link-flap`: its two uplinks drop
+  out in turn for 15 s (iptables on loopback) and come back. The stream must
+  be live in every sample, the server must remove the silent link (10 s link
+  timeout) and accept it again. Verified locally: 2 drop-outs in 90 s, live in
+  16 of 16 samples, links added 4, removed 2. Every uplink must drop out and
+  come back at least once (`MIN_FLAPS`, default: the number of uplinks). The
+  removal baseline is read before the uplink goes down, the outage is timed
+  from when the DROP rules are in place, and a sample whose answer arrives
+  after the planned end is dropped.
+- Soak test (`.github/workflows/soak-test.yml`, manual only): 1 to 5 hours of
+  `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
+  every 30 s; red on any non-live sample, an early disconnect or RSS growth
+  above the given percentage. Runnable once the file is on `main`
+  (`workflow_dispatch` needs it there).
+- Pinned test targets: the Moblin and `srtla_send` commits and the Appium and
+  XCUITest driver versions sit in the workflows with a `# renovate:` comment;
+  `renovate.json` (`customManagers`) opens update PRs for them, and the PR runs
+  the interop matrix. Not covered by Renovate: the IRL apps (private APK
+  packages; `scripts/stage-android-app.py` takes any `.apk`/`.xapk` name:
+  a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
+  the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
+  directory URL's listing: HTML index, JSON index or S3 ListBucket, downloaded
+  from the listed href or full S3 key; without a
+  listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
+  compiler on Moblin) and the emulator's Android API level.
 
 ## Open work
 
@@ -40,7 +99,7 @@ dedicated hardware is not done.
 | D-1 | Reordering measurement | decides whether an SRT patch is needed |
 | D-2 | Loopback CPU share at 500 SRTLA groups | scaling evidence |
 | D-4 | NOALBS end to end with the real binary | proves the SLS stats route against the real consumer |
-| D-5 | 168 h soak | long-term stability |
+| D-5 | 168 h soak | long-term stability; the manual soak workflow covers up to 5 h per run |
 | D-8 | Throughput on dedicated hardware with `tc netem` | the numbers so far are from a shared VM |
 | D-9 | TSan run | needs a nightly libsrt build |
 | D-10 | `srtla-cluster` control API | a later phase |

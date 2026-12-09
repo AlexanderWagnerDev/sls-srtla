@@ -556,35 +556,46 @@ async fn sls_stats_for(
     stats_body(&stats, &query)
 }
 
+/// Average kbit/s of the current publisher since it connected; `None` in its
+/// first second, where the average would be noise.
+fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
+    let ms = u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX);
+    if ms < 1000 {
+        return None;
+    }
+    // bytes * 8 / 1000 per second = bytes * 8 / ms.
+    Some(bytes.saturating_mul(8) / ms)
+}
+
 /// Build a `stats.v1` snapshot for one stream.
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     let entry = shared.registry.get(stream.id);
-    let (state, players, uptime, publisher_connected) = match &entry {
+    let counters = shared.counters.get(stream.id);
+    let (state, players, uptime, publisher_connected, rates) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
             let state = e.state();
             let uptime = publisher.as_ref().map_or(0, |p| p.uptime().as_secs());
             let connected = state == StreamState::Live && publisher.is_some();
-            (state, e.player_count(), uptime, connected)
+            // bitrate_kbps is the last bitrate window the worker closed for
+            // this publisher; throughput_kbps the average since it connected.
+            let now = Instant::now();
+            let rates = publisher.as_ref().map(|p| {
+                let window = p.bitrate.kbps(now);
+                let average = average_kbps(
+                    p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
+                    p.uptime(),
+                );
+                (window, average)
+            });
+            (state, e.player_count(), uptime, connected, rates)
         }
-        None => (StreamState::Gone, 0, 0, false),
+        None => (StreamState::Gone, 0, 0, false, None),
     };
-    let counters = shared.counters.get(&stream.id);
-    let (bitrate, throughput, dropped) = match counters {
-        Some(c) => {
-            let kbps = if uptime > 0 {
-                Some((c.bytes() * 8 / 1000) / uptime.max(1))
-            } else {
-                None
-            };
-            (
-                kbps,
-                kbps,
-                c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
-            )
-        }
-        None => (None, None, 0),
-    };
+    let (bitrate, throughput) = rates.unwrap_or((None, None));
+    let dropped = counters.as_ref().map_or(0, |c| {
+        c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed)
+    });
     // SRTLA link statistics, when the receiver knows this stream. A plain SRT
     // publisher has no links, so the field stays `None` rather than an empty list:
     // the schema distinguishes "not applicable" from "none currently".
@@ -1405,7 +1416,7 @@ mod tests {
                 std::time::Duration::from_secs(30),
             )),
             real_peer: crate::srtla_glue::RealPeer::new(),
-            counters: Arc::new(std::collections::HashMap::new()),
+            counters: Arc::new(crate::stats::CounterMap::default()),
             started: Instant::now(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             srtla: None,
@@ -1652,6 +1663,23 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM access_logs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "operational endpoints must not fill the audit table");
+    }
+
+    #[test]
+    fn average_kbps_is_unknown_in_the_first_second() {
+        assert_eq!(
+            average_kbps(10_000, std::time::Duration::from_millis(999)),
+            None
+        );
+    }
+
+    #[test]
+    fn average_kbps_is_bits_over_the_publishers_uptime() {
+        // 2.5 Mbit/s for 4 s: 1_250_000 bytes.
+        assert_eq!(
+            average_kbps(1_250_000, std::time::Duration::from_secs(4)),
+            Some(2500)
+        );
     }
 
     #[test]
