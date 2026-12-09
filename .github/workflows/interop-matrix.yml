@@ -390,8 +390,9 @@ jobs:
           path: moblin
       - name: Build the current main
         run: |
-          # Same toolchain and flags as the pinned build in moblin-build, but no
-          # source patches: those are tied to the pinned commit.
+          # Same toolchain, flags and workarounds as the pinned build in
+          # moblin-build. Patches whose text upstream has since changed are
+          # skipped; the build then shows whether anything is still broken.
           sudo xcode-select -s /Applications/Xcode_26.3.app
           cd moblin
           git log --oneline -1
@@ -399,6 +400,11 @@ jobs:
           # version control. Without it the build fails (exit 65).
           cp User.template.xcconfig Config/User.xcconfig
           xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
+          if [ -d build/SourcePackages/checkouts/VRMKit ]; then
+            chmod -R u+w build/SourcePackages/checkouts/VRMKit
+            python3 ../scripts/patch-moblin-vrmkit.py --skip-missing build/SourcePackages/checkouts/VRMKit
+          fi
+          python3 ../scripts/patch-moblin-source.py --skip-missing .
           xcodebuild -project Moblin.xcodeproj -scheme Moblin \
             -destination 'generic/platform=iOS Simulator' -configuration Debug \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
