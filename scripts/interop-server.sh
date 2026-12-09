@@ -14,6 +14,8 @@ WINDOW_S=2
 # How long a client may take after connecting before its first media arrives
 # (encoder start, first keyframe).
 ENCODER_START_S=10
+# How long a publisher must stay live after its first measured media.
+STABLE_S=5
 #
 # The profile comes from the environment (the workflow matrix sets it):
 #   PROFILE_LATENCY_MS   ingest latency offered and required by the server.
@@ -199,6 +201,23 @@ assert)
               break
             fi
           done
+          # Media alone is not stability: the publisher must stay live (and
+          # within its limit) for a while after its first measured window.
+          if [ "$result" = pass ]; then
+            STABLE_UNTIL=$((SECONDS + STABLE_S))
+            while [ "$SECONDS" -lt "$STABLE_UNTIL" ]; do
+              sleep 1
+              if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+                result=over-limit
+                break
+              fi
+              if ! streams | grep -q '"state":"live"'; then
+                echo "the publisher dropped within ${STABLE_S} s of its first media"
+                result=fail
+                break
+              fi
+            done
+          fi
           break
         fi
         ;;
