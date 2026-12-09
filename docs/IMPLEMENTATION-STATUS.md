@@ -21,6 +21,7 @@ dedicated hardware is not done.
 | API v1, SLS stats, metrics | done | API tests |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
+| macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
 
 ## Verified by running
 
