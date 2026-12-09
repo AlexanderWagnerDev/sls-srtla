@@ -73,8 +73,24 @@ options.set_capability("autoAcceptAlerts", True)
 options.set_capability("wdaLaunchTimeout", 300_000)
 options.set_capability("wdaConnectionTimeout", 300_000)
 options.set_capability("wdaStartupRetries", 2)
+# Appium checks the boot itself with a 120 s default; a loaded macOS runner
+# has exceeded that even after `simctl bootstatus` returned.
+options.set_capability("simulatorStartupTimeout", 300_000)
 
-driver = webdriver.Remote(APPIUM_URL, options=options)
+
+def start_session():
+    """One retry: the first session on a cold runner is the slow one."""
+    for attempt in (1, 2):
+        try:
+            return webdriver.Remote(APPIUM_URL, options=options)
+        except Exception as e:  # noqa: BLE001 - selenium raises plain WebDriverException
+            if attempt == 2:
+                raise
+            print(f"session start failed ({e.__class__.__name__}: {str(e)[:200]}); retrying", flush=True)
+            time.sleep(10)
+
+
+driver = start_session()
 driver.implicitly_wait(1)
 
 
