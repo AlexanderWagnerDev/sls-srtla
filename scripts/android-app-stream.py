@@ -31,6 +31,8 @@ START_WORDS = re.compile(r"(?i)\b(start|go live|stream|connect|live|publish|begi
 ONBOARD_WORDS = re.compile(
     r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|get started)"
 )
+CONNECTION_WORDS = re.compile(r"(?i)(add one|connection:)")
+BUILD_WORDS = re.compile(r"(?i)(build\.|pick your relay|fill in the blanks)")
 
 
 def adb(*args):
@@ -120,7 +122,7 @@ def open_connection(nodes):
         (
             n
             for n in nodes
-            if re.search(r"(?i)(add one|new connection|connection:)", n["text"] + " " + n["desc"])
+            if CONNECTION_WORDS.search(n["text"] + " " + n["desc"])
         ),
         None,
     )
@@ -174,6 +176,15 @@ def main():
         if any(is_field(n) for n in nodes):
             break
         nodes = open_connection(nodes)
+
+    # A chooser may sit between the main screen and the form: scan, paste or
+    # build manually. Only the manual path can be driven here.
+    builder = next((n for n in nodes if BUILD_WORDS.search(n["text"] + " " + n["desc"])), None)
+    if builder is not None:
+        print(f"builder: tapping {builder['text'] or builder['desc']!r}", flush=True)
+        tap(builder)
+        time.sleep(1)
+        nodes = dump("after choosing the manual builder")
 
     srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
     if srtla is not None:
