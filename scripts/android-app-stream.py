@@ -222,27 +222,36 @@ def main():
 
     _, nodes = fill_next(nodes, KEY, "stream key")
 
-    # Leave the form: another Back, or the arrow when Back only closed the
-    # keyboard again.
+    # Leaving the form asks whether to keep the connection.
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     time.sleep(1)
     nodes = dump("leaving the form")
-    back = next((n for n in nodes if n["desc"].strip().lower() == "back"), None)
-    if back is not None:
+    save = next((n for n in nodes if n["text"].strip().upper() == "SAVE"), None)
+    if save is not None:
+        print("saving the connection", flush=True)
+        tap(save)
+        time.sleep(1)
+        nodes = dump("after saving")
+
+    # Walk back to the main screen, where "Go live" is.
+    for _ in range(3):
+        live = next(
+            (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])),
+            None,
+        )
+        if live is not None:
+            print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
+            tap(live)
+            time.sleep(3)
+            dump("after going live")
+            return
+        back = next((n for n in nodes if n["desc"].strip().lower() == "back"), None)
+        if back is None:
+            break
         tap(back)
         time.sleep(1)
         nodes = dump("after the back arrow")
-
-    live = next(
-        (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])),
-        None,
-    )
-    if live is None:
-        raise SystemExit("no go-live control found")
-    print(f"going live: tapping {live['text'] or live['desc']!r}", flush=True)
-    tap(live)
-    time.sleep(3)
-    dump("after going live")
+    raise SystemExit("no go-live control found")
 
 
 if __name__ == "__main__":
