@@ -107,9 +107,17 @@ impl Listener {
     pub fn builder() -> Result<Self, SrtError> {
         crate::check_compatible()?;
         let socket = Socket::new()?;
-        socket.set_int(srt_sys::SRTO_TRANSTYPE, srt_sys::SRTT_LIVE)?;
-        socket.set_bool(srt_sys::SRTO_RCVSYN, false)?;
-        socket.set_bool(srt_sys::SRTO_SNDSYN, false)?;
+        fn opt<T>(name: &'static str, result: Result<T, SrtError>) -> Result<T, SrtError> {
+            result.inspect_err(
+                |e| tracing::error!(option = name, error = %e, "SRT builder option failed"),
+            )
+        }
+        opt(
+            "SRTO_TRANSTYPE",
+            socket.set_int(srt_sys::SRTO_TRANSTYPE, srt_sys::SRTT_LIVE),
+        )?;
+        opt("SRTO_RCVSYN", socket.set_bool(srt_sys::SRTO_RCVSYN, false))?;
+        opt("SRTO_SNDSYN", socket.set_bool(srt_sys::SRTO_SNDSYN, false))?;
         Ok(Self { socket, hook: None })
     }
 
@@ -151,8 +159,11 @@ impl Listener {
     /// # Errors
     /// Propagates bind/listen failures.
     pub fn bind_addr(&self, addr: &SocketAddr, backlog: i32) -> Result<(), SrtError> {
-        self.bind_addr_deferred(addr)?;
-        self.socket.listen(backlog)
+        self.bind_addr_deferred(addr)
+            .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT bind failed"))?;
+        self.socket
+            .listen(backlog)
+            .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT listen failed"))
     }
 
     /// Build a listener from an existing socket (used by tests and by the
