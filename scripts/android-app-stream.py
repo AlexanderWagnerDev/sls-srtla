@@ -272,6 +272,22 @@ def main():
                 tap(allow)
                 time.sleep(2)
                 nodes = dump("after the permission")
+            # A last confirmation: "Start streaming?"
+            for _ in range(2):
+                start = next(
+                    (
+                        n
+                        for n in nodes
+                        if re.match(r"(?i)^start streaming$", n["text"].strip())
+                    ),
+                    None,
+                )
+                if start is None:
+                    break
+                print(f"confirming: tapping {start['text']!r}", flush=True)
+                tap(start)
+                time.sleep(3)
+                nodes = dump("after confirming")
             return
         back = next((n for n in nodes if n["desc"].strip().lower() == "back"), None)
         if back is None:
