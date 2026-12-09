@@ -60,11 +60,13 @@ server reads and writes its own schema.
 | `publishers["live"]` | `publishers["<publisher key>"]` |
 | `sls.conf` | a TOML file; `sls-srtla --sls-config sls.conf` translates the settings. Streams are not in `sls.conf` and stay an explicit API step. |
 | Panel endpoints (`/api/stream-ids`, `/api/keys`) | `/api/v1/streams`, `/api/v1/api-keys` |
-
-The existing slspanel talks to the SLS endpoints. Those are not implemented
-(D-11), so the panel stops working against this server until it is pointed at the
-new API.
 | Falls back to `/tmp/streams.db` on a database error | exits 78 |
+
+The SLS panel endpoints are not implemented (D-11). slspanel (`slspanel-docker`
+and `irl4-gwlxm-slspanel-docker`) uses `/api/v1` instead: point `SLS_API_URL` at
+this server's API port (`8080`) and set `SLS_API_KEY` to an API key with `write`
+permission (`admin` to delete streams). A panel release that still calls
+`/api/stream-ids` does not work against this server.
 
 The `/stats` difference is deliberate and documented in [`API.md`](API.md): a
 player key in a URL is a credential every encoder can see, so the statistics key is
