@@ -170,10 +170,16 @@ impl BitrateMeter {
         self.bytes += bytes as u64;
     }
 
-    /// Close the window and return the measured kbit/s when the limit is exceeded.
+    /// The window's length.
+    #[must_use]
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// Close the window once it is full and return its kbit/s.
     ///
-    /// `None` means "inside the limit" or "limit disabled".
-    pub fn exceeded(&mut self, now: Instant) -> Option<u64> {
+    /// `None` while the window is still open.
+    pub fn close(&mut self, now: Instant) -> Option<u64> {
         if now.saturating_duration_since(self.window_start) < self.window {
             return None;
         }
@@ -184,10 +190,20 @@ impl BitrateMeter {
         let kbps = ((self.bytes as f64 * 8.0) / secs / 1000.0) as u64;
         self.bytes = 0;
         self.window_start = now;
-        if self.limit_kbps == 0 || kbps <= u64::from(self.limit_kbps) {
-            return None;
-        }
         Some(kbps)
+    }
+
+    /// Whether a closed window's rate breaks the limit (never with limit 0).
+    #[must_use]
+    pub fn over_limit(&self, kbps: u64) -> bool {
+        self.limit_kbps != 0 && kbps > u64::from(self.limit_kbps)
+    }
+
+    /// Close the window and return the measured kbit/s when the limit is exceeded.
+    ///
+    /// `None` means "window still open", "inside the limit" or "limit disabled".
+    pub fn exceeded(&mut self, now: Instant) -> Option<u64> {
+        self.close(now).filter(|&kbps| self.over_limit(kbps))
     }
 }
 
@@ -269,6 +285,23 @@ mod tests {
         );
         let over = m.exceeded(t0 + Duration::from_secs(2));
         assert!(over.is_some_and(|v| v > 1000), "{over:?}");
+    }
+
+    #[test]
+    fn the_bitrate_meter_reports_every_closed_window_even_inside_the_limit() {
+        let t0 = Instant::now();
+        // 10 000 kbit/s limit; 1 second of 125 kB = 1000 kbit/s.
+        let mut m = BitrateMeter::new(10_000, Duration::from_secs(1), t0);
+        m.add(125_000);
+        assert_eq!(m.close(t0 + Duration::from_millis(500)), None);
+        let kbps = m.close(t0 + Duration::from_secs(1));
+        assert_eq!(kbps, Some(1000));
+        assert!(!m.over_limit(1000));
+        assert_eq!(
+            m.close(t0 + Duration::from_secs(2)),
+            Some(0),
+            "the next window starts empty"
+        );
     }
 
     #[test]
