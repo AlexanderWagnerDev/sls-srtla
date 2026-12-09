@@ -75,72 +75,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Moblin is built once for the simulator; every Moblin cell of the matrix
-  # installs this build.
-  moblin-build:
-    name: Build Moblin for the iOS simulator
-    # Pull requests from forks get no secrets, so the app packages cannot be
-    # fetched; they run ci.yml (including srtla_send) instead of this matrix.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # checkout, not a bare `git clone`: it works on the self-hosted runner
-      # (a direct clone there failed with exit 128), and it pins the commit.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: eerimoq/moblin
-          # renovate: datasource=git-refs depName=moblin packageName=https://github.com/eerimoq/moblin branch=main
-          ref: bd7209c5fa705889c61619f7d6a714d53cbdff5e
-          path: moblin
-      - name: Select Xcode 26.3
-        run: |
-          # The newest Xcode crashes the Swift compiler on Moblin's sources.
-          # 26.3 still has an installed iOS simulator runtime.
-          ls -d /Applications/Xcode_26*.app
-          sudo xcode-select -s /Applications/Xcode_26.3.app
-          xcodebuild -version
-          xcrun simctl list runtimes | head -5
-      - name: Build Moblin for the simulator
-        run: |
-          cd moblin
-          # Its README, step 4: the project expects a user xcconfig that is not
-          # under version control. Without it the build fails (exit 65).
-          cp User.template.xcconfig Config/User.xcconfig
-          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
-          # The pinned VRMKit does not compile with the runner's Swift:
-          # Optional.map is ambiguous with SwiftUI's Gesture.map, and
-          # defaultShaders crosses actor boundaries. Patch the resolved
-          # checkout; it fails loudly if the line is gone. SPM may leave the
-          # checkout read-only.
-          chmod -R u+w build/SourcePackages/checkouts/VRMKit
-          python3 ../scripts/patch-moblin-vrmkit.py build/SourcePackages/checkouts/VRMKit
-          # Moblin's own code needs two fixes for this toolchain: one expression
-          # exceeds the type checker's time budget, and closures need explicit
-          # self in Swift 6 mode.
-          python3 ../scripts/patch-moblin-source.py .
-          xcodebuild -project Moblin.xcodeproj -scheme Moblin \
-            -destination 'generic/platform=iOS Simulator' -configuration Debug \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO \
-            SWIFT_STRICT_CONCURRENCY=minimal SWIFT_VERSION=5 build
-      - name: Package the app
-        run: |
-          APP=moblin/build/Build/Products/Debug-iphonesimulator/Moblin.app
-          test -d "$APP" || { echo "::error::Moblin.app not found"; exit 1; }
-          tar -C "$(dirname "$APP")" -czf "$RUNNER_TEMP/moblin-app.tgz" Moblin.app
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: moblin-simulator-app
-          path: ${{ runner.temp }}/moblin-app.tgz
-          retention-days: 3
-
   interop:
     name: matrix ${{ matrix.client }} / ${{ matrix.profile }}
-    needs: moblin-build
-    # Not skipped when the Moblin build fails: the Android and srtla_send
-    # cells still report, the Moblin cells go red at the missing build.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # Pull requests from forks get no secrets, so the app packages cannot be
+    # fetched; they run ci.yml (including srtla_send) instead of this matrix.
+    # Every cell starts at once: each Moblin cell builds Moblin itself, so the
+    # Linux cells wait for no macOS build.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -349,11 +290,49 @@ jobs:
           script: bash scripts/android-interop.sh target/release/sls-srtla "${{ steps.stage.outputs.file }}" "${{ steps.stage.outputs.kind }}" "$ARTIFACT_DIR"
 
       # --- Moblin -------------------------------------------------------
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # Built in the cell for the simulator, from the pinned commit.
+      # checkout, not a bare `git clone`: it works on the self-hosted runner
+      # (a direct clone there failed with exit 128), and it pins the commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: matrix.client == 'moblin'
         with:
-          name: moblin-simulator-app
-          path: ${{ runner.temp }}
+          repository: eerimoq/moblin
+          # renovate: datasource=git-refs depName=moblin packageName=https://github.com/eerimoq/moblin branch=main
+          ref: bd7209c5fa705889c61619f7d6a714d53cbdff5e
+          path: moblin
+      - name: Select Xcode 26.3
+        if: matrix.client == 'moblin'
+        run: |
+          # The newest Xcode crashes the Swift compiler on Moblin's sources.
+          # 26.3 still has an installed iOS simulator runtime.
+          ls -d /Applications/Xcode_26*.app
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
+          xcrun simctl list runtimes | head -5
+      - name: Build Moblin for the simulator
+        if: matrix.client == 'moblin'
+        run: |
+          cd moblin
+          # Its README, step 4: the project expects a user xcconfig that is not
+          # under version control. Without it the build fails (exit 65).
+          cp User.template.xcconfig Config/User.xcconfig
+          xcodebuild -resolvePackageDependencies -project Moblin.xcodeproj -scheme Moblin -derivedDataPath build
+          # The pinned VRMKit does not compile with the runner's Swift:
+          # Optional.map is ambiguous with SwiftUI's Gesture.map, and
+          # defaultShaders crosses actor boundaries. Patch the resolved
+          # checkout; it fails loudly if the line is gone. SPM may leave the
+          # checkout read-only.
+          chmod -R u+w build/SourcePackages/checkouts/VRMKit
+          python3 ../scripts/patch-moblin-vrmkit.py build/SourcePackages/checkouts/VRMKit
+          # Moblin's own code needs two fixes for this toolchain: one expression
+          # exceeds the type checker's time budget, and closures need explicit
+          # self in Swift 6 mode.
+          python3 ../scripts/patch-moblin-source.py .
+          xcodebuild -project Moblin.xcodeproj -scheme Moblin \
+            -destination 'generic/platform=iOS Simulator' -configuration Debug \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES SWIFT_EMIT_LOC_STRINGS=NO \
+            SWIFT_STRICT_CONCURRENCY=minimal SWIFT_VERSION=5 build
       # Moblin's MPEG-TS writer starts only once it has both an audio and a
       # video format (MpegTsWriter.canWriteFor). The runner has no audio input,
       # so without one Moblin connects and sends nothing. BlackHole is a
@@ -375,9 +354,8 @@ jobs:
       - name: Install Moblin on a simulator
         if: matrix.client == 'moblin'
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.3.app
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/moblin-app.tgz"
-          APP="$RUNNER_TEMP/Moblin.app"
+          APP=moblin/build/Build/Products/Debug-iphonesimulator/Moblin.app
+          test -d "$APP" || { echo "::error::Moblin.app not found"; exit 1; }
           BUNDLE=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
           UDID=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone[^(]*\([0-9A-F-]{36}\)' | grep -oE '[0-9A-F-]{36}')
           if [ -z "$UDID" ]; then
@@ -487,7 +465,7 @@ jobs:
       - name: Build the current main
         run: |
           # Same toolchain, flags and workarounds as the pinned build in
-          # moblin-build. Patches whose text upstream has since changed are
+          # the matrix's Moblin cells. Patches whose text upstream has since changed are
           # skipped; the build then shows whether anything is still broken.
           sudo xcode-select -s /Applications/Xcode_26.3.app
           cd moblin

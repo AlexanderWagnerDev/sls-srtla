@@ -44,7 +44,10 @@ dedicated hardware is not done.
   `bitrate limit exceeded` and the worker's own record of the removal
   (`why=Evicted`) are both required. Fork pull requests skip this workflow
   (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
-  test (`srtla_send` publishes, a player receives). Verified
+  test (`srtla_send` publishes, a player receives). All cells start at
+  once: each Moblin cell builds the pinned Moblin itself, so no cell waits
+  for a separate build job. A `live` cell waits up to three bitrate
+  windows (5 s each) for the server's first measurement. Verified
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
