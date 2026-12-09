@@ -2,16 +2,34 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# Interop matrix, client "srtla_send": irlserver/srtla_send with two uplinks,
-# fed by a paced SRT encoder at the profile's bitrate and latency.
+# Interop matrix and soak test, client "srtla_send": irlserver/srtla_send with
+# two uplinks, fed by a paced SRT encoder at the profile's bitrate and latency.
 #
 # srtla_send produces no media itself: it accepts one SRT connection locally and
 # spreads it over several uplinks. The encoder in front of it is
 # crates/server/examples/paced_caller.rs.
 #
 # Usage: matrix-srtla-send.sh <srtla_send> <server> <paced_caller> [artifact-dir]
-# Profile: PROFILE_LATENCY_MS, PROFILE_BITRATE_KBPS, PROFILE_LIMIT_KBPS,
-#          PROFILE_EXPECT (see interop-server.sh).
+#
+# Profile (see interop-server.sh): PROFILE_LATENCY_MS, PROFILE_BITRATE_KBPS,
+# PROFILE_LIMIT_KBPS, PROFILE_EXPECT.
+#
+# Run shape, all optional:
+#   DURATION_S        how long the encoder streams (default 25).
+#   FLAP_DOWN_S       > 0: uplinks drop out in turn for this long, then come
+#                     back. Never both at once, so the stream must stay live.
+#                     Longer than the server's 10 s link timeout, the server
+#                     must remove the link and accept it again when it returns.
+#   FLAP_UP_S         time between two drop-outs (default FLAP_DOWN_S).
+#   SAMPLE_S          health sample interval (default 5).
+#   MAX_RSS_GROWTH_PCT  > 0: fail when the server's RSS grows more than this
+#                     between the end of the warm-up (first 10 %) and the end.
+#
+# For PROFILE_EXPECT=live the whole run is checked, not only its start: every
+# sample must show the stream live, the server alive, and the encoder must run
+# until its time is up. Samples go to samples.csv in the artifacts.
+#
+# Drop-outs use iptables on the loopback interface (Linux, root or sudo -n).
 set -uo pipefail
 SENDER=${1:?srtla_send binary}
 SERVER=${2:?server binary}
@@ -19,24 +37,49 @@ CALLER=${3:?paced_caller binary}
 ARTIFACTS=${4:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
+DURATION=${DURATION_S:-25}
+FLAP_DOWN=${FLAP_DOWN_S:-0}
+FLAP_UP=${FLAP_UP_S:-$FLAP_DOWN}
+SAMPLE=${SAMPLE_S:-5}
+RSS_LIMIT=${MAX_RSS_GROWTH_PCT:-0}
+BITRATE=${PROFILE_BITRATE_KBPS:-2500}
+LATENCY=${PROFILE_LATENCY_MS:-500}
+EXPECT=${PROFILE_EXPECT:-live}
+SUDO=
+[ "$(id -u)" = 0 ] || SUDO="sudo -n"
 PIDS=()
+RULES=()
+
+unblock_all() {
+  for r in "${RULES[@]:-}"; do
+    [ -n "$r" ] || continue
+    # shellcheck disable=SC2086
+    $SUDO iptables -D OUTPUT $r 2>/dev/null
+  done
+  RULES=()
+}
 finish() {
-  for p in "${PIDS[@]:-}"; do kill -9 "$p" 2>/dev/null; done
+  for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null; done
+  unblock_all
   bash "$ROOT/scripts/interop-server.sh" stop "$WORK"
   if [ -n "$ARTIFACTS" ]; then
     mkdir -p "$ARTIFACTS"
-    cp "$WORK"/*.log "$WORK/config.toml" "$ARTIFACTS/" 2>/dev/null
+    cp "$WORK"/*.log "$WORK"/*.csv "$WORK/config.toml" "$ARTIFACTS/" 2>/dev/null
   fi
   rm -rf "$WORK"
 }
 trap finish EXIT
 
-BITRATE=${PROFILE_BITRATE_KBPS:-2500}
-LATENCY=${PROFILE_LATENCY_MS:-500}
-
 bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 # shellcheck disable=SC1091
 . "$WORK/env"
+
+metric() { curl -fsS "http://127.0.0.1:$API/metrics" 2>/dev/null | awk -v m="$1" '$1==m{print $2; exit}'; }
+state() {
+  curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" 2>/dev/null |
+    sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' | head -1
+}
+rss_kb() { ps -o rss= -p "$PID" 2>/dev/null | tr -d ' '; }
 
 LOCAL=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 # Two loopback source addresses make two links. macOS only has 127.0.0.1 unless
@@ -64,14 +107,127 @@ if ! grep -q 'connection established' "$WORK/sender.log"; then
   exit 1
 fi
 
-echo "== encoder: ${BITRATE} kbit/s, latency ${LATENCY} ms"
-"$CALLER" "$LOCAL" "$KEY" "$BITRATE" "$LATENCY" 25 > "$WORK/encoder.log" 2>&1 &
-PIDS+=($!)
+if [ "$FLAP_DOWN" -gt 0 ]; then
+  if [ "${#UPLINKS[@]}" -lt 2 ]; then
+    echo "::error::link drop-outs need two uplinks"
+    exit 1
+  fi
+  if ! $SUDO iptables -L OUTPUT -n >/dev/null 2>&1; then
+    echo "::error::link drop-outs need iptables (root or sudo -n)"
+    exit 1
+  fi
+fi
+
+echo "== encoder: ${BITRATE} kbit/s, latency ${LATENCY} ms, ${DURATION} s"
+"$CALLER" "$LOCAL" "$KEY" "$BITRATE" "$LATENCY" "$DURATION" > "$WORK/encoder.log" 2>&1 &
+ENCODER=$!
+PIDS+=("$ENCODER")
 
 bash "$ROOT/scripts/interop-server.sh" assert "$WORK" 40
 rc=$?
+if [ "$rc" -ne 0 ] || [ "$EXPECT" != live ]; then
+  cat "$WORK/encoder.log"
+  exit $rc
+fi
+
+# The publisher is live. Watch it for the rest of the run.
+echo "time_s,state,rss_kb,srtla_links,links_added,links_removed,down" > "$WORK/samples.csv"
+START=$(date +%s)
+NEXT_SAMPLE=$START
+NEXT_FLAP=$((START + FLAP_UP))
+DOWN_IP=
+FLAP_I=0
+FLAPS=0
+NOT_LIVE=0
+SAMPLES=0
+while kill -0 "$ENCODER" 2>/dev/null; do
+  now=$(date +%s)
+  if [ "$FLAP_DOWN" -gt 0 ] && [ "$now" -ge "$NEXT_FLAP" ]; then
+    if [ -z "$DOWN_IP" ]; then
+      DOWN_IP=${UPLINKS[$((FLAP_I % ${#UPLINKS[@]}))]}
+      FLAP_I=$((FLAP_I + 1))
+      # Both directions of that uplink's traffic to and from the SRTLA port.
+      RULES=("-o lo -p udp -s $DOWN_IP --dport $SRTLA -j DROP" "-o lo -p udp -d $DOWN_IP --sport $SRTLA -j DROP")
+      for r in "${RULES[@]}"; do
+        # shellcheck disable=SC2086
+        $SUDO iptables -I OUTPUT $r
+      done
+      echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
+      NEXT_FLAP=$((now + FLAP_DOWN))
+    else
+      unblock_all
+      echo "$(date -u +%T) uplink $DOWN_IP up" | tee -a "$WORK/flap.log"
+      DOWN_IP=
+      FLAPS=$((FLAPS + 1))
+      NEXT_FLAP=$((now + FLAP_UP))
+    fi
+  fi
+  if [ "$now" -ge "$NEXT_SAMPLE" ]; then
+    s=$(state)
+    SAMPLES=$((SAMPLES + 1))
+    if [ "$s" != live ]; then
+      NOT_LIVE=$((NOT_LIVE + 1))
+      echo "$(date -u +%T) stream state '${s:-unreachable}'"
+    fi
+    if ! kill -0 "$PID" 2>/dev/null; then
+      echo "::error::the server exited during the run"
+      tail -40 "$WORK/server.log"
+      exit 1
+    fi
+    echo "$((now - START)),${s:-none},$(rss_kb),$(metric srtla_links),$(metric srtla_links_added_total),$(metric srtla_links_removed_total),${DOWN_IP:-}" >> "$WORK/samples.csv"
+    NEXT_SAMPLE=$((now + SAMPLE))
+  fi
+  sleep 1
+done
+unblock_all
+
 echo "--- encoder ---"
 cat "$WORK/encoder.log"
 echo "--- srtla_send (tail) ---"
 tail -10 "$WORK/sender.log"
-exit $rc
+echo "--- samples (first and last) ---"
+head -3 "$WORK/samples.csv"
+tail -2 "$WORK/samples.csv"
+
+fail=0
+if ! grep -q '(time ran out)' "$WORK/encoder.log"; then
+  echo "::error::the encoder's connection ended before its time was up"
+  fail=1
+fi
+if [ "$NOT_LIVE" -gt 0 ]; then
+  echo "::error::the stream was not live in $NOT_LIVE of $SAMPLES samples"
+  fail=1
+fi
+if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+  echo "::error::the publisher exceeded the limit in a profile that must stay under it"
+  fail=1
+fi
+if [ "$FLAP_DOWN" -gt 0 ]; then
+  added=$(metric srtla_links_added_total)
+  removed=$(metric srtla_links_removed_total)
+  echo "drop-outs: $FLAPS, links added $added, removed $removed"
+  if [ "$FLAPS" -lt 1 ]; then
+    echo "::error::the run was too short for a single drop-out"
+    fail=1
+  elif [ "${removed:-0}" -lt 1 ] || [ "${added:-0}" -le "${#UPLINKS[@]}" ]; then
+    echo "::error::the server did not drop a silent link and take it back when it returned"
+    fail=1
+  fi
+fi
+if [ "$RSS_LIMIT" -gt 0 ]; then
+  rows=$(($(wc -l < "$WORK/samples.csv") - 1))
+  base=$(awk -F, -v n="$((rows / 10 + 1))" 'NR==n+1{print $3}' "$WORK/samples.csv")
+  last=$(awk -F, 'END{print $3}' "$WORK/samples.csv")
+  if [ -n "$base" ] && [ -n "$last" ] && [ "$base" -gt 0 ]; then
+    growth=$(( (last - base) * 100 / base ))
+    echo "server RSS: ${base} kB after warm-up, ${last} kB at the end (${growth} %)"
+    if [ "$growth" -gt "$RSS_LIMIT" ]; then
+      echo "::error::server RSS grew ${growth} %, more than ${RSS_LIMIT} %"
+      fail=1
+    fi
+  fi
+fi
+if [ "$fail" -eq 0 ]; then
+  echo "ok: live for ${DURATION} s in $SAMPLES samples, $FLAPS drop-outs survived"
+fi
+exit $fail

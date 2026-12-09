@@ -34,7 +34,7 @@ dedicated hardware is not done.
   SRT retransmits.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test and the conformance probe run in CI.
-- Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
+- Interop matrix (`.github/workflows/app-interop.yml`, job `interop`): the
   clients `srtla_send`, IRLwhatever, IRL Pro and Moblin, each with the
   profiles `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
@@ -43,6 +43,16 @@ dedicated hardware is not done.
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
+- `srtla_send` also runs the matrix profile `link-flap`: its two uplinks drop
+  out in turn for 15 s (iptables on loopback) and come back. The stream must
+  be live in every sample, the server must remove the silent link (10 s link
+  timeout) and accept it again. Verified locally: 2 drop-outs in 75 s, live in
+  24 of 24 samples, links added 4, removed 2, RSS flat.
+- Soak test (`.github/workflows/soak.yml`, manual only): 1 to 5 hours of
+  `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
+  every 30 s; red on any non-live sample, an early disconnect or RSS growth
+  above the given percentage. Runnable once the file is on `main`
+  (`workflow_dispatch` needs it there).
 
 ## Open work
 
@@ -51,7 +61,7 @@ dedicated hardware is not done.
 | D-1 | Reordering measurement | decides whether an SRT patch is needed |
 | D-2 | Loopback CPU share at 500 SRTLA groups | scaling evidence |
 | D-4 | NOALBS end to end with the real binary | proves the SLS stats route against the real consumer |
-| D-5 | 168 h soak | long-term stability |
+| D-5 | 168 h soak | long-term stability; the manual soak workflow covers up to 5 h per run |
 | D-8 | Throughput on dedicated hardware with `tc netem` | the numbers so far are from a shared VM |
 | D-9 | TSan run | needs a nightly libsrt build |
 | D-10 | `srtla-cluster` control API | a later phase |
