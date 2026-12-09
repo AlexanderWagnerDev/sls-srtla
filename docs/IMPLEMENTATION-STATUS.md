@@ -75,7 +75,9 @@ dedicated hardware is not done.
   packages; `scripts/stage-android-app.py` takes any `.apk`/`.xapk` name:
   a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
   the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
-  directory URL's listing), Xcode 26.3 (held back: the newest Xcode crashes the Swift
+  directory URL's listing; a host that shows no listing gets the plain names
+  and then the exact file names in the matrix's `package_known`, newest
+  first), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 
 ## Open work
