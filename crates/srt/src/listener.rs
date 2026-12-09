@@ -280,12 +280,9 @@ unsafe extern "C" fn trampoline(
 
 /// Copy a `sockaddr` from libsrt into `AddrStorage` without knowing its family.
 fn copy_sockaddr(header: &srt_sys::sockaddr, out: &mut AddrStorage) -> bool {
-    const AF_INET: u16 = 2;
-    const AF_INET6: u16 = 10;
-    let len = match header.sa_family {
-        AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
-        AF_INET6 => std::mem::size_of::<libc::sockaddr_in6>(),
-        _ => return false,
+    // SAFETY: header is the peer address libsrt passed to the hook.
+    let Some(len) = (unsafe { crate::addr::sockaddr_len(header) }) else {
+        return false;
     };
     // SAFETY: header points to at least `len` bytes for the family we matched,
     // and out is 28 bytes with align 16.

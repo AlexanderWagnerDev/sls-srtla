@@ -31,3 +31,4 @@ rustc-ice-*.txt
 crates/srtla/fuzz/target
 crates/srtla/fuzz/artifacts
 crates/srtla/fuzz/coverage
+__pycache__/

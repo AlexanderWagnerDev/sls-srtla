@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# Soak test: hours of streaming through srtla_send into the server, started by
+# hand only. Each scenario runs as its own matrix cell.
+#
+# - steady        2.5 Mbit/s, 500 ms, two uplinks, nothing disturbed.
+# - high-bitrate  8 Mbit/s, 2000 ms.
+# - link-flap     2.5 Mbit/s; every 45 s one uplink drops out for 15 s (longer
+#                 than the server's 10 s link timeout), alternating, so the
+#                 server must drop the silent link and take it back each time.
+#
+# A cell is red when, at any 30 s sample, the stream is not live or the server
+# is gone; when the encoder's connection ends before its time; when the server
+# disconnects it for its bitrate; when a drop-out is not followed by the link
+# coming back; or when the server's RSS grows by more than the allowed
+# percentage after the warm-up (first 10 % of the run). samples.csv in the
+# artifact has the whole time series (state, RSS, SRTLA links).
+name: Soak test (srtla_send, several hours)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Hours each scenario streams (hosted jobs end at 6 h)
+        type: choice
+        options: ["1", "2", "3", "4", "5"]
+        default: "2"
+      max_rss_growth_pct:
+        description: Fail when server RSS grows more than this (%) after warm-up
+        type: string
+        default: "50"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: soak ${{ matrix.scenario }} (${{ inputs.hours }} h)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: steady
+            latency: 500
+            bitrate: 2500
+            flap_down: 0
+            flap_up: 0
+          - scenario: high-bitrate
+            latency: 2000
+            bitrate: 8000
+            flap_down: 0
+            flap_up: 0
+          - scenario: link-flap
+            latency: 500
+            bitrate: 2500
+            flap_down: 15
+            flap_up: 45
+    env:
+      PROFILE_LATENCY_MS: ${{ matrix.latency }}
+      PROFILE_BITRATE_KBPS: ${{ matrix.bitrate }}
+      PROFILE_LIMIT_KBPS: 20000
+      PROFILE_EXPECT: live
+      FLAP_DOWN_S: ${{ matrix.flap_down }}
+      FLAP_UP_S: ${{ matrix.flap_up }}
+      SAMPLE_S: 30
+      HOURS: ${{ inputs.hours }}
+      MAX_RSS_GROWTH_PCT: ${{ inputs.max_rss_growth_pct }}
+      ARTIFACT_DIR: artifacts/soak-${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install native dependencies
+        run: |
+          # Install only what is missing (see interop-matrix.yml).
+          need=()
+          command -v cmake >/dev/null || need+=(cmake)
+          command -v ninja >/dev/null || need+=(ninja-build)
+          pkg-config --exists openssl 2>/dev/null || need+=(libssl-dev)
+          if [ "${#need[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${need[@]}"
+          fi
+      - name: Build the server and the encoder
+        run: cargo build --release --bin sls-srtla --example paced_caller
+      - name: Build srtla_send
+        env:
+          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
+          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
+        run: |
+          git init -q "$RUNNER_TEMP/srtla_send"
+          git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
+          git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
+          git -C "$RUNNER_TEMP/srtla_send" log --oneline -1
+          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
+      - name: Stream for ${{ inputs.hours }} h
+        run: |
+          case "$MAX_RSS_GROWTH_PCT" in
+            ''|*[!0-9]*) echo "::error::max_rss_growth_pct must be a whole number"; exit 2 ;;
+          esac
+          export DURATION_S=$((HOURS * 3600))
+          bash scripts/matrix-srtla-send.sh \
+            "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
+            target/release/sls-srtla \
+            target/release/examples/paced_caller \
+            "$ARTIFACT_DIR"
+      - name: Report
+        if: always()
+        run: |
+          csv="$ARTIFACT_DIR/samples.csv"
+          {
+            echo "### soak ${{ matrix.scenario }}, ${HOURS} h"
+            echo ""
+            echo "| latency | bitrate | drop-outs | result |"
+            echo "|---|---|---|---|"
+            # steady and high-bitrate have no flap.log; grep's non-zero exit
+            # must not end the report under bash -e.
+            flaps=$(grep -c ' up$' "$ARTIFACT_DIR/flap.log" 2>/dev/null || true)
+            echo "| ${PROFILE_LATENCY_MS} ms | ${PROFILE_BITRATE_KBPS} kbit/s | ${flaps:-0} | **${{ job.status }}** |"
+            if [ -f "$csv" ]; then
+              echo ""
+              awk -F, 'NR>1{n++; if($2!="live")bad++; if(min==""||$3<min)min=$3; if($3>max)max=$3; last=$3; la=$5; lr=$6}
+                END{printf "- %d samples, %d not live\n- server RSS: min %d kB, max %d kB, last %d kB\n- SRTLA links added %s, removed %s\n", n, bad, min, max, last, la, lr}' "$csv"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: soak-${{ matrix.scenario }}
+          path: ${{ env.ARTIFACT_DIR }}
+          if-no-files-found: ignore

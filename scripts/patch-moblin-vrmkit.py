@@ -48,15 +48,20 @@ def replace(path, pairs):
     return hits
 
 
-def main(root: str) -> int:
+def main(root: str, skip_missing: bool = False) -> int:
     scene = os.path.join(root, "Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift")
     if not os.path.exists(scene):
-        print(f"{scene}: not found", file=sys.stderr)
-        return 1
-    if not replace(scene, [(old, SKELETON_NEW) for old in SKELETON_OLD]):
+        if not skip_missing:
+            print(f"{scene}: not found", file=sys.stderr)
+            return 1
+        print(f"{scene}: not found, Optional.map patch skipped")
+    elif replace(scene, [(old, SKELETON_NEW) for old in SKELETON_OLD]):
+        print(f"{scene}: Optional.map disambiguated")
+    elif skip_missing:
+        print(f"{scene}: Optional.map patch no longer applies, skipped")
+    else:
         print(f"{scene}: the expected line is gone; update the patch", file=sys.stderr)
         return 1
-    print(f"{scene}: Optional.map disambiguated")
 
     shaders = 0
     for dirpath, _, files in os.walk(os.path.join(root, "Sources/VRMRealityKit")):
@@ -70,4 +75,10 @@ def main(root: str) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    args = sys.argv[1:]
+    skip = "--skip-missing" in args
+    args = [a for a in args if a != "--skip-missing"]
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main(args[0], skip))

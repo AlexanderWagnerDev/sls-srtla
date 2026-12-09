@@ -357,6 +357,8 @@ impl Default for SRT_MSGCTRL {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct sockaddr {
+    /// Not portable: on macOS and the BSDs these two bytes are `sa_len` and
+    /// `sa_family`. Read the family through `libc::sockaddr` instead.
     pub sa_family: u16,
     pub sa_data: [u8; 14],
 }

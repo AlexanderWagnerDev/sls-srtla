@@ -477,9 +477,13 @@ impl Worker {
         let Some(conn) = self.publishers.get_mut(&stream_id) else {
             return;
         };
-        let Some(kbps) = conn.meter.exceeded(now) else {
+        let Some(kbps) = conn.meter.close(now) else {
             return;
         };
+        conn.session.bitrate.record(kbps, conn.meter.window(), now);
+        if !conn.meter.over_limit(kbps) {
+            return;
+        }
         tracing::warn!(
             stream = stream_id,
             kbps,
@@ -745,6 +749,7 @@ mod tests {
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         let counters = Arc::new(StreamCounters::default());
         handle.send(Command::AddPublisher {

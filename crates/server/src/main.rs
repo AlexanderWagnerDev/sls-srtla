@@ -374,6 +374,19 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
+    srt::install_log_bridge(libsrt_log_level(
+        tracing::level_filters::LevelFilter::current(),
+    ));
+}
+
+/// Level libsrt logs at. Its notes are per-packet chatter, so at the default
+/// `info` only warnings and errors are forwarded; `debug` opens it up.
+fn libsrt_log_level(max: tracing::level_filters::LevelFilter) -> tracing::Level {
+    if max >= tracing::level_filters::LevelFilter::DEBUG {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::WARN
+    }
 }
 
 /// What a signal asked for.
@@ -450,4 +463,22 @@ async fn serve_api(
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::libsrt_log_level;
+    use tracing::level_filters::LevelFilter;
+
+    #[test]
+    fn libsrt_logs_warnings_at_default_info() {
+        assert_eq!(libsrt_log_level(LevelFilter::INFO), tracing::Level::WARN);
+        assert_eq!(libsrt_log_level(LevelFilter::WARN), tracing::Level::WARN);
+    }
+
+    #[test]
+    fn libsrt_logs_debug_when_tracing_is_debug() {
+        assert_eq!(libsrt_log_level(LevelFilter::DEBUG), tracing::Level::DEBUG);
+        assert_eq!(libsrt_log_level(LevelFilter::TRACE), tracing::Level::DEBUG);
+    }
 }

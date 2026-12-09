@@ -7,7 +7,11 @@ Every patch is a literal replacement: the Moblin commit is pinned, so the text
 is stable. A patch that no longer matches fails the job instead of being
 skipped silently.
 
-Usage: patch-moblin-source.py <Moblin checkout>
+Usage: patch-moblin-source.py [--skip-missing] <Moblin checkout>
+
+--skip-missing is for Moblin's moving main branch: a patch whose text is gone
+(upstream fixed or rewrote that code) is reported and skipped. The build that
+follows decides whether anything is still broken.
 """
 
 import os
@@ -15,6 +19,7 @@ import sys
 
 SCENE_EDITOR = "Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.swift"
 WEBSOCKET = "Moblin/Various/Network/WebSocketClient.swift"
+AUDIO_UNIT = "Moblin/Media/HaishinKit/Media/Audio/AudioUnit.swift"
 
 PATCHES = [
     # The type checker cannot handle the chained expression in reasonable time.
@@ -60,6 +65,70 @@ PATCHES = [
         "                pongReceived = true",
         "                self.pongReceived = true",
     ),
+    # Test build only: the simulator has no camera, so with the default "Back"
+    # scene Moblin connects but sends no media. Camera "None" is a buffered
+    # source; Moblin's frame timer then encodes black frames, so real video
+    # flows. Only the image source changes, not the streaming code under test.
+    (
+        "Moblin/Various/Settings/Settings.swift",
+        """    #else
+    var scene = SettingsScene(name: String(localized: "Back"))
+    scene.videoSource.cameraPosition = defaultBackCameraPosition""",
+        """    #else
+    #if targetEnvironment(simulator)
+    let simulatorScene = SettingsScene(name: String(localized: "Back"))
+    simulatorScene.videoSource.cameraPosition = .none
+    database.scenes.append(simulatorScene)
+    return
+    #endif
+    var scene = SettingsScene(name: String(localized: "Back"))
+    scene.videoSource.cameraPosition = defaultBackCameraPosition""",
+    ),
+    # Test build only: the simulator's microphone delivers no samples on the
+    # runner, so Moblin never learns an audio format and its MPEG-TS writer
+    # (which needs audio and video) sends nothing. Moblin already outputs
+    # silence while the microphone is interrupted, but only after a first real
+    # sample. In the simulator, seed that path with one silent 48 kHz buffer
+    # and start its timer; real microphone samples, if any, still take over.
+    (
+        AUDIO_UNIT,
+        """    func startRunning() {
+        session.startRunning()
+        processorPipelineQueue.async {
+            self.isOutputtingSilence = false
+        }
+    }""",
+        """    func startRunning() {
+        session.startRunning()
+        processorPipelineQueue.async {
+            self.isOutputtingSilence = false
+            #if targetEnvironment(simulator)
+            self.startSimulatorSilence()
+            #endif
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    private func startSimulatorSilence() {
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000,
+                                         channels: 1, interleaved: true),
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)
+        else {
+            return
+        }
+        buffer.frameLength = 1024
+        let start = currentPresentationTimeStamp()
+        guard let sampleBuffer = buffer.makeSampleBuffer(start) else {
+            return
+        }
+        latestBuiltinSampleBuffer = sampleBuffer
+        latestBuiltinPresentationTimeStamp = start
+        silenceTimer.startPeriodic(interval: 0.1, initial: 0) { [weak self] in
+            self?.outputSilenceWhileInterrupted()
+        }
+    }
+    #endif""",
+    ),
     # Swift 6 sees Double and CGFloat in one min/max expression.
     (
         "Moblin/VideoEffects/ShapeEffect.swift",
@@ -69,12 +138,20 @@ PATCHES = [
 ]
 
 
-def main(root: str) -> int:
+def main(root: str, skip_missing: bool = False) -> int:
     for rel, old, new in PATCHES:
         path = os.path.join(root, rel)
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        text = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        if skip_missing and new in text:
+            print(f"{path}: already fixed upstream, skipped")
+            continue
         if old not in text:
+            if skip_missing:
+                print(f"{path}: patch no longer applies, skipped")
+                continue
             print(f"{path}: the expected text is gone; update the patch", file=sys.stderr)
             return 1
         with open(path, "w", encoding="utf-8") as f:
@@ -84,4 +161,10 @@ def main(root: str) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    args = sys.argv[1:]
+    skip = "--skip-missing" in args
+    args = [a for a in args if a != "--skip-missing"]
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main(args[0], skip))

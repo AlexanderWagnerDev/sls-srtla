@@ -224,7 +224,9 @@ impl Ingest {
     ) -> Result<Self, srt::SrtError> {
         let mut listener = Listener::builder()?;
         opts.apply_listener(listener.socket())?;
-        listener.bind_addr_deferred(&addr)?;
+        listener
+            .bind_addr_deferred(&addr)
+            .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT bind failed"))?;
 
         // One slot per handshake, in order: libsrt may run two hooks before either
         // accept returns, and a single slot would hand one publisher the other's
@@ -313,6 +315,7 @@ pub fn publisher_session(
         bytes_received: AtomicU64::new(0),
         packets_received: AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
+        bitrate: crate::stats::BitrateWindow::default(),
     })
 }
 

@@ -353,3 +353,50 @@ fn the_registry_tracks_uptime_and_state() {
     );
     h.server.shutdown();
 }
+
+/// Before: the counters map was created empty and never filled, so the API
+/// and `/metrics` never saw what the worker counted and `bitrate_kbps` was
+/// always null.
+#[test]
+fn a_publishers_bytes_reach_the_shared_stream_counters() {
+    let h = harness();
+    let (publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    let shared = h.server.shared();
+    let stream_id = shared.registry.all().into_iter().next().unwrap().stream_id;
+
+    let mut payload = vec![0u8; 1316];
+    payload[0] = 0x47;
+    let mut sent = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && sent < 100 {
+        match publisher.send(&payload) {
+            Ok(_) => sent += 1,
+            Err(e) if e.is(srt::ffi::SRT_EASYNCSND) => {}
+            Err(e) => panic!("publisher send failed: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            shared
+                .counters
+                .get(stream_id)
+                .is_some_and(|c| c.bytes() >= 50 * 1316)
+        }),
+        "the stream counters the API reads never saw the publisher's bytes"
+    );
+    let metrics = server::metrics::render(&shared);
+    let line = format!("srt_stream_bytes_received_total{{stream=\"{stream_id}\"}}");
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with(&line) && !l.ends_with(" 0")),
+        "/metrics has no byte count for the stream"
+    );
+    drop(publisher);
+    h.server.shutdown();
+}

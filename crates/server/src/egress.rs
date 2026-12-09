@@ -208,7 +208,9 @@ impl Egress {
         // options; libsrt refuses to change them after the handshake, so the
         // listener must carry the player policy, not the worker.
         opts.apply_player(opts.latency_ms)(listener.socket())?;
-        listener.bind_addr_deferred(&addr)?;
+        listener
+            .bind_addr_deferred(&addr)
+            .inspect_err(|e| tracing::error!(%addr, error = %e, "egress bind failed"))?;
         // A queue, not a single slot: libsrt may run two hooks before either
         // accept returns, and a slot would then hand out the wrong player.
         let last = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
