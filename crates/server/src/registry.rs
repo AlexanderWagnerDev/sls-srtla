@@ -56,6 +56,8 @@ pub struct PublisherSession {
     pub packets_received: AtomicU64,
     /// Requests a kick; the worker closes the socket at the next epoll round.
     pub kick: std::sync::atomic::AtomicBool,
+    /// This publisher's last closed bitrate window.
+    pub bitrate: crate::stats::BitrateWindow,
 }
 
 impl PublisherSession {
@@ -494,6 +496,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(e.state(), StreamState::Live);
@@ -520,6 +523,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(
@@ -545,6 +549,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(
@@ -567,6 +572,7 @@ mod tests {
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 kick: std::sync::atomic::AtomicBool::new(false),
+                bitrate: crate::stats::BitrateWindow::default(),
             })
         };
         let first = make();
@@ -638,6 +644,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, s);
         r.clear_publisher(&e);
@@ -660,6 +667,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, Arc::clone(&s));
         let p = r
@@ -684,6 +692,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(r.live_count(), 1);

@@ -74,14 +74,31 @@ bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 # shellcheck disable=SC1091
 . "$WORK/env"
 
-# A counter from /metrics; 0 while it is missing or the API does not answer.
+# A counter from /metrics; empty when it is missing or the API does not
+# answer, so a failed read is never taken for a real 0.
 metric() {
-  local v
-  v=$(curl -fsS --max-time 5 "http://127.0.0.1:$API/metrics" 2>/dev/null | awk -v m="$1" '$1==m{print $2; exit}')
-  echo "${v:-0}"
+  curl -fsS --max-time 5 "http://127.0.0.1:$API/metrics" 2>/dev/null | awk -v m="$1" '$1==m{print $2; exit}'
+}
+# A counter the verdict depends on: retried, and the run fails when it
+# cannot be read.
+need_metric() {
+  local v _
+  for _ in 1 2 3; do
+    v=$(metric "$1")
+    if [ -n "$v" ]; then
+      echo "$v"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+metric_failed() {
+  echo "::error::/metrics did not answer with $1; the drop-out cannot be judged"
+  exit 1
 }
 state() {
-  curl -fsS "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" 2>/dev/null |
+  curl -fsS --max-time 5 "http://127.0.0.1:$API/api/v1/streams" -H "authorization: Bearer $ADMIN" 2>/dev/null |
     sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' | head -1
 }
 rss_kb() { ps -o rss= -p "$PID" 2>/dev/null | tr -d ' '; }
@@ -158,7 +175,11 @@ UNCHECKED=0
 while kill -0 "$ENCODER" 2>/dev/null; do
   now=$(date +%s)
   if [ "$FLAP_DOWN" -gt 0 ] && [ "$now" -ge "$NEXT_FLAP" ]; then
-    if [ -z "$DOWN_IP" ]; then
+    # A drop-out starts only when its removal and the return can still be
+    # judged before the encoder ends: down, back up and 10 s to re-register.
+    if [ -z "$DOWN_IP" ] && [ $((now + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]; then
+      NEXT_FLAP=$ENCODER_END
+    elif [ -z "$DOWN_IP" ]; then
       DOWN_IP=${UPLINKS[$((FLAP_I % ${#UPLINKS[@]}))]}
       FLAP_I=$((FLAP_I + 1))
       # Both directions of that uplink's traffic to and from the SRTLA port.
@@ -168,10 +189,11 @@ while kill -0 "$ENCODER" 2>/dev/null; do
         $SUDO iptables -I OUTPUT $r
       done
       echo "$(date -u +%T) uplink $DOWN_IP down" | tee -a "$WORK/flap.log"
-      REMOVED_BEFORE=$(metric srtla_links_removed_total)
+      REMOVED_BEFORE=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
       NEXT_FLAP=$((now + FLAP_DOWN))
     else
-      if [ "$(metric srtla_links_removed_total)" -gt "${REMOVED_BEFORE:-0}" ]; then
+      removed_now=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
+      if [ "$removed_now" -gt "$REMOVED_BEFORE" ]; then
         DROPPED=$((DROPPED + 1))
       else
         echo "$(date -u +%T) uplink $DOWN_IP: the server kept the silent link"
@@ -180,7 +202,7 @@ while kill -0 "$ENCODER" 2>/dev/null; do
         echo "$(date -u +%T) the previous uplink never came back"
         PENDING_ADDED=
       fi
-      PENDING_ADDED=$(metric srtla_links_added_total)
+      PENDING_ADDED=$(need_metric srtla_links_added_total) || metric_failed srtla_links_added_total
       UP_AT=$now
       unblock_all
       echo "$(date -u +%T) uplink $DOWN_IP up" | tee -a "$WORK/flap.log"
@@ -189,7 +211,8 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       NEXT_FLAP=$((now + FLAP_UP))
     fi
   fi
-  if [ -n "$PENDING_ADDED" ] && [ "$(metric srtla_links_added_total)" -gt "$PENDING_ADDED" ]; then
+  added_now=$(metric srtla_links_added_total)
+  if [ -n "$PENDING_ADDED" ] && [ -n "$added_now" ] && [ "$added_now" -gt "$PENDING_ADDED" ]; then
     RECOVERED=$((RECOVERED + 1))
     echo "$(date -u +%T) uplink back after $((now - UP_AT)) s"
     PENDING_ADDED=

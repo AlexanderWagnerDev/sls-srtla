@@ -55,7 +55,10 @@ def choose(files, names, pattern):
     ]
     if not matching:
         return None
-    return max(matching, key=natural_key)
+    # Compare the versions, not the spelling of the app name: IRL-Pro_3.5
+    # and IRL+Pro_3.10 differ at "-"/"+" before any digit. The name part up
+    # to the first digit is ignored; the full name breaks ties.
+    return max(matching, key=lambda f: (natural_key(re.sub(r"^\D*", "", f)), natural_key(f)))
 
 
 class _Hrefs(html.parser.HTMLParser):
@@ -162,6 +165,11 @@ def from_url(url, directory, names, pattern):
     os.makedirs(directory, exist_ok=True)
     tail = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
     if tail.lower().endswith(EXTS):
+        # Both Android clients share the URL: a direct link is used only for
+        # the client whose package it names.
+        if choose([tail], names, pattern) is None:
+            print(f"stage: the URL names {tail}, not a package for {pattern}", file=sys.stderr)
+            return None
         dest = os.path.join(directory, tail)
         _download(url, dest)
         return dest
@@ -201,6 +209,8 @@ def self_test():
         (["IRL+Pro.apk", "IRL+Pro_9.9.xapk"], "IRL+Pro.apk"),
         (["readme.txt", "IRLwhatever.apk"], None),
         (["IRL Pro 4.0.apk"], "IRL Pro 4.0.apk"),
+        # The version decides, not the alias spelling before it.
+        (["IRL-Pro_3.5.23_APKPure.xapk", "IRL+Pro_3.10.1_APKPure.xapk"], "IRL+Pro_3.10.1_APKPure.xapk"),
     ]
     for files, want in cases:
         got = choose(files, names, pat)

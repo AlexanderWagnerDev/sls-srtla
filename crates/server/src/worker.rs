@@ -480,7 +480,7 @@ impl Worker {
         let Some(kbps) = conn.meter.close(now) else {
             return;
         };
-        conn.counters.record_window(kbps, conn.meter.window(), now);
+        conn.session.bitrate.record(kbps, conn.meter.window(), now);
         if !conn.meter.over_limit(kbps) {
             return;
         }
@@ -749,6 +749,7 @@ mod tests {
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
         });
         let counters = Arc::new(StreamCounters::default());
         handle.send(Command::AddPublisher {
