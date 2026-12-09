@@ -103,7 +103,7 @@ def listing_entries(page):
         try:
             parser.feed(page)
         except Exception:  # a malformed page is just a page without a listing
-            return []
+            return {}
         hrefs = parser.hrefs
     out = {}
     for href in hrefs:
