@@ -649,6 +649,7 @@ fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
         owd_rel_ms: l.owd_rel_ms.map(|v| v as f64),
         rtt_est_ms: l.rtt_ms,
         rtt_est_method: l.rtt_ms.map(|_| "keepalive".to_string()),
+        ack_stride: l.ack_stride,
     }
 }
 

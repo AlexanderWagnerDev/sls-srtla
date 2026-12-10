@@ -61,10 +61,23 @@ impl fmt::Debug for Upstream {
     }
 }
 
+/// Entries kept by the exact-duplicate NAK filter.
+const NAK_DEDUP_ENTRIES: usize = 4;
+
 /// Drops exact NAK repeats that arrive within [`NAK_DEDUP_WINDOW`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct NakDedup {
-    last: Option<(u64, Instant)>,
+    recent: [Option<(u64, Instant)>; NAK_DEDUP_ENTRIES],
+    next: usize,
+}
+
+impl Default for NakDedup {
+    fn default() -> Self {
+        Self {
+            recent: [None; NAK_DEDUP_ENTRIES],
+            next: 0,
+        }
+    }
 }
 
 impl NakDedup {
@@ -74,13 +87,16 @@ impl NakDedup {
             return true;
         }
         let fingerprint = fingerprint(datagram);
-        if let Some((last, at)) = self.last
-            && last == fingerprint
-            && now.saturating_duration_since(at) < NAK_DEDUP_WINDOW
-        {
-            return false;
+        for entry in &self.recent {
+            if let Some((last, at)) = entry
+                && *last == fingerprint
+                && now.saturating_duration_since(*at) < NAK_DEDUP_WINDOW
+            {
+                return false;
+            }
         }
-        self.last = Some((fingerprint, now));
+        self.recent[self.next] = Some((fingerprint, now));
+        self.next = (self.next + 1) % NAK_DEDUP_ENTRIES;
         true
     }
 }
@@ -428,6 +444,15 @@ mod tests {
         assert!(dedup.allow(&datagram, now));
         assert!(!dedup.allow(&datagram, now + NAK_DEDUP_WINDOW / 2));
         assert!(dedup.allow(&datagram, now + NAK_DEDUP_WINDOW));
+    }
+
+    #[test]
+    fn an_interleaved_repeat_is_still_suppressed() {
+        let now = Instant::now();
+        let mut dedup = NakDedup::default();
+        assert!(dedup.allow(&nak(1), now));
+        assert!(dedup.allow(&nak(2), now));
+        assert!(!dedup.allow(&nak(1), now + NAK_DEDUP_WINDOW / 2));
     }
 
     #[test]

@@ -125,11 +125,6 @@ impl AckBatch {
         }
     }
 
-    /// Whether no sequence number is pending.
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Emit a partial batch, or `None` when nothing is pending.
     fn flush(&mut self) -> Option<Vec<u8>> {
         if self.len == 0 {
@@ -450,15 +445,6 @@ impl Link {
         self.eval_packets = self.packets;
         self.eval_reordered = self.reordered;
         self.eval_duplicates = self.duplicates;
-    }
-
-    /// Drop any penalty: only used when a group has a single link left and
-    /// throttling could not move traffic anywhere.
-    fn reset_ack_penalty(&mut self) {
-        if self.ack_stride != ACK_EVERY {
-            self.ack_stride = ACK_EVERY;
-            self.ack_credit = 0;
-        }
     }
 }
 
@@ -915,6 +901,13 @@ impl Receiver {
         for (key, address) in expired_links {
             if let Some(group) = self.groups.get_mut(&key) {
                 group.links.remove(&address);
+                // With one link left, throttling could not move traffic
+                // anywhere: undo it now, not at the next quality pass.
+                if group.links.len() == 1
+                    && let Some(link) = group.links.values_mut().next()
+                {
+                    link.set_ack_penalty(0, now);
+                }
             }
             self.registered.remove(&address);
             self.counters.links_removed += 1;
@@ -975,7 +968,7 @@ impl Receiver {
         for group in self.groups.values_mut() {
             if group.links.len() < 2 {
                 for link in group.links.values_mut() {
-                    link.reset_ack_penalty();
+                    link.set_ack_penalty(0, now);
                 }
                 continue;
             }
@@ -1109,7 +1102,6 @@ impl Receiver {
             }
             let sequence = srt_sequence(bytes);
             link.observe_data(bytes.len(), sequence, now);
-            let was_empty = link.ack.is_empty();
             if let Some(ack) = link.ack.push(sequence) {
                 link.ack_since = None;
                 if link.ack_due() {
@@ -1121,7 +1113,9 @@ impl Receiver {
                 } else {
                     self.counters.acks_throttled += 1;
                 }
-            } else if was_empty {
+            } else {
+                // The timer measures silence since the last packet, so the
+                // flush only closes a burst tail.
                 link.ack_since = Some(now);
             }
             self.counters.data_forwarded += 1;
@@ -2611,6 +2605,21 @@ mod tests {
         let _ = tick(&mut receiver, at);
         assert_eq!(link_state(&receiver, group, addr(1)).ack_stride, ACK_EVERY);
         assert_eq!(link_state(&receiver, group, addr(2)).ack_stride, ACK_EVERY);
+        assert_eq!(receiver.counters().acks_throttled, 0);
+    }
+
+    #[test]
+    fn ack_throttle_disabled_keeps_the_full_rate() {
+        let mut receiver = Receiver::new(Config {
+            ack_throttle: false,
+            ..Config::default()
+        });
+        let now = Instant::now();
+        let group = two_links(&mut receiver, now);
+        let at = now + Duration::from_secs(12);
+        reordering_load(&mut receiver, at);
+        let _ = tick(&mut receiver, at);
+        assert_eq!(link_state(&receiver, group, addr(1)).ack_stride, ACK_EVERY);
         assert_eq!(receiver.counters().acks_throttled, 0);
     }
 
