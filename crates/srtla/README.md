@@ -48,7 +48,8 @@ it.
 ```rust
 pub struct Config { pending_group_timeout, link_timeout, max_groups,
     max_links_per_group, registration_burst, registration_per_second,
-    rate_limit_slots }  // Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots
+    rate_limit_slots, ack_throttle }
+// Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots, true
 
 pub struct Receiver;
 impl Receiver {
@@ -197,12 +198,25 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
 2. **Pending group removal.** A pending group has no links, so it is removed by
    its own pending timeout, not by a link timeout. Once established, the group
    is removed when its last link times out. Default pending timeout is 10 s.
-3. **ACK timer flush.** Not implemented: a partial batch waits for more
-   packets. The specification permits this (the observed sender tolerated five
-   unacknowledged packets). A batch that is never completed is lost with the
-   link.
+3. **ACK timer flush.** A partial batch is flushed after 100 ms without a
+   new packet (`ACK_FLUSH_AFTER`), so the tail of a burst is acknowledged
+   instead of waiting for the next packet. The specification permits both. A
+   completed batch that the ACK throttle holds back is dropped on purpose
+   (see 5).
 4. **16+ links.** `max_links_per_group` defaults to 32 and is configurable. A
    link that would exceed it receives REG_ERR.
+5. **ACK throttle.** A completed ACK batch may be held back on a link whose
+   reordering or duplicate ratio is an outlier against the other links of its
+   group. The window is 5 s, the grace 10 s, at least 100 packets are required,
+   and a link is never throttled below one ACK per 40 packets or when it is the
+   group's only link. A link that resumes after 5 s of silence is exempt for
+   10 s. It steers the sender's per-link window using measurements made here;
+   sender-reported values are never control input. `Config::ack_throttle`
+   (default `true`) disables it. Tests: `ack_throttle_*`, `ack_credit_*`.
+6. **Upstream NAK dedup.** An exact NAK repeat within 10 ms is forwarded once
+   per group; SRT's own retries are spaced further apart. Tests:
+   `identical_naks_within_the_window_are_suppressed`,
+   `a_different_nak_or_other_control_is_never_suppressed`.
 
 ## Other decisions where the spec is silent or ambiguous
 

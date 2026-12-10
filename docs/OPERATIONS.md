@@ -89,8 +89,9 @@ net.core.rmem_max = 16777216
 net.core.rmem_default = 4194304
 ```
 
-The server cannot set `SO_RCVBUF` itself (the crate forbids `unsafe`), so this is a
-host setting. Verify with
+The server requests a 4 MiB send and receive buffer on its UDP sockets
+(`UDP_BUFFER_BYTES` in `crates/srtla/src/driver.rs`), but the kernel caps the
+request at `net.core.rmem_max`. Raise the host limit as above. Verify with
 `ss -unm 'sport = :5000'` and look at the receive queue.
 
 ### File descriptors

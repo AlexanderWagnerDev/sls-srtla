@@ -155,6 +155,17 @@ impl SrtlaStatus {
     pub fn bindings(&self) -> HashMap<u16, i64> {
         self.stream_of_port.lock().clone()
     }
+
+    /// Links currently demoted by the ACK throttle, for `/metrics`.
+    #[must_use]
+    pub fn throttled_links(&self) -> usize {
+        self.per_stream
+            .lock()
+            .values()
+            .flatten()
+            .filter(|link| link.ack_throttled())
+            .count()
+    }
 }
 
 /// Handle the runtime keeps to stop the SRTLA thread.

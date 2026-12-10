@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::receiver::{Action, Actions, Config, GroupKey, Receiver};
 
@@ -29,10 +30,26 @@ const PUBLIC_TOKEN: Token = Token(0);
 /// Largest UDP payload, used for the receive buffers.
 const MAX_DATAGRAM: usize = 65536;
 
+/// Requested UDP socket buffer, in bytes.
+///
+/// A 4 MiB receive buffer absorbs scheduling bursts at bonded-ingest rates.
+/// The OS may cap the request (Linux: `net.core.rmem_max`); a capped value is
+/// still better than the default and is not an error.
+const UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long an identical upstream NAK is suppressed.
+///
+/// Deliberately short: SRT repeats a NAK because the retransmission has not
+/// arrived yet, and those repeats must get through. This only drops copies
+/// within one burst.
+const NAK_DEDUP_WINDOW: Duration = Duration::from_millis(10);
+
 /// One upstream socket, connected to the SRT endpoint.
 struct Upstream {
     group: GroupKey,
     socket: UdpSocket,
+    /// Exact-duplicate filter for the NAKs this group sends upstream.
+    nak: NakDedup,
 }
 
 impl fmt::Debug for Upstream {
@@ -42,6 +59,45 @@ impl fmt::Debug for Upstream {
             .field("socket", &self.socket)
             .finish()
     }
+}
+
+/// Drops exact NAK repeats that arrive within [`NAK_DEDUP_WINDOW`].
+#[derive(Debug, Default)]
+struct NakDedup {
+    last: Option<(u64, Instant)>,
+}
+
+impl NakDedup {
+    /// Whether this datagram should be forwarded.
+    fn allow(&mut self, datagram: &[u8], now: Instant) -> bool {
+        if !is_nak(datagram) {
+            return true;
+        }
+        let fingerprint = fingerprint(datagram);
+        if let Some((last, at)) = self.last
+            && last == fingerprint
+            && now.saturating_duration_since(at) < NAK_DEDUP_WINDOW
+        {
+            return false;
+        }
+        self.last = Some((fingerprint, now));
+        true
+    }
+}
+
+/// Whether a datagram is an SRT NAK control packet (`0x8003`).
+fn is_nak(datagram: &[u8]) -> bool {
+    datagram.get(..2) == Some(&[0x80, 0x03])
+}
+
+/// FNV-1a over the datagram.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// A mio event loop around the SRTLA [`Receiver`].
@@ -76,7 +132,7 @@ impl Driver {
     /// endpoint each group's socket is connected to.
     pub fn new(listen: SocketAddr, upstream: SocketAddr, config: Config) -> io::Result<Self> {
         let poll = Poll::new()?;
-        let mut public = UdpSocket::bind(listen)?;
+        let mut public = bind_udp(listen)?;
         poll.registry()
             .register(&mut public, PUBLIC_TOKEN, Interest::READABLE)?;
         Ok(Self {
@@ -211,14 +267,17 @@ impl Driver {
         let mut buffer = [0u8; MAX_DATAGRAM];
         loop {
             let received = match self.upstreams.get_mut(index) {
-                Some(Some(upstream)) => upstream
-                    .socket
-                    .recv(&mut buffer)
-                    .map(|len| (len, upstream.group)),
+                Some(Some(upstream)) => upstream.socket.recv(&mut buffer).map(|len| {
+                    let allowed = upstream.nak.allow(&buffer[..len], Instant::now());
+                    (len, upstream.group, allowed)
+                }),
                 _ => return Ok(()),
             };
             match received {
-                Ok((len, group)) => {
+                Ok((len, group, allowed)) => {
+                    if !allowed {
+                        continue;
+                    }
                     let mut actions = Actions::new();
                     self.receiver
                         .handle_upstream(group, &buffer[..len], &mut actions);
@@ -276,7 +335,7 @@ impl Driver {
             SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
             SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
         };
-        let mut socket = UdpSocket::bind(bind)?;
+        let mut socket = bind_udp(bind)?;
         socket.connect(self.upstream_addr)?;
         let index = match self.free.pop() {
             Some(index) => index,
@@ -288,7 +347,11 @@ impl Driver {
         self.poll
             .registry()
             .register(&mut socket, Token(index + 1), Interest::READABLE)?;
-        self.upstreams[index] = Some(Upstream { group, socket });
+        self.upstreams[index] = Some(Upstream {
+            group,
+            socket,
+            nak: NakDedup::default(),
+        });
         self.by_group.insert(group, index);
         Ok(index)
     }
@@ -312,6 +375,28 @@ impl Driver {
     }
 }
 
+/// Bind a non-blocking UDP socket with buffers sized for bursty media.
+///
+/// The standard library has no buffer setter, so `socket2` creates the socket
+/// and `mio` takes it over afterwards. Buffer requests are best effort: the OS
+/// may cap or refuse them and the socket still works.
+fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if let Err(error) = socket.set_recv_buffer_size(UDP_BUFFER_BYTES) {
+        tracing::debug!(%error, "could not raise the UDP receive buffer");
+    }
+    if let Err(error) = socket.set_send_buffer_size(UDP_BUFFER_BYTES) {
+        tracing::debug!(%error, "could not raise the UDP send buffer");
+    }
+    socket.bind(&address.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(UdpSocket::from_std(socket.into()))
+}
+
 /// Send one datagram, tolerating a full socket buffer and logging other errors.
 fn send_best_effort<F>(socket: &UdpSocket, datagram: &[u8], send: F)
 where
@@ -321,5 +406,38 @@ where
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
         Err(error) => tracing::debug!(%error, "sending a datagram failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nak(sequence: u32) -> Vec<u8> {
+        let mut datagram = vec![0x80, 0x03];
+        datagram.extend_from_slice(&[0u8; 14]);
+        datagram.extend_from_slice(&sequence.to_be_bytes());
+        datagram
+    }
+
+    #[test]
+    fn identical_naks_within_the_window_are_suppressed() {
+        let now = Instant::now();
+        let mut dedup = NakDedup::default();
+        let datagram = nak(7);
+        assert!(dedup.allow(&datagram, now));
+        assert!(!dedup.allow(&datagram, now + NAK_DEDUP_WINDOW / 2));
+        assert!(dedup.allow(&datagram, now + NAK_DEDUP_WINDOW));
+    }
+
+    #[test]
+    fn a_different_nak_or_other_control_is_never_suppressed() {
+        let now = Instant::now();
+        let mut dedup = NakDedup::default();
+        assert!(dedup.allow(&nak(7), now));
+        assert!(dedup.allow(&nak(8), now), "a different NAK is not a repeat");
+        let mut ack = nak(8);
+        ack[1] = 0x02;
+        assert!(dedup.allow(&ack, now), "only NAKs are filtered");
     }
 }
