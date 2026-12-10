@@ -10,7 +10,7 @@ dedicated hardware is not done.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, ABI probe, RAII wrapper |
-| `srtla` receiver | done | 101 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 103 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver/srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |

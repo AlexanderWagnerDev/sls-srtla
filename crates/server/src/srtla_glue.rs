@@ -93,6 +93,7 @@ pub struct SrtlaStatus {
     counters: parking_lot::Mutex<srtla::receiver::Counters>,
     groups: std::sync::atomic::AtomicUsize,
     links: std::sync::atomic::AtomicUsize,
+    throttled: std::sync::atomic::AtomicUsize,
     /// Per-stream link statistics, refreshed by the SRTLA thread.
     per_stream: parking_lot::Mutex<HashMap<i64, Vec<srtla::receiver::LinkStats>>>,
     /// Local port of a group's upstream socket to the stream it carries.
@@ -101,12 +102,20 @@ pub struct SrtlaStatus {
 
 impl SrtlaStatus {
     /// Store a fresh counter snapshot.
-    pub fn update(&self, counters: srtla::receiver::Counters, groups: usize, links: usize) {
+    pub fn update(
+        &self,
+        counters: srtla::receiver::Counters,
+        groups: usize,
+        links: usize,
+        throttled: usize,
+    ) {
         *self.counters.lock() = counters;
         self.groups
             .store(groups, std::sync::atomic::Ordering::Relaxed);
         self.links
             .store(links, std::sync::atomic::Ordering::Relaxed);
+        self.throttled
+            .store(throttled, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[must_use]
@@ -159,12 +168,7 @@ impl SrtlaStatus {
     /// Links currently demoted by the ACK throttle, for `/metrics`.
     #[must_use]
     pub fn throttled_links(&self) -> usize {
-        self.per_stream
-            .lock()
-            .values()
-            .flatten()
-            .filter(|link| link.ack_throttled())
-            .count()
+        self.throttled.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -243,7 +247,12 @@ pub fn spawn(
                     .iter()
                     .map(|(_, g)| driver.receiver().link_count(*g))
                     .sum();
-                status_thread.update(driver.counters(), driver.receiver().groups().len(), links);
+                status_thread.update(
+                    driver.counters(),
+                    driver.receiver().groups().len(),
+                    links,
+                    driver.receiver().throttled_links(),
+                );
 
                 // Publish per-link statistics for every group a stream is bound to,
                 // so `stats.v1` reports real links instead of `null`.

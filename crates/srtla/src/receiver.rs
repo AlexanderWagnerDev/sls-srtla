@@ -134,6 +134,11 @@ impl AckBatch {
         self.len = 0;
         ack
     }
+
+    /// Sequence numbers waiting in this batch.
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 /// Sequence numbers tracked per link for duplicate detection.
@@ -425,7 +430,12 @@ impl Link {
     /// stride of 20 sends every second batch. Dropping a batch is the throttle:
     /// the sender's in-flight count for this link drains more slowly.
     fn ack_due(&mut self) -> bool {
-        self.ack_credit += ACK_EVERY;
+        self.ack_due_for(ACK_EVERY)
+    }
+
+    /// The same accounting for a batch of `packets` acknowledged packets.
+    fn ack_due_for(&mut self, packets: u32) -> bool {
+        self.ack_credit += packets;
         if self.ack_credit >= self.ack_stride {
             self.ack_credit -= self.ack_stride;
             true
@@ -776,6 +786,15 @@ impl Receiver {
         self.groups.get(&group).map_or(0, |group| group.links.len())
     }
 
+    /// Links currently demoted by the ACK throttle.
+    pub fn throttled_links(&self) -> usize {
+        self.groups
+            .values()
+            .flat_map(|group| group.links.values())
+            .filter(|link| link.ack_stride > ACK_EVERY)
+            .count()
+    }
+
     /// Per-link statistics for a group.
     ///
     /// Every value is measured locally from observed traffic: arrival times,
@@ -942,12 +961,26 @@ impl Receiver {
                     continue;
                 }
                 link.ack_since = None;
-                if let Some(ack) = link.ack.flush() {
-                    self.counters.acks_sent += 1;
-                    actions.push(Action::Send {
-                        to: *address,
-                        datagram: ack,
-                    });
+                let pending = u32::try_from(link.ack.len()).unwrap_or(u32::MAX);
+                let due = if link.ack_stride == ACK_EVERY {
+                    link.ack_credit = 0;
+                    true
+                } else {
+                    link.ack_due_for(pending)
+                };
+                if due {
+                    if let Some(ack) = link.ack.flush() {
+                        self.counters.acks_sent += 1;
+                        actions.push(Action::Send {
+                            to: *address,
+                            datagram: ack,
+                        });
+                    }
+                } else {
+                    // Charged like a full batch: a demoted link must not get
+                    // a free ACK for every short burst.
+                    let _ = link.ack.flush();
+                    self.counters.acks_throttled += 1;
                 }
             }
         }
@@ -991,6 +1024,9 @@ impl Receiver {
                 }
                 let packets = link.packets - link.eval_packets;
                 if packets < QUALITY_MIN_PACKETS {
+                    // Too little traffic to judge: close the window as clean
+                    // rather than letting a penalty outlive its evidence.
+                    reset.push(*address);
                     continue;
                 }
                 let reorder = (link.reordered - link.eval_reordered) as f64 / packets as f64;
@@ -1051,7 +1087,12 @@ impl Receiver {
             .flat_map(|group| group.links.values())
             .filter_map(|link| link.ack_since)
             .filter_map(|since| since.checked_add(ACK_FLUSH_AFTER));
-        pending.chain(links).chain(acks).min()
+        let quality = if self.config.ack_throttle && !self.groups.is_empty() {
+            Some(self.quality_at)
+        } else {
+            None
+        };
+        pending.chain(links).chain(acks).chain(quality).min()
     }
 
     /// The addresses of every link in a group. Used to fan out upstream
@@ -2645,6 +2686,7 @@ mod tests {
             1,
             "exactly the reordering link is reported as throttled"
         );
+        assert_eq!(receiver.throttled_links(), 1);
     }
 
     #[test]
@@ -2724,6 +2766,21 @@ mod tests {
             ACK_EVERY,
             "reordering inside the recovery period does not re-penalize"
         );
+    }
+
+    #[test]
+    fn a_throttled_link_is_charged_for_partial_flushes() {
+        let (mut receiver, now) = harness();
+        let group = two_links(&mut receiver, now);
+        let at = now + Duration::from_secs(12);
+        reordering_load(&mut receiver, at);
+        let _ = tick(&mut receiver, at);
+        assert!(link_state(&receiver, group, addr(1)).ack_stride > ACK_EVERY);
+        let throttled = receiver.counters().acks_throttled;
+        // Five packets, then a timer flush: too little credit, so it is held.
+        feed(&mut receiver, addr(1), 400..=405, at);
+        let _ = tick(&mut receiver, at + ACK_FLUSH_AFTER);
+        assert!(receiver.counters().acks_throttled > throttled);
     }
 
     #[test]

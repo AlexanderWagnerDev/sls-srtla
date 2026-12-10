@@ -12,7 +12,7 @@
 //! datagrams are logged and skipped; only failures of the event loop itself are
 //! returned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -61,23 +61,17 @@ impl fmt::Debug for Upstream {
     }
 }
 
-/// Entries kept by the exact-duplicate NAK filter.
-const NAK_DEDUP_ENTRIES: usize = 4;
+/// Upper bound on remembered NAKs inside one window.
+const NAK_DEDUP_MAX: usize = 64;
+
+/// Largest NAK payload kept for exact comparison. Larger control packets are
+/// forwarded untouched.
+const NAK_DEDUP_MAX_LEN: usize = 512;
 
 /// Drops exact NAK repeats that arrive within [`NAK_DEDUP_WINDOW`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct NakDedup {
-    recent: [Option<(u64, Instant)>; NAK_DEDUP_ENTRIES],
-    next: usize,
-}
-
-impl Default for NakDedup {
-    fn default() -> Self {
-        Self {
-            recent: [None; NAK_DEDUP_ENTRIES],
-            next: 0,
-        }
-    }
+    recent: VecDeque<(Vec<u8>, Instant)>,
 }
 
 impl NakDedup {
@@ -86,17 +80,26 @@ impl NakDedup {
         if !is_nak(datagram) {
             return true;
         }
-        let fingerprint = fingerprint(datagram);
-        for entry in &self.recent {
-            if let Some((last, at)) = entry
-                && *last == fingerprint
-                && now.saturating_duration_since(*at) < NAK_DEDUP_WINDOW
-            {
-                return false;
+        while let Some((_, at)) = self.recent.front() {
+            if now.saturating_duration_since(*at) >= NAK_DEDUP_WINDOW {
+                self.recent.pop_front();
+            } else {
+                break;
             }
         }
-        self.recent[self.next] = Some((fingerprint, now));
-        self.next = (self.next + 1) % NAK_DEDUP_ENTRIES;
+        if self
+            .recent
+            .iter()
+            .any(|(last, _)| last.as_slice() == datagram)
+        {
+            return false;
+        }
+        if datagram.len() <= NAK_DEDUP_MAX_LEN {
+            if self.recent.len() == NAK_DEDUP_MAX {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((datagram.to_vec(), now));
+        }
         true
     }
 }
@@ -104,16 +107,6 @@ impl NakDedup {
 /// Whether a datagram is an SRT NAK control packet (`0x8003`).
 fn is_nak(datagram: &[u8]) -> bool {
     datagram.get(..2) == Some(&[0x80, 0x03])
-}
-
-/// FNV-1a over the datagram.
-fn fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// A mio event loop around the SRTLA [`Receiver`].
@@ -453,6 +446,18 @@ mod tests {
         assert!(dedup.allow(&nak(1), now));
         assert!(dedup.allow(&nak(2), now));
         assert!(!dedup.allow(&nak(1), now + NAK_DEDUP_WINDOW / 2));
+    }
+
+    #[test]
+    fn every_live_nak_is_remembered() {
+        let now = Instant::now();
+        let mut dedup = NakDedup::default();
+        for sequence in 0..8 {
+            assert!(dedup.allow(&nak(sequence), now));
+        }
+        for sequence in 0..8 {
+            assert!(!dedup.allow(&nak(sequence), now), "NAK {sequence} repeats");
+        }
     }
 
     #[test]
