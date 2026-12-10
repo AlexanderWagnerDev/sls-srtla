@@ -54,6 +54,18 @@ def check_workflow(path):
         if not isinstance(job, dict):
             fail_with(path, f"job '{name}' is not a mapping")
             continue
+        # A job that calls a reusable workflow has `uses` instead of
+        # `runs-on` and `steps`. Only local workflows are allowed there, and
+        # the file must exist.
+        if "uses" in job:
+            ref = str(job["uses"])
+            if not ref.startswith("./.github/workflows/"):
+                fail_with(path, f"job '{name}' calls '{ref}': only local reusable workflows are allowed")
+            elif not os.path.exists(os.path.join(root, ref[2:])):
+                fail_with(path, f"job '{name}' calls '{ref}', which does not exist")
+            if "steps" in job or "runs-on" in job:
+                fail_with(path, f"job '{name}' has 'uses' together with 'steps' or 'runs-on'")
+            continue
         if "runs-on" not in job:
             fail_with(path, f"job '{name}' has no 'runs-on'")
         steps = job.get("steps")
