@@ -1682,7 +1682,7 @@ mod tests {
 
     #[test]
     fn srtla_link_statistics_reach_the_api_shape() {
-        use srtla::receiver::{LinkState, LinkStats};
+        use srtla::receiver::{ACK_EVERY, LinkState, LinkStats};
 
         let active = stats_to_link_stats(&LinkStats {
             link_id: 0x0a1b2c3d,
@@ -1695,6 +1695,7 @@ mod tests {
             throughput_kbit_s: Some(1200.0),
             jitter_ms: Some(0.25),
             owd_rel_ms: Some(7),
+            ack_stride: ACK_EVERY,
         });
         assert_eq!(
             active.link_id, "0a1b2c3d",
@@ -1724,6 +1725,7 @@ mod tests {
             throughput_kbit_s: None,
             jitter_ms: None,
             owd_rel_ms: None,
+            ack_stride: ACK_EVERY,
         });
         assert_eq!(stale.state, "stale");
         assert!(stale.stale);

@@ -30,6 +30,17 @@ First working implementation, planned as 0.1.0. Pre-release: see
   and a mio driver.
 - Registration with 256-byte group ids, link aggregation, 10-packet ACK
   batching, keepalive echo, timeouts, bounded tables and per-IP rate limiting.
+- Link-quality ACK throttle: a link that reorders or duplicates more than its
+  peers gets fewer SRTLA ACKs (`[srtla.receiver] ack_throttle`, default on). It
+  uses local arrival order only; sender-reported values never steer it.
+- ACK timer flush: a partial ACK batch is sent after 100 ms without a new
+  packet, so the sender gets the tail of a burst.
+- UDP sockets request 4 MiB send and receive buffers (the kernel may cap them),
+  so bonded bursts are not dropped before the receiver sees them.
+- Link recovery: a link that resumes after 5 s of silence gets a clean throttle
+  window and 10 s at full ACK rate.
+- Exact upstream NAK repeats within 10 ms are forwarded once per group.
+- `srtla_links_throttled` gauge, and `ack_stride` in the per-link statistics.
 - Per-link statistics: state, age, uptime, retransmissions, RTT, throughput,
   inter-arrival jitter, relative one-way delay and duplicates.
 - A fuzz target that drives the classifier and the receiver.

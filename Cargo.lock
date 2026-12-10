@@ -1219,6 +1219,7 @@ dependencies = [
  "getrandom",
  "mio",
  "proptest",
+ "socket2",
  "thiserror",
  "tracing",
 ]
