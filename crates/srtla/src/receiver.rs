@@ -382,7 +382,11 @@ impl Link {
 
     /// Account one SRT data packet: duplicates, reordering, inter-arrival
     /// jitter and the lazy throughput window.
-    fn observe_data(&mut self, bytes: usize, sequence: u32, now: Instant) {
+    ///
+    /// A retransmission still enters the sequence window (later duplicates must
+    /// be recognised) but not the quality counters: it is expected to arrive
+    /// late or repeated, and counting it would demote a healthy path.
+    fn observe_data(&mut self, bytes: usize, sequence: u32, now: Instant, retransmission: bool) {
         if let Some(previous) = self.last_data
             && now.saturating_duration_since(previous) >= RECOVERY_GAP
         {
@@ -391,16 +395,15 @@ impl Link {
             self.recovery_until = Some(now + RECOVERY_PERIOD);
             self.ack_stride = ACK_EVERY;
             self.ack_credit = 0;
-            self.eval_at = now;
-            self.eval_packets = self.packets;
-            self.eval_reordered = self.reordered;
-            self.eval_duplicates = self.duplicates;
+            self.close_quality_window(now);
         }
-        self.packets += 1;
+        if !retransmission {
+            self.packets += 1;
+        }
         match self.sequence_window.observe(sequence) {
-            Arrival::Duplicate => self.duplicates += 1,
-            Arrival::Reordered => self.reordered += 1,
-            Arrival::New => {}
+            Arrival::Duplicate if !retransmission => self.duplicates += 1,
+            Arrival::Reordered if !retransmission => self.reordered += 1,
+            Arrival::Duplicate | Arrival::Reordered | Arrival::New => {}
         }
         if let Some(previous) = self.last_data {
             let interval = now.saturating_duration_since(previous);
@@ -451,6 +454,11 @@ impl Link {
             self.ack_stride = stride;
             self.ack_credit = 0;
         }
+        self.close_quality_window(now);
+    }
+
+    /// Advance the measurement window without changing the penalty.
+    fn close_quality_window(&mut self, now: Instant) {
         self.eval_at = now;
         self.eval_packets = self.packets;
         self.eval_reordered = self.reordered;
@@ -1039,6 +1047,13 @@ impl Receiver {
                 }
             }
             if samples.len() < 2 {
+                // Nothing to compare against, but the window must not roll
+                // into the next period: close it without touching the penalty.
+                for (address, _, _) in &samples {
+                    if let Some(link) = group.links.get_mut(address) {
+                        link.close_quality_window(now);
+                    }
+                }
                 continue;
             }
             let mut penalties = Vec::with_capacity(samples.len());
@@ -1138,11 +1153,12 @@ impl Receiver {
         if is_data {
             // SRT marks a retransmitted packet with bit 26 of the message-number
             // word, which is bit 2 of byte 4 (third_party/srt/srtcore/packet.h).
-            if bytes.get(4).is_some_and(|b| b & 0x04 != 0) {
+            let retransmission = bytes.get(4).is_some_and(|b| b & 0x04 != 0);
+            if retransmission {
                 link.retrans += 1;
             }
             let sequence = srt_sequence(bytes);
-            link.observe_data(bytes.len(), sequence, now);
+            link.observe_data(bytes.len(), sequence, now, retransmission);
             if let Some(ack) = link.ack.push(sequence) {
                 link.ack_since = None;
                 if link.ack_due() {
@@ -1642,6 +1658,21 @@ mod tests {
         let mut datagram = vec![0u8; len.max(16)];
         datagram[0..4].copy_from_slice(&(sequence & 0x7FFF_FFFF).to_be_bytes());
         datagram
+    }
+
+    #[test]
+    fn a_retransmission_does_not_count_as_reordering() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let _ = handle(&mut receiver, from, &data_packet(10), now);
+        let mut rexmit = data_packet(5);
+        rexmit[4] |= 0x04;
+        let _ = handle(&mut receiver, from, &rexmit, now);
+        assert_eq!(receiver.link_stats(group, now)[0].retrans_pkts, 1);
+        let state = link_state(&receiver, group, from);
+        assert_eq!(state.reordered, 0, "a retransmission is not a path defect");
+        assert_eq!(state.packets, 1, "and not a quality sample");
     }
 
     #[test]
