@@ -9,7 +9,7 @@
 //! The signature is `sha256=<hex>` over `"<timestamp>.<body>"`, and the timestamp
 //! travels in its own header so the receiver can reject a replay.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::Duration;

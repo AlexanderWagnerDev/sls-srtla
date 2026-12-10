@@ -100,10 +100,11 @@ impl PublisherGate {
         }
         // SRT access control uses `m=publish` for a publisher. A player must not
         // be able to open the ingest port.
-        if let Some(mode) = info.mode() {
-            if mode != "publish" && !mode.is_empty() {
-                return Err(RejectReason::Forbidden);
-            }
+        if let Some(mode) = info.mode()
+            && mode != "publish"
+            && !mode.is_empty()
+        {
+            return Err(RejectReason::Forbidden);
         }
 
         let peer = info.peer.ok_or(RejectReason::Forbidden)?;
@@ -150,10 +151,8 @@ impl PublisherGate {
                         // Bind the group's port to the stream so `stats.v1` can
                         // report its links. Only the internal gate reaches here with
                         // `via_srtla`, and only then is the port meaningful.
-                        if via_srtla {
-                            if let Some(status) = &self.srtla_status {
-                                status.bind_stream(peer.port(), stream.id);
-                            }
+                        if via_srtla && let Some(status) = &self.srtla_status {
+                            status.bind_stream(peer.port(), stream.id);
                         }
                         Ok(AcceptedPublisher {
                             stream,

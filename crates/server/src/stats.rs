@@ -427,11 +427,11 @@ impl CounterMap {
 pub fn health(loss_rate_pct: Option<f64>, buffer_ms: Option<u32>, latency_ms: u32) -> Option<f64> {
     let loss = loss_rate_pct?;
     let mut score = 1.0 - (loss / 10.0).clamp(0.0, 1.0);
-    if let Some(buffer) = buffer_ms {
-        if latency_ms > 0 {
-            let occupancy = f64::from(buffer) / f64::from(latency_ms);
-            score -= occupancy.clamp(0.0, 1.0) * 0.5;
-        }
+    if let Some(buffer) = buffer_ms
+        && latency_ms > 0
+    {
+        let occupancy = f64::from(buffer) / f64::from(latency_ms);
+        score -= occupancy.clamp(0.0, 1.0) * 0.5;
     }
     Some(score.clamp(0.0, 1.0))
 }
