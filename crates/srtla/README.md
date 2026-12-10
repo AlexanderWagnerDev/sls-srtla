@@ -63,7 +63,7 @@ impl Receiver {
 }
 
 pub struct LinkStats { link_id, state, age_ms, uptime_ms, retrans_pkts, rtt_ms,
-    duplicate_pkts, throughput_kbit_s, jitter_ms, owd_rel_ms }
+    duplicate_pkts, throughput_kbit_s, jitter_ms, owd_rel_ms, ack_stride }
 
 pub enum Action { Forward { group, datagram: Vec<u8> },
                   Send { to: SocketAddr, datagram: Vec<u8> },
@@ -133,7 +133,7 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | ACK-06 | ACK sent within one second | `reg_ack_06_ack_is_sent_in_the_same_call_as_the_tenth_packet` |
 | ACK-07 | Arrival order | `reg_ack_07_sequence_numbers_in_arrival_order` |
 | ACK (OBS) | ACK only on the acknowledged link | `reg_ack_is_sent_only_on_the_acknowledged_link` |
-| ACK (OBS) | Partial batch stays pending | `reg_ack_partial_batch_stays_pending` |
+| ACK (OBS) | Partial batch is flushed after 100 ms | `reg_ack_partial_batch_is_flushed_by_the_timer` |
 | ACK (SRT) | Sequence is bytes 0..3 with the top bit masked | `reg_ack_sequence_masks_top_bit` |
 | SEC-01 | Group ID never logged in readable form | `reg_sec_01_group_id_is_redacted_in_debug_output` |
 | SEC-02 | ID comparison constant-time | `reg_sec_02_id_comparison_is_constant_time_over_all_bytes` |
@@ -212,10 +212,14 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
    group's only link. A link that resumes after 5 s of silence is exempt for
    10 s. It steers the sender's per-link window using measurements made here;
    sender-reported values are never control input. `Config::ack_throttle`
-   (default `true`) disables it. Tests: `ack_throttle_*`, `ack_credit_*`.
+   (default `true`); set it to `false` to disable it. Tests:
+   `ack_throttle_*`, `ack_credit_*`.
 6. **Upstream NAK dedup.** An exact NAK repeat within 10 ms is forwarded once
-   per group; SRT's own retries are spaced further apart. Tests:
+   per group; SRT's own retries are spaced further apart. The window remembers
+   at most 64 distinct NAKs of at most 512 bytes, so a larger control packet or
+   a bigger burst is forwarded again rather than falsely suppressed. Tests:
    `identical_naks_within_the_window_are_suppressed`,
+   `an_interleaved_repeat_is_still_suppressed`, `every_live_nak_is_remembered`,
    `a_different_nak_or_other_control_is_never_suppressed`.
 
 ## Other decisions where the spec is silent or ambiguous

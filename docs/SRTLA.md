@@ -97,8 +97,9 @@ unaffected. Disable it with `[srtla.receiver] ack_throttle = false`.
 - An SRT ACK (`0x8002`) from the upstream goes to **every** link, so the
   retransmission request takes whichever path is fastest.
 - Every other upstream control packet is fanned out to every link as well.
-- An exact NAK repeat within 10 ms is forwarded once per group. SRT's deliberate
-  retries are spaced further apart and still get through.
+- An exact NAK repeat within 10 ms is forwarded once per group, up to 64
+  distinct NAKs of at most 512 bytes. SRT's deliberate retries are spaced
+  further apart and still get through.
 
 ## Keepalive
 

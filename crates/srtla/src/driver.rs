@@ -211,13 +211,7 @@ impl Driver {
         self.receiver.tick(now, &mut actions);
         self.dispatch(&mut actions)?;
 
-        let timeout = match timeout {
-            Some(timeout) => Some(timeout),
-            None => self
-                .receiver
-                .next_deadline()
-                .map(|deadline| deadline.saturating_duration_since(Instant::now())),
-        };
+        let timeout = poll_timeout(timeout, self.receiver.next_deadline(), Instant::now());
 
         self.poll.poll(&mut self.events, timeout)?;
         self.tokens.clear();
@@ -344,7 +338,10 @@ impl Driver {
             SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
             SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
         };
-        let mut socket = bind_udp(bind)?;
+        // Per-group sockets keep the OS default: the large buffer is for the
+        // shared public socket, and 4 MiB times every group would be a
+        // memory multiplier at the documented scale.
+        let mut socket = UdpSocket::bind(bind)?;
         socket.connect(self.upstream_addr)?;
         let index = match self.free.pop() {
             Some(index) => index,
@@ -381,6 +378,21 @@ impl Driver {
         // Slots are reused only after the current event batch, so a queued
         // event for the old socket can never be attributed to a new one.
         self.pending_free.push(index);
+    }
+}
+
+/// The poll timeout: the caller's bound, shortened by the receiver's next
+/// deadline.
+fn poll_timeout(
+    requested: Option<Duration>,
+    deadline: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let next = deadline.map(|deadline| deadline.saturating_duration_since(now));
+    match (requested, next) {
+        (Some(requested), Some(next)) => Some(requested.min(next)),
+        (Some(requested), None) => Some(requested),
+        (None, next) => next,
     }
 }
 
@@ -458,6 +470,28 @@ mod tests {
         for sequence in 0..8 {
             assert!(!dedup.allow(&nak(sequence), now), "NAK {sequence} repeats");
         }
+    }
+
+    #[test]
+    fn an_oversized_nak_is_forwarded_but_not_remembered() {
+        let now = Instant::now();
+        let mut dedup = NakDedup::default();
+        let mut big = nak(1);
+        big.resize(NAK_DEDUP_MAX_LEN + 1, 0);
+        assert!(dedup.allow(&big, now));
+        assert!(dedup.allow(&big, now), "not remembered, so forwarded again");
+    }
+
+    #[test]
+    fn a_receiver_deadline_shortens_an_explicit_poll_timeout() {
+        let now = Instant::now();
+        let requested = Duration::from_millis(100);
+        assert_eq!(
+            poll_timeout(Some(requested), Some(now + Duration::from_millis(20)), now),
+            Some(Duration::from_millis(20))
+        );
+        assert_eq!(poll_timeout(Some(requested), None, now), Some(requested));
+        assert_eq!(poll_timeout(None, Some(now), now), Some(Duration::ZERO));
     }
 
     #[test]
