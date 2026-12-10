@@ -18,6 +18,8 @@ rust-version = "1.95"
 license = "MIT"
 authors = ["Alexander Wagner"]
 repository = "https://github.com/AlexanderWagnerDev/sls-srtla"
+# Releases are GitHub Releases of the binary only; see VERSIONING.md.
+publish = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,10 +1,17 @@
 # Changelog
 
-All notable changes. Format follows Keep a Changelog; versions follow SemVer.
+All notable changes to this project. The format follows
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) as described in
+[`VERSIONING.md`](VERSIONING.md).
 
-## [Unreleased] - 0.1.0
+Every pull request that changes behaviour adds a line under `[Unreleased]`. At
+release time that heading becomes `## [X.Y.Z] - YYYY-MM-DD`; the release
+workflow publishes exactly that section as the release notes.
 
-First working implementation. Pre-release: see
+## [Unreleased]
+
+First working implementation, planned as 0.1.0. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 
 ### Added
@@ -55,8 +62,19 @@ First working implementation. Pre-release: see
 - CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`,
   protocol conformance, loss resilience, Miri, fuzzing, SBOM, REUSE and
   `cargo-deny`.
+- `VERSIONING.md`: the version scheme, what counts as a breaking change, and
+  the release procedure.
+- Release workflow (`.github/workflows/release.yml`): a `v*` tag, or a manual
+  run that creates the tag, verifies the tree, builds `sls-srtla` for Linux
+  x86_64 and aarch64, and publishes a GitHub Release with binary and source
+  tarballs, SHA-256 checksums, an SBOM and the CHANGELOG section as notes.
+  Nothing is published to crates.io.
+- `scripts/release-check.py`: checks that a tag matches `Cargo.toml`,
+  `Cargo.lock` and `CHANGELOG.md`, and extracts the release notes.
 
 ### Known gaps
 
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
+
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/commits/main
