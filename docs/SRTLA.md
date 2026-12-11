@@ -152,6 +152,6 @@ Two things the receiver cannot measure and does not pretend to:
 The interop test against `irlserver/srtla_send` runs in CI
 (`scripts/interop-srtla-send.sh`). BELABOX `srtla_send` runs through the matrix
 driver (`scripts/matrix-srtla-send.sh` with `SENDER_KIND=belabox`). CERALIVE's
-sender is a hard fork of irlserver's and is not public; the driver supports it
-(`SENDER_KIND=ceralive`) for a local run with the package. Moblin's sender is
-not a standalone binary and is not tested directly.
+sender is a hard fork of irlserver's and is not public; the driver supports its
+arguments (`SENDER_KIND=ceralive`), but interop with it is unverified. Moblin's
+sender is not a standalone binary and is not tested directly.
