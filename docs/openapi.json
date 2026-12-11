@@ -46,8 +46,8 @@
         "required": ["id", "publisher_key", "stats_key", "player_keys"],
         "properties": {
           "id": { "type": "integer", "format": "int64" },
-          "publisher_key": { "type": "string", "description": "`live_…`" },
-          "stats_key": { "type": "string", "description": "`sts_…`. Shown exactly once." },
+          "publisher_key": { "type": "string", "description": "The supplied key, or a generated `live_…` key." },
+          "stats_key": { "type": "string", "description": "The supplied key, or a generated `sts_…` key. Shown exactly once." },
           "player_keys": { "type": "array", "items": { "type": "string" } }
         }
       },
