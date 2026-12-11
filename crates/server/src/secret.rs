@@ -21,9 +21,9 @@ pub const STATS_PREFIX: &str = "sts_";
 pub const PUBLISHER_PREFIX: &str = "live_";
 /// Prefix for player keys.
 pub const PLAYER_PREFIX: &str = "play_";
-/// Minimum length of a supplied stats key after its prefix. The stats key is a
-/// bearer secret on an unauthenticated route, so a short one is refused.
-pub const MIN_STATS_SECRET_LEN: usize = 8;
+/// Minimum length of a supplied stats key. The stats key is a bearer secret on an
+/// unauthenticated route, so a short one is refused.
+pub const MIN_STATS_KEY_LEN: usize = 8;
 /// Prefix for API keys.
 pub const API_PREFIX: &str = "ak_";
 
@@ -80,7 +80,8 @@ pub enum StreamKeyKind {
 }
 
 impl StreamKeyKind {
-    /// The prefix every key of this kind starts with: `live_` or `play_`.
+    /// The prefix of a generated key of this kind: `live_` or `play_`. Keys an
+    /// operator supplies need no prefix.
     #[must_use]
     pub const fn prefix(self) -> &'static str {
         match self {
@@ -88,58 +89,28 @@ impl StreamKeyKind {
             Self::Player => PLAYER_PREFIX,
         }
     }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Publisher => "a publisher key",
-            Self::Player => "a player key",
-        }
-    }
-}
-
-/// Validate a publisher or player key an operator supplies through the API.
-///
-/// On top of [`validate_stream_key`], the key must carry its kind's prefix
-/// (`live_` for publishers, `play_` for players) followed by at least one
-/// character. Keys carried over unchanged by the SLS import are not checked
-/// here, so migrated senders keep working.
-///
-/// # Errors
-/// Returns the reason, so the API can answer 400 with something actionable.
-pub fn validate_prefixed_stream_key(key: &str, kind: StreamKeyKind) -> Result<(), String> {
-    validate_stream_key(key)?;
-    let prefix = kind.prefix();
-    match key.strip_prefix(prefix) {
-        Some(rest) if !rest.is_empty() => Ok(()),
-        Some(_) => Err(format!(
-            "{} needs at least one character after `{prefix}`",
-            kind.label()
-        )),
-        None => Err(format!("{} must start with `{prefix}`", kind.label())),
-    }
 }
 
 /// Validate a stats key an operator supplies, and return what to store for it.
 ///
-/// The key must start with `sts_`, follow the same character rules as a stream
-/// key (it travels in a URL query string), and carry at least
-/// [`MIN_STATS_SECRET_LEN`] characters after the prefix.
+/// A supplied key needs no prefix: the `sts_` prefix marks generated keys only.
+/// It follows the same character rules as a stream key (it travels in a URL query
+/// string) and must be at least [`MIN_STATS_KEY_LEN`] characters long, because it
+/// is a bearer secret on an unauthenticated route.
 ///
 /// # Errors
 /// Returns the reason, so the API can answer 400 with something actionable.
 pub fn supplied_stats_key(key: &str) -> Result<GeneratedKey, String> {
     validate_stream_key(key).map_err(|e| e.replace("a stream key", "a stats key"))?;
-    let Some(rest) = key.strip_prefix(STATS_PREFIX) else {
-        return Err(format!("a stats key must start with `{STATS_PREFIX}`"));
-    };
-    if rest.chars().count() < MIN_STATS_SECRET_LEN {
+    if key.chars().count() < MIN_STATS_KEY_LEN {
         return Err(format!(
-            "a stats key needs at least {MIN_STATS_SECRET_LEN} characters after `{STATS_PREFIX}`"
+            "a stats key must be at least {MIN_STATS_KEY_LEN} characters long"
         ));
     }
+    let shown = key.strip_prefix(STATS_PREFIX).unwrap_or(key);
     Ok(GeneratedKey {
         hash_hex: hash_key(key),
-        hint: rest.chars().take(4).collect(),
+        hint: shown.chars().take(4).collect(),
         plaintext: key.to_string(),
     })
 }
@@ -535,42 +506,21 @@ mod tests {
     }
 
     #[test]
-    fn a_supplied_publisher_key_must_start_with_live() {
-        assert!(validate_prefixed_stream_key("live_myown123", StreamKeyKind::Publisher).is_ok());
-        let err = validate_prefixed_stream_key("myown123", StreamKeyKind::Publisher).unwrap_err();
-        assert!(err.contains("live_"), "{err}");
-        assert!(validate_prefixed_stream_key("play_x", StreamKeyKind::Publisher).is_err());
-        assert!(validate_prefixed_stream_key("live_", StreamKeyKind::Publisher).is_err());
-        assert!(validate_prefixed_stream_key("live_a/b", StreamKeyKind::Publisher).is_err());
-    }
-
-    #[test]
-    fn a_supplied_player_key_must_start_with_play() {
-        assert!(validate_prefixed_stream_key("play_feed-1.low", StreamKeyKind::Player).is_ok());
-        let err = validate_prefixed_stream_key("live_x", StreamKeyKind::Player).unwrap_err();
-        assert!(err.contains("play_"), "{err}");
-        assert!(validate_prefixed_stream_key("play/feed1", StreamKeyKind::Player).is_err());
-        assert!(validate_prefixed_stream_key("play_", StreamKeyKind::Player).is_err());
-    }
-
-    #[test]
-    fn a_supplied_stats_key_must_start_with_sts_and_be_long_enough() {
+    fn a_supplied_stats_key_needs_no_prefix_but_a_minimum_length() {
         let k = supplied_stats_key("sts_myownstats1").unwrap();
-        assert_eq!(k.plaintext, "sts_myownstats1");
         assert_eq!(k.hint, "myow");
         assert!(verify_key("sts_myownstats1", &k.hash_hex));
+        let k = supplied_stats_key("myownstats").unwrap();
+        assert_eq!(k.plaintext, "myownstats");
+        assert_eq!(k.hint, "myow");
         assert!(
-            supplied_stats_key("sk_myownstats1")
-                .unwrap_err()
-                .contains("sts_")
-        );
-        assert!(
-            supplied_stats_key("sts_short")
+            supplied_stats_key("short")
                 .unwrap_err()
                 .contains("at least")
         );
-        assert!(supplied_stats_key("sts_has space1").is_err());
-        assert!(supplied_stats_key("sts_with&amp1").is_err());
+        assert!(supplied_stats_key("has space1").is_err());
+        assert!(supplied_stats_key("with&amp1").is_err());
+        assert!(supplied_stats_key("a/path/key").is_err());
     }
 
     #[test]

@@ -754,11 +754,11 @@ struct CreateStream {
     /// The publisher key. Omit it to have one generated.
     ///
     /// A generated key is a single token (`live_…`), following OpenRTMP and
-    /// OpenIRL. A supplied key is validated, must be a token too and must start
-    /// with `live_`.
+    /// OpenIRL. A supplied key is validated and must be a token too; it needs no
+    /// prefix.
     publisher_key: Option<String>,
-    /// The stats key. Omit it to have one generated (`sts_…`). A supplied key must
-    /// start with `sts_` and is shown back once, like a generated one.
+    /// The stats key. Omit it to have one generated (`sts_…`). A supplied key needs
+    /// no prefix, must be at least 8 characters, and is shown back once.
     stats_key: Option<String>,
     name: Option<String>,
     description: Option<String>,
@@ -767,8 +767,8 @@ struct CreateStream {
     takeover: Option<i32>,
     /// SRT passphrase; encrypted at rest.
     passphrase: Option<String>,
-    /// Player keys, each starting with `play_`. Omit the field to have one
-    /// generated; send `[]` for a stream without players.
+    /// Player keys, any tokens. Omit the field to have one generated (`play_…`);
+    /// send `[]` for a stream without players.
     player_keys: Option<Vec<String>>,
 }
 
@@ -781,14 +781,13 @@ struct CreatedStream {
     player_keys: Vec<String>,
 }
 
-/// Validate supplied player keys: `play_` prefix, token rules, no duplicate in
+/// Validate supplied player keys: token rules, no duplicate in
 /// the list, and none owned by another stream (`own` is the stream being
 /// changed, whose current keys may be kept).
 fn check_player_keys(shared: &Shared, keys: &[String], own: Option<i64>) -> Result<(), Problem> {
     let mut seen = std::collections::HashSet::new();
     for key in keys {
-        crate::secret::validate_prefixed_stream_key(key, crate::secret::StreamKeyKind::Player)
-            .map_err(Problem::bad_request)?;
+        crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
         if !seen.insert(key.as_str()) {
             return Err(Problem::bad_request(format!(
                 "player key `{key}` is listed twice"
@@ -838,15 +837,11 @@ async fn create_stream(
 ) -> Result<(StatusCode, Json<CreatedStream>), Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
     // A generated key is the norm, following OpenRTMP and OpenIRL: one token, no
-    // path. A supplied key is validated the same way and must carry `live_`;
-    // only the one-way SLS import keeps older keys as they are.
+    // path. A supplied key is validated the same way; only generated keys carry
+    // the `live_` prefix.
     let publisher_key = match body.publisher_key.as_deref() {
         Some(key) => {
-            crate::secret::validate_prefixed_stream_key(
-                key,
-                crate::secret::StreamKeyKind::Publisher,
-            )
-            .map_err(Problem::bad_request)?;
+            crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
             key.to_string()
         }
         None => crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Publisher)
@@ -1001,8 +996,8 @@ async fn delete_stream(
 
 #[derive(Debug, Deserialize)]
 struct PlayerKeys {
-    /// The new list, each key starting with `play_`. Omit the field to replace the
-    /// list with one generated key.
+    /// The new list, any tokens. Omit the field to replace the list with one
+    /// generated `play_` key.
     player_keys: Option<Vec<String>>,
 }
 
@@ -1046,8 +1041,8 @@ async fn add_players(
 
 #[derive(Debug, Deserialize)]
 struct RotateStatsKey {
-    /// Your own stats key (`sts_…`). Omit it, or send no body, to have one
-    /// generated.
+    /// Your own stats key, any token of at least 8 characters. Omit it, or send
+    /// no body, to have one generated (`sts_…`).
     stats_key: Option<String>,
 }
 
@@ -2129,23 +2124,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_keys_are_accepted_with_their_prefix() {
+    async fn manual_keys_need_no_prefix() {
         let (app, shared, admin, _dir) = app();
         let (status, body) = send_json(
             &app,
             &admin,
             "POST",
             "/api/v1/streams",
-            r#"{"publisher_key":"live_mine","stats_key":"sts_mystatskey1","player_keys":["play_mine","play_mine-low"]}"#,
+            r#"{"publisher_key":"mine","stats_key":"mystatskey","player_keys":["watch1","watch1-low"]}"#,
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(field(&body, "publisher_key"), "live_mine");
-        assert_eq!(field(&body, "stats_key"), "sts_mystatskey1");
+        assert_eq!(field(&body, "publisher_key"), "mine");
+        assert_eq!(field(&body, "stats_key"), "mystatskey");
+        assert!(body.contains("\"watch1-low\""), "{body}");
         shared.auth.reload(shared.store.snapshot());
         let (status, body) = call(
             &app,
-            with_conn(Request::builder().uri("/stats?key=sts_mystatskey1")),
+            with_conn(Request::builder().uri("/stats?key=mystatskey")),
         )
         .await;
         assert_eq!(
@@ -2153,22 +2149,31 @@ mod tests {
             StatusCode::OK,
             "the supplied stats key must work: {body}"
         );
+        // A prefixed own key is just as fine.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_mine","stats_key":"sts_mystatskey1","player_keys":["play_mine"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
     #[tokio::test]
-    async fn manual_keys_without_their_prefix_are_rejected() {
+    async fn manual_keys_that_break_a_stream_id_are_rejected() {
         let (app, _, admin, _dir) = app();
-        for (json, prefix) in [
-            (r#"{"publisher_key":"mine"}"#, "live_"),
-            (r#"{"publisher_key":"play_mine"}"#, "live_"),
-            (r#"{"player_keys":["feed1"]}"#, "play_"),
+        for (json, reason) in [
+            (r#"{"publisher_key":"a/b"}"#, "token"),
             (r#"{"player_keys":["play/feed1"]}"#, "token"),
-            (r#"{"stats_key":"sk_mystatskey1"}"#, "sts_"),
-            (r#"{"stats_key":"sts_short"}"#, "at least"),
+            (r#"{"player_keys":["a,b"]}"#, "reserved"),
+            (r#"{"stats_key":"short"}"#, "at least"),
+            (r#"{"stats_key":"has space1"}"#, "whitespace"),
         ] {
             let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", json).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{json}: {body}");
-            assert!(body.contains(prefix), "{json}: {body}");
+            assert!(body.contains(reason), "{json}: {body}");
         }
         // Nothing was created by the rejected requests.
         let (_, body) = call(
@@ -2248,9 +2253,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let (status, body) =
-            send_json(&app, &admin, "POST", &uri, r#"{"player_keys":["feed1"]}"#).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, body) = send_json(
             &app,
             &admin,
@@ -2301,8 +2303,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(field(&body, "stats_key"), "sts_rotatedown1");
-        let (status, _) =
-            send_json(&app, &admin, "POST", &uri, r#"{"stats_key":"rotatedown1"}"#).await;
+        let (status, _) = send_json(&app, &admin, "POST", &uri, r#"{"stats_key":"short"}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         shared.auth.reload(shared.store.snapshot());
         for (key, expected) in [
