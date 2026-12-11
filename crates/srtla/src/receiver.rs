@@ -124,21 +124,6 @@ impl AckBatch {
             None
         }
     }
-
-    /// Emit a partial batch, or `None` when nothing is pending.
-    fn flush(&mut self) -> Option<Vec<u8>> {
-        if self.len == 0 {
-            return None;
-        }
-        let ack = packet::ack(&self.sequence_numbers[..self.len]);
-        self.len = 0;
-        ack
-    }
-
-    /// Sequence numbers waiting in this batch.
-    fn len(&self) -> usize {
-        self.len
-    }
 }
 
 /// Sequence numbers tracked per link for duplicate detection.
@@ -172,11 +157,6 @@ const QUALITY_GRACE: Duration = Duration::from_secs(10);
 
 /// Minimum packets in one window before its ratios mean anything.
 const QUALITY_MIN_PACKETS: u64 = 100;
-
-/// A partial ACK batch is flushed after this long without a new packet, so the
-/// sender gets the tail of a burst instead of keeping it in flight until the
-/// link times out.
-const ACK_FLUSH_AFTER: Duration = Duration::from_millis(100);
 
 /// Silence after which a link that sends again is treated as recovering.
 const RECOVERY_GAP: Duration = Duration::from_secs(5);
@@ -308,8 +288,6 @@ struct Link {
     last_seen: Instant,
     first_seen: Instant,
     ack: AckBatch,
-    /// When the first sequence of the pending ACK batch arrived.
-    ack_since: Option<Instant>,
     /// SRT data packets received on this link.
     packets: u64,
     /// Packets the sender marked as retransmissions (SRT MSGNO bit 26).
@@ -320,6 +298,10 @@ struct Link {
     duplicates: u64,
     /// Sequence numbers that arrived behind one already delivered.
     reordered: u64,
+    /// Non-retransmission packets in the quality window.
+    quality_packets: u64,
+    quality_reordered: u64,
+    quality_duplicates: u64,
     /// The last [`DUPLICATE_WINDOW_BITS`] SRT sequence numbers of this link.
     sequence_window: SequenceWindow,
     /// RFC 3550 inter-arrival jitter, smoothed, in milliseconds.
@@ -339,9 +321,9 @@ struct Link {
     /// Start of the current quality window.
     eval_at: Instant,
     /// `packets`, `reordered` and `duplicates` when the quality window opened.
-    eval_packets: u64,
-    eval_reordered: u64,
-    eval_duplicates: u64,
+    eval_quality_packets: u64,
+    eval_quality_reordered: u64,
+    eval_quality_duplicates: u64,
     /// Data packets per SRTLA ACK: `ACK_EVERY` on a healthy link.
     ack_stride: u32,
     /// ACK batch credit accumulated since the last ACK.
@@ -356,12 +338,14 @@ impl Link {
             last_seen: now,
             first_seen: now,
             ack: AckBatch::new(),
-            ack_since: None,
             packets: 0,
             retrans: 0,
             rtt_ms: None,
             duplicates: 0,
             reordered: 0,
+            quality_packets: 0,
+            quality_reordered: 0,
+            quality_duplicates: 0,
             sequence_window: SequenceWindow::new(),
             jitter_ms: None,
             last_data: None,
@@ -371,9 +355,9 @@ impl Link {
             throughput_kbit_s: None,
             owd_raw_ms: None,
             eval_at: now,
-            eval_packets: 0,
-            eval_reordered: 0,
-            eval_duplicates: 0,
+            eval_quality_packets: 0,
+            eval_quality_reordered: 0,
+            eval_quality_duplicates: 0,
             ack_stride: ACK_EVERY,
             ack_credit: 0,
             recovery_until: None,
@@ -397,13 +381,20 @@ impl Link {
             self.ack_credit = 0;
             self.close_quality_window(now);
         }
-        if !retransmission {
-            self.packets += 1;
+        self.packets += 1;
+        let arrival = self.sequence_window.observe(sequence);
+        match arrival {
+            Arrival::Duplicate => self.duplicates += 1,
+            Arrival::Reordered => self.reordered += 1,
+            Arrival::New => {}
         }
-        match self.sequence_window.observe(sequence) {
-            Arrival::Duplicate if !retransmission => self.duplicates += 1,
-            Arrival::Reordered if !retransmission => self.reordered += 1,
-            Arrival::Duplicate | Arrival::Reordered | Arrival::New => {}
+        if !retransmission {
+            self.quality_packets += 1;
+            match arrival {
+                Arrival::Duplicate => self.quality_duplicates += 1,
+                Arrival::Reordered => self.quality_reordered += 1,
+                Arrival::New => {}
+            }
         }
         if let Some(previous) = self.last_data {
             let interval = now.saturating_duration_since(previous);
@@ -433,12 +424,7 @@ impl Link {
     /// stride of 20 sends every second batch. Dropping a batch is the throttle:
     /// the sender's in-flight count for this link drains more slowly.
     fn ack_due(&mut self) -> bool {
-        self.ack_due_for(ACK_EVERY)
-    }
-
-    /// The same accounting for a batch of `packets` acknowledged packets.
-    fn ack_due_for(&mut self, packets: u32) -> bool {
-        self.ack_credit += packets;
+        self.ack_credit += ACK_EVERY;
         if self.ack_credit >= self.ack_stride {
             self.ack_credit -= self.ack_stride;
             true
@@ -460,9 +446,9 @@ impl Link {
     /// Advance the measurement window without changing the penalty.
     fn close_quality_window(&mut self, now: Instant) {
         self.eval_at = now;
-        self.eval_packets = self.packets;
-        self.eval_reordered = self.reordered;
-        self.eval_duplicates = self.duplicates;
+        self.eval_quality_packets = self.quality_packets;
+        self.eval_quality_reordered = self.quality_reordered;
+        self.eval_quality_duplicates = self.quality_duplicates;
     }
 }
 
@@ -954,44 +940,7 @@ impl Receiver {
             self.remove_group(key, actions);
         }
 
-        self.flush_acks(now, actions);
         self.evaluate_quality(now);
-    }
-
-    /// Send partial ACK batches that have waited long enough.
-    fn flush_acks(&mut self, now: Instant, actions: &mut Actions) {
-        for group in self.groups.values_mut() {
-            for (address, link) in &mut group.links {
-                let Some(since) = link.ack_since else {
-                    continue;
-                };
-                if now.saturating_duration_since(since) < ACK_FLUSH_AFTER {
-                    continue;
-                }
-                link.ack_since = None;
-                let pending = u32::try_from(link.ack.len()).unwrap_or(u32::MAX);
-                let due = if link.ack_stride == ACK_EVERY {
-                    link.ack_credit = 0;
-                    true
-                } else {
-                    link.ack_due_for(pending)
-                };
-                if due {
-                    if let Some(ack) = link.ack.flush() {
-                        self.counters.acks_sent += 1;
-                        actions.push(Action::Send {
-                            to: *address,
-                            datagram: ack,
-                        });
-                    }
-                } else {
-                    // Charged like a full batch: a demoted link must not get
-                    // a free ACK for every short burst.
-                    let _ = link.ack.flush();
-                    self.counters.acks_throttled += 1;
-                }
-            }
-        }
     }
 
     /// Re-weight every link from local measurements, once per quality period.
@@ -1030,15 +979,17 @@ impl Receiver {
                     reset.push(*address);
                     continue;
                 }
-                let packets = link.packets - link.eval_packets;
+                let packets = link.quality_packets - link.eval_quality_packets;
                 if packets < QUALITY_MIN_PACKETS {
                     // Too little traffic to judge: close the window as clean
                     // rather than letting a penalty outlive its evidence.
                     reset.push(*address);
                     continue;
                 }
-                let reorder = (link.reordered - link.eval_reordered) as f64 / packets as f64;
-                let duplicate = (link.duplicates - link.eval_duplicates) as f64 / packets as f64;
+                let reorder =
+                    (link.quality_reordered - link.eval_quality_reordered) as f64 / packets as f64;
+                let duplicate = (link.quality_duplicates - link.eval_quality_duplicates) as f64
+                    / packets as f64;
                 samples.push((*address, reorder, duplicate));
             }
             for address in reset {
@@ -1096,18 +1047,12 @@ impl Receiver {
             .values()
             .flat_map(|group| group.links.values())
             .filter_map(|link| link.last_seen.checked_add(self.config.link_timeout));
-        let acks = self
-            .groups
-            .values()
-            .flat_map(|group| group.links.values())
-            .filter_map(|link| link.ack_since)
-            .filter_map(|since| since.checked_add(ACK_FLUSH_AFTER));
         let quality = if self.config.ack_throttle && !self.groups.is_empty() {
             Some(self.quality_at)
         } else {
             None
         };
-        pending.chain(links).chain(acks).chain(quality).min()
+        pending.chain(links).chain(quality).min()
     }
 
     /// The addresses of every link in a group. Used to fan out upstream
@@ -1160,7 +1105,6 @@ impl Receiver {
             let sequence = srt_sequence(bytes);
             link.observe_data(bytes.len(), sequence, now, retransmission);
             if let Some(ack) = link.ack.push(sequence) {
-                link.ack_since = None;
                 if link.ack_due() {
                     self.counters.acks_sent += 1;
                     actions.push(Action::Send {
@@ -1170,10 +1114,6 @@ impl Receiver {
                 } else {
                     self.counters.acks_throttled += 1;
                 }
-            } else {
-                // The timer measures silence since the last packet, so the
-                // flush only closes a burst tail.
-                link.ack_since = Some(now);
             }
             self.counters.data_forwarded += 1;
         } else {
@@ -1671,8 +1611,10 @@ mod tests {
         let _ = handle(&mut receiver, from, &rexmit, now);
         assert_eq!(receiver.link_stats(group, now)[0].retrans_pkts, 1);
         let state = link_state(&receiver, group, from);
-        assert_eq!(state.reordered, 0, "a retransmission is not a path defect");
-        assert_eq!(state.packets, 1, "and not a quality sample");
+        assert_eq!(state.reordered, 1, "the public counter still sees it");
+        assert_eq!(state.quality_reordered, 0, "quality ignores it");
+        assert_eq!(state.quality_packets, 1, "and the denominator excludes it");
+        assert_eq!(state.packets, 2, "both packets arrived");
     }
 
     #[test]
@@ -2409,34 +2351,32 @@ mod tests {
     }
 
     #[test]
-    fn reg_ack_partial_batch_is_flushed_by_the_timer() {
+    fn reg_ack_partial_batch_stays_pending() {
         let (mut receiver, now) = harness();
         let from = addr(1);
         one_link(&mut receiver, from, now);
         for sequence in 0..5 {
             let _ = handle(&mut receiver, from, &data_packet(sequence), now);
         }
-        let actions = tick(&mut receiver, now + ACK_FLUSH_AFTER / 2);
-        assert!(acked_sequences(&actions).is_empty(), "not before the timer");
-        let actions = tick(&mut receiver, now + ACK_FLUSH_AFTER);
-        assert_eq!(acked_sequences(&actions), (0..5).collect::<Vec<_>>());
-        let at = now + ACK_FLUSH_AFTER;
+        let actions = tick(&mut receiver, now + Duration::from_secs(1));
+        assert!(
+            acked_sequences(&actions).is_empty(),
+            "no timer flush is required"
+        );
         let mut acked = Vec::new();
-        for sequence in 5..15 {
-            acked = acked_sequences(&handle(&mut receiver, from, &data_packet(sequence), at));
+        for sequence in 5..10 {
+            acked = acked_sequences(&handle(&mut receiver, from, &data_packet(sequence), now));
         }
-        assert_eq!(acked, (5..15).collect::<Vec<_>>());
+        assert_eq!(acked, (0..10).collect::<Vec<_>>());
     }
 
     #[test]
-    fn next_deadline_includes_the_ack_flush() {
+    fn next_deadline_includes_the_quality_pass() {
         let (mut receiver, now) = harness();
         let from = addr(1);
         one_link(&mut receiver, from, now);
-        for sequence in 0..5 {
-            let _ = handle(&mut receiver, from, &data_packet(sequence), now);
-        }
-        assert_eq!(receiver.next_deadline(), Some(now + ACK_FLUSH_AFTER));
+        assert_eq!(receiver.next_deadline(), Some(receiver.quality_at));
+        assert!(receiver.quality_at <= now + Duration::from_secs(5));
     }
 
     #[test]
@@ -2797,21 +2737,6 @@ mod tests {
             ACK_EVERY,
             "reordering inside the recovery period does not re-penalize"
         );
-    }
-
-    #[test]
-    fn a_throttled_link_is_charged_for_partial_flushes() {
-        let (mut receiver, now) = harness();
-        let group = two_links(&mut receiver, now);
-        let at = now + Duration::from_secs(12);
-        reordering_load(&mut receiver, at);
-        let _ = tick(&mut receiver, at);
-        assert!(link_state(&receiver, group, addr(1)).ack_stride > ACK_EVERY);
-        let throttled = receiver.counters().acks_throttled;
-        // Five packets, then a timer flush: too little credit, so it is held.
-        feed(&mut receiver, addr(1), 400..=405, at);
-        let _ = tick(&mut receiver, at + ACK_FLUSH_AFTER);
-        assert!(receiver.counters().acks_throttled > throttled);
     }
 
     #[test]

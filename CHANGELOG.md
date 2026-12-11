@@ -33,8 +33,6 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - Link-quality ACK throttle: a link that reorders or duplicates more than its
   peers gets fewer SRTLA ACKs (`[srtla.receiver] ack_throttle`, default on). It
   uses local arrival order only; sender-reported values never steer it.
-- ACK timer flush: a partial ACK batch is sent after 100 ms without a new
-  packet, so the sender gets the tail of a burst.
 - UDP sockets request 4 MiB send and receive buffers (the kernel may cap them),
   so bonded bursts are not dropped before the receiver sees them.
 - Link recovery: a link that resumes after 5 s of silence gets a clean throttle

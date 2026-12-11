@@ -133,7 +133,7 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | ACK-06 | ACK sent within one second | `reg_ack_06_ack_is_sent_in_the_same_call_as_the_tenth_packet` |
 | ACK-07 | Arrival order | `reg_ack_07_sequence_numbers_in_arrival_order` |
 | ACK (OBS) | ACK only on the acknowledged link | `reg_ack_is_sent_only_on_the_acknowledged_link` |
-| ACK (OBS) | Partial batch is flushed after 100 ms | `reg_ack_partial_batch_is_flushed_by_the_timer` |
+| ACK (OBS) | Partial batch stays pending | `reg_ack_partial_batch_stays_pending` |
 | ACK (SRT) | Sequence is bytes 0..3 with the top bit masked | `reg_ack_sequence_masks_top_bit` |
 | SEC-01 | Group ID never logged in readable form | `reg_sec_01_group_id_is_redacted_in_debug_output` |
 | SEC-02 | ID comparison constant-time | `reg_sec_02_id_comparison_is_constant_time_over_all_bytes` |
@@ -198,11 +198,10 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
 2. **Pending group removal.** A pending group has no links, so it is removed by
    its own pending timeout, not by a link timeout. Once established, the group
    is removed when its last link times out. Default pending timeout is 10 s.
-3. **ACK timer flush.** A partial batch is flushed after 100 ms without a
-   new packet (`ACK_FLUSH_AFTER`), so the tail of a burst is acknowledged
-   instead of waiting for the next packet. The specification permits both. A
-   completed batch that the ACK throttle holds back is dropped on purpose
-   (see 5).
+3. **ACK timer flush.** Not implemented: a partial batch waits for more
+   packets. The specification permits this (the observed sender tolerated five
+   unacknowledged packets). A batch that is never completed is lost with the
+   link.
 4. **16+ links.** `max_links_per_group` defaults to 32 and is configurable. A
    link that would exceed it receives REG_ERR.
 5. **ACK throttle.** A completed ACK batch may be held back on a link whose

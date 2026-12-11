@@ -58,8 +58,6 @@ Rules enforced in `crates/srtla/src/receiver.rs`:
 
 Every SRT data packet on a registered link is forwarded **unchanged** to the group's
 upstream socket, and every tenth one produces a 44-byte SRTLA ACK on the same link.
-A partial batch is flushed after 100 ms without a new packet, so the tail of a burst
-is not held until the link times out.
 
 **Retransmissions count.** `D-6` is the rule implementations get wrong: a
 retransmitted SRT packet is a new packet on that link and must enter the ACK batch.
@@ -78,8 +76,9 @@ throttles ACKs on a link that is clearly worse than its peers:
 
 - Every 5 s it compares each link's **reordering** and **duplicate** ratios with the
   median of the other links in the same group. Both come from arrival order only.
-- A link at twice the peer median (at least 5 %) drops to one ACK per 20 packets; at
-  four times (at least 15 %) to one per 30 or 40.
+- Each ratio scores on its own: at twice the peer median (at least 5 %) one point,
+  at four times (at least 15 %) two. The points add and are capped at three, so
+  one bad ratio gives stride 20 or 30 and both give 40.
 - A group with one link is never throttled: there is nowhere to move traffic.
 - A link is not throttled for its first 10 s, needs 100 packets in a window before
   its ratios count, and gets a clean window when it goes idle.
