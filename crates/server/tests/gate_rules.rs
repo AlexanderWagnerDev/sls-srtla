@@ -28,14 +28,14 @@ fn stream() -> StreamDef {
         publisher_key: "live_test_a".into(),
         name: None,
         description: None,
-        stats_key_hash: server::secret::hash_key("sk_test"),
-        stats_key_hint: "sk_t".into(),
+        stats_key_hash: server::secret::hash_key("sts_test"),
+        stats_key_hint: "sts_t".into(),
         passphrase_enc: None,
         max_bitrate_kbps: None,
         max_players: None,
         takeover: 1,
         active: true,
-        player_keys: vec!["play/a".into()],
+        player_keys: vec!["play_a".into()],
     }
 }
 
@@ -158,7 +158,7 @@ fn a_player_key_cannot_publish_on_either_listener() {
             "198.51.100.9:5000"
         };
         assert!(
-            g.authenticate(&info(peer, "play/a")).is_err(),
+            g.authenticate(&info(peer, "play_a")).is_err(),
             "{kind:?} let a player key publish"
         );
     }

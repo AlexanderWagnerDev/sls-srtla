@@ -212,6 +212,8 @@ pub enum DbError {
     Secret(#[from] SecretError),
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Result of opening the database.
@@ -626,10 +628,45 @@ impl Store {
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
     ) -> Result<(i64, GeneratedKey), DbError> {
+        let stats = secret::generate_key(STATS_PREFIX)?;
+        self.create_stream_with_stats_key(
+            publisher_key,
+            name,
+            description,
+            max_bitrate_kbps,
+            max_players,
+            takeover,
+            passphrase,
+            secrets,
+            stats,
+            &[],
+        )
+    }
+
+    /// Create a stream definition with a given stats key, generated or supplied
+    /// by the operator (see [`secret::supplied_stats_key`]).
+    ///
+    /// # Errors
+    /// Fails for a duplicate publisher key, a stats key another active stream
+    /// already uses, a player key another stream owns, or a database error.
+    /// Nothing is written when it fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_stream_with_stats_key(
+        &self,
+        publisher_key: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        max_bitrate_kbps: Option<u32>,
+        max_players: Option<usize>,
+        takeover: i32,
+        passphrase: Option<&str>,
+        secrets: Option<&SecretBox>,
+        stats: GeneratedKey,
+        player_keys: &[String],
+    ) -> Result<(i64, GeneratedKey), DbError> {
         if publisher_key.trim().is_empty() {
             return Err(DbError::Invalid("publisher_key must not be empty".into()));
         }
-        let stats = secret::generate_key(STATS_PREFIX)?;
         let passphrase_enc = match (passphrase, secrets) {
             (Some(p), Some(s)) if !p.is_empty() => Some(s.seal(p)?),
             (Some(_), None) => {
@@ -639,8 +676,12 @@ impl Store {
             }
             _ => None,
         };
-        let conn = self.conn.lock();
-        conn.execute(
+        // One transaction for the stream and its player keys: a taken player key
+        // rolls the stream back instead of leaving it behind without players.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
+        tx.execute(
             "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
              passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
@@ -656,7 +697,23 @@ impl Store {
                 takeover
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        for key in player_keys {
+            if key.trim().is_empty() {
+                return Err(DbError::Invalid("a player key must not be empty".into()));
+            }
+            tx.execute(
+                "INSERT INTO player_keys(stream_id, player_key) VALUES (?1, ?2)",
+                params![id, key],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
+                    DbError::Conflict(format!("player key `{key}` already exists"))
+                }
+                other => DbError::Sqlite(other),
+            })?;
+        }
+        tx.commit()?;
         drop(conn);
         self.reload()?;
         Ok((id, stats))
@@ -688,14 +745,46 @@ impl Store {
         Ok(())
     }
 
+    /// The stream that owns a player key, if any.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
+    pub fn player_key_owner(&self, key: &str) -> Result<Option<i64>, DbError> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT stream_id FROM player_keys WHERE player_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Rotate a stream's stats key; the new key is returned exactly once.
     ///
     /// # Errors
     /// Fails for an unknown stream.
     pub fn rotate_stats_key(&self, stream_id: i64) -> Result<GeneratedKey, DbError> {
         let stats = secret::generate_key(STATS_PREFIX)?;
-        let conn = self.conn.lock();
-        let changed = conn.execute(
+        self.set_stats_key(stream_id, stats)
+    }
+
+    /// Replace a stream's stats key with a given one, generated or supplied by
+    /// the operator. The old key stops working immediately.
+    ///
+    /// # Errors
+    /// Fails for an unknown stream or a stats key another active stream uses.
+    pub fn set_stats_key(
+        &self,
+        stream_id: i64,
+        stats: GeneratedKey,
+    ) -> Result<GeneratedKey, DbError> {
+        // IMMEDIATE takes the write lock before the check, so a panel writing to
+        // the same file cannot slip the same key in between check and update.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_stats_key_unused(&tx, &stats.hash_hex, Some(stream_id))?;
+        let changed = tx.execute(
             "UPDATE streams SET stats_key_hash = ?1, stats_key_hint = ?2, updated_at = datetime('now') WHERE id = ?3",
             params![stats.hash_hex, stats.hint, stream_id],
         )?;
@@ -704,6 +793,7 @@ impl Store {
                 "stream {stream_id} does not exist"
             )));
         }
+        tx.commit()?;
         drop(conn);
         self.reload()?;
         Ok(stats)
@@ -1050,6 +1140,29 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> 
     Ok(n > 0)
 }
 
+/// Refuse a stats key that another active stream already uses: `/stats?key=`
+/// resolves a key to exactly one stream, so a shared key would be ambiguous.
+fn ensure_stats_key_unused(
+    conn: &Connection,
+    hash_hex: &str,
+    except: Option<i64>,
+) -> Result<(), DbError> {
+    let taken: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM streams WHERE stats_key_hash = ?1 AND active = 1 \
+             AND id != COALESCE(?2, -1) LIMIT 1",
+            params![hash_hex, except],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if taken.is_some() {
+        return Err(DbError::Conflict(
+            "stats_key is already used by another stream".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Create the own schema and additive migrations.
 fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
@@ -1115,10 +1228,12 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 ///
 /// The import groups players under their publisher and carries player keys over
 /// unchanged. API-key hashes are carried over verbatim, so imported API keys keep
-/// working without being reissued. Publisher keys are **reissued as tokens**: the
-/// SLS publisher string (often `domain/app/stream`) becomes the stream name, so the
-/// mapping from the old sender configuration to the new token is visible in
-/// `GET /api/v1/streams`.
+/// working without being reissued. A publisher id that is already a valid token is
+/// kept; a path (often `domain/app/stream`) or an id with reserved characters is
+/// **reissued as a `live_` token**. The SLS publisher string becomes the stream
+/// name either way, so the mapping from the old sender configuration to the key is
+/// visible in `GET /api/v1/streams`. Imported keys are not forced onto the
+/// `live_`/`play_` prefixes, so migrated senders and players keep working.
 fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error> {
     let has_stream_ids = table_exists(conn, "stream_ids")?;
     let mut streams = 0usize;

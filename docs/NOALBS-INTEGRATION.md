@@ -53,7 +53,7 @@ Proposed configuration, not usable until a NOALBS build includes the adapter:
 {
   "streamServer": {
     "type": "SlsSrtla",
-    "statsUrl": "https://relay.example/stats?key=sk_REPLACE_ME"
+    "statsUrl": "https://relay.example/stats?key=sts_REPLACE_ME"
   },
   "name": "sls-srtla",
   "priority": 0,

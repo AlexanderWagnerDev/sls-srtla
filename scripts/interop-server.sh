@@ -18,6 +18,16 @@ ENCODER_START_S=10
 STABLE_S=5
 #
 # The profile comes from the environment (the workflow matrix sets it):
+#   PROFILE_TRANSPORT    srtla (default) - the client publishes through the
+#                                   SRTLA port; the SRT ingest stays on loopback,
+#                                   so an app cannot bypass SRTLA by accident.
+#                        srt     - the client publishes plain SRT straight to
+#                                   the ingest port, which then listens on every
+#                                   interface (the emulators reach the host
+#                                   through a non-loopback address).
+#                        The verdict also checks the path: an srt publisher
+#                        must not have opened an SRTLA link, an srtla
+#                        publisher must have opened at least one.
 #   PROFILE_LATENCY_MS   ingest latency offered and required by the server.
 #                        SRT negotiates the larger of both sides, so this is the
 #                        lower bound of the connection's latency for every app.
@@ -38,8 +48,9 @@ STABLE_S=5
 # script enables for the worker): a warning alone, or a publisher that left
 # for another reason, is not proof that the limit was enforced.
 #
-# `start` writes <work-dir>/env with API, ADMIN, KEY, SRTLA, INGEST, EGRESS and
-# PID, for the client drivers to source.
+# `start` writes <work-dir>/env with API, ADMIN, KEY, SRTLA, INGEST, EGRESS,
+# TRANSPORT, PUBLISH_PORT (the port the client publishes to: SRTLA or INGEST)
+# and PID, for the client drivers to source.
 set -uo pipefail
 
 cmd=${1:?start|assert|stop}
@@ -66,12 +77,18 @@ start)
   mkdir -p "$WORK"
   LATENCY=${PROFILE_LATENCY_MS:-500}
   LIMIT=${PROFILE_LIMIT_KBPS:-0}
+  TRANSPORT=${PROFILE_TRANSPORT:-srtla}
+  case "$TRANSPORT" in
+    srtla) INGEST_HOST=127.0.0.1 ;;
+    srt) INGEST_HOST=0.0.0.0 ;;
+    *) echo "::error::unknown PROFILE_TRANSPORT=$TRANSPORT (srtla, srt)"; exit 2 ;;
+  esac
   read -r API INGEST EGRESS SRTLA <<< "$(free_ports tcp udp udp udp)"
   # SRTLA listens on every interface: the Android emulator reaches the host at
   # 10.0.2.2, the iOS simulator shares the host's loopback.
   cat > "$WORK/config.toml" <<EOF
 [ingest]
-listen = "127.0.0.1:$INGEST"
+listen = "$INGEST_HOST:$INGEST"
 latency_ms = $LATENCY
 peer_latency_ms = $LATENCY
 
@@ -139,6 +156,8 @@ KEY=$KEY
 SRTLA=$SRTLA
 INGEST=$INGEST
 EGRESS=$EGRESS
+TRANSPORT=$TRANSPORT
+PUBLISH_PORT=$([ "$TRANSPORT" = srt ] && echo "$INGEST" || echo "$SRTLA")
 PID=$PID
 EOF
   then
@@ -146,7 +165,7 @@ EOF
     kill -9 "$PID" 2>/dev/null
     exit 1
   fi
-  echo "server: SRTLA :$SRTLA, latency ${LATENCY} ms, limit ${LIMIT} kbps, stream key $KEY"
+  echo "server: transport $TRANSPORT, SRTLA :$SRTLA, SRT ingest $INGEST_HOST:$INGEST, latency ${LATENCY} ms, limit ${LIMIT} kbps, stream key $KEY"
   ;;
 
 assert)
@@ -238,6 +257,22 @@ assert)
   done
   m=$(measured)
   if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
+  # The path the publisher took: SRTLA links opened during the run.
+  links=$(curl -fsS --max-time 5 "http://127.0.0.1:$API/metrics" 2>/dev/null |
+    awk '$1=="srtla_links_added_total"{print $2; exit}')
+  echo "transport ${TRANSPORT:-srtla}: SRTLA links added ${links:-unknown}"
+  if [ "$result" = pass ]; then
+    if [ -z "$links" ]; then
+      echo "::error::/metrics did not report srtla_links_added_total; the path cannot be checked"
+      result=path
+    elif [ "${TRANSPORT:-srtla}" = srt ] && [ "$links" -gt 0 ]; then
+      echo "::error::a plain SRT cell opened $links SRTLA link(s): the client did not publish plain SRT"
+      result=path
+    elif [ "${TRANSPORT:-srtla}" = srtla ] && [ "$links" -eq 0 ]; then
+      echo "::error::an SRTLA cell opened no SRTLA link: the client bypassed SRTLA"
+      result=path
+    fi
+  fi
   echo "measured publisher bitrate: ${peak:-none} kbit/s (highest bitrate window seen), limit ${PROFILE_LIMIT_KBPS:-0} kbit/s"
   echo "--- streams ---"
   streams | head -c 600; echo
@@ -251,6 +286,9 @@ assert)
       echo "ok: the publisher arrived, exceeded limits.max_bitrate_kbps and the server disconnected it (expected)"
       grep -m1 'bitrate limit exceeded' "$WORK/server.log"
       plain_log | grep 'publisher socket closed' | grep -m1 'why=Evicted'
+      ;;
+    *:path)
+      exit 1
       ;;
     live:no-media)
       echo "::error::the publisher connected but sent no media: ${peak:-0} kbit/s, at least ${PROFILE_MIN_KBPS:-50} required"

@@ -2,18 +2,24 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# Interop matrix and soak test, client "srtla_send": a real SRTLA sender over
-# two uplinks, fed by a paced SRT encoder at the profile's bitrate and latency.
+# Interop matrix and soak test for the command-line senders: a real SRTLA
+# sender over two uplinks, or a plain SRT sender straight to the ingest port,
+# at the profile's bitrate and latency. The same run, samples and verdicts
+# apply to both transports; only the link drop-outs need SRTLA.
 #
-# SENDER_KIND selects the sender's command line (default: irlserver):
-#   irlserver  irlserver/srtla_send
-#   belabox    BELABOX/srtla_send (C)
+# SENDER_KIND selects the sender (default: irlserver):
+#   irlserver  irlserver/srtla_send, fed by paced_caller       (SRTLA)
+#   belabox    BELABOX/srtla_send (C), fed by paced_caller     (SRTLA)
+#   direct     paced_caller straight to the SRT ingest          (plain SRT)
+#   ffmpeg     ffmpeg with libsrt, x264 test pattern, CBR,
+#              straight to the SRT ingest                       (plain SRT)
 #
 # srtla_send produces no media itself: it accepts one SRT connection locally and
 # spreads it over several uplinks. The encoder in front of it is
 # crates/server/examples/paced_caller.rs.
 #
-# Usage: matrix-srtla-send.sh <srtla_send> <server> <paced_caller> [artifact-dir]
+# Usage: matrix-srtla-send.sh <srtla_send|-> <server> <paced_caller> [artifact-dir]
+#        (the first argument is ignored for direct and ffmpeg)
 #
 # Profile (see interop-server.sh): PROFILE_LATENCY_MS, PROFILE_BITRATE_KBPS,
 # PROFILE_LIMIT_KBPS, PROFILE_EXPECT.
@@ -34,6 +40,9 @@
 # until its time is up. Samples go to samples.csv in the artifacts.
 #
 # Drop-outs use iptables on the loopback interface (Linux, root or sudo -n).
+#
+# PROFILE_TRANSPORT is set from SENDER_KIND (srt for direct and ffmpeg), so
+# interop-server.sh checks that the publisher took the intended path.
 set -uo pipefail
 
 # The sender's argv is the only per-sender difference, in one place so the
@@ -47,8 +56,33 @@ sender_argv() {
       # No listen-address flag: BELABOX's SRT listener is INADDR_ANY.
       CMD=("$SENDER" "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE")
       ;;
+    direct | ffmpeg)
+      # No SRTLA sender: the encoder publishes plain SRT itself.
+      CMD=()
+      ;;
     *)
       return 2
+      ;;
+  esac
+}
+
+# The encoder's argv. paced_caller for every kind but ffmpeg; TARGET is the
+# local srtla_send port (SRTLA) or the server's ingest port (plain SRT).
+encoder_argv() {
+  case "$SENDER_KIND" in
+    ffmpeg)
+      # ffmpeg's SRT latency is in microseconds. CBR (nal-hrd) keeps the rate
+      # the server measures close to the profile's bitrate.
+      ENC=(ffmpeg -hide_banner -loglevel warning -nostdin -re
+        -f lavfi -i "testsrc2=size=1280x720:rate=30"
+        -f lavfi -i "sine=frequency=1000:sample_rate=48000"
+        -t "$DURATION" -c:v libx264 -preset ultrafast -tune zerolatency -g 60
+        -b:v "${BITRATE}k" -minrate "${BITRATE}k" -maxrate "${BITRATE}k" -bufsize "${BITRATE}k"
+        -x264-params nal-hrd=cbr -c:a aac -b:a 128k
+        -f mpegts "srt://127.0.0.1:$TARGET?streamid=$KEY&latency=$((LATENCY * 1000))&pkt_size=1316")
+      ;;
+    *)
+      ENC=("$CALLER" "$TARGET" "$KEY" "$BITRATE" "$LATENCY" "$DURATION")
       ;;
   esac
 }
@@ -69,6 +103,21 @@ if [ "${1:-}" = --self-test ]; then
   sender_argv
   [ "${#CMD[@]}" = 5 ] && [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = "$LOCAL" ] &&
     ok sender_kind_belabox_has_no_listen_addr || bad sender_kind_belabox_has_no_listen_addr
+  for kind in direct ffmpeg; do
+    SENDER_KIND=$kind
+    sender_argv
+    [ $? -eq 0 ] && [ "${#CMD[@]}" = 0 ] &&
+      ok "sender_kind_${kind}_starts_no_srtla_sender" || bad "sender_kind_${kind}_starts_no_srtla_sender"
+  done
+  CALLER=/stub/paced_caller TARGET=4001 KEY=live_x BITRATE=2500 LATENCY=500 DURATION=25
+  SENDER_KIND=direct
+  encoder_argv
+  [ "${ENC[*]}" = "/stub/paced_caller 4001 live_x 2500 500 25" ] &&
+    ok encoder_direct_is_paced_caller_to_the_target || bad encoder_direct_is_paced_caller_to_the_target
+  SENDER_KIND=ffmpeg
+  encoder_argv
+  [ "${ENC[0]}" = ffmpeg ] && [ "${ENC[-1]}" = "srt://127.0.0.1:4001?streamid=live_x&latency=500000&pkt_size=1316" ] &&
+    ok encoder_ffmpeg_publishes_srt_with_latency_in_us || bad encoder_ffmpeg_publishes_srt_with_latency_in_us
   SENDER_KIND=unknown
   sender_argv
   [ $? -eq 2 ] && ok sender_kind_unknown_exits_2 || bad sender_kind_unknown_exits_2
@@ -113,6 +162,20 @@ finish() {
   rm -rf "$WORK"
 }
 trap finish EXIT
+
+SENDER_KIND=${SENDER_KIND:-irlserver}
+case "$SENDER_KIND" in
+  direct | ffmpeg) export PROFILE_TRANSPORT=srt ;;
+  *) export PROFILE_TRANSPORT=srtla ;;
+esac
+if [ "$PROFILE_TRANSPORT" = srt ] && [ "$FLAP_DOWN" -gt 0 ]; then
+  echo "::error::link drop-outs need SRTLA uplinks; SENDER_KIND=$SENDER_KIND publishes plain SRT"
+  exit 2
+fi
+if [ "$SENDER_KIND" = ffmpeg ] && ! ffmpeg -hide_banner -protocols 2>/dev/null | grep -qx ' *srt'; then
+  echo "::error::this ffmpeg has no SRT protocol (built without libsrt)"
+  exit 2
+fi
 
 bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 # shellcheck disable=SC1091
@@ -160,23 +223,29 @@ fi
 # that for short custom runs).
 MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
-SENDER_KIND=${SENDER_KIND:-irlserver}
 SRTLA_HOST=127.0.0.1
 UPLINKS_FILE=$WORK/uplinks.txt
-echo "== $SENDER_KIND srtla_send ($(tr '\n' ' ' < "$UPLINKS_FILE")) -> :$SRTLA"
-sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, belabox)"; exit 2; }
-RUST_LOG=info "${CMD[@]}" > "$WORK/sender.log" 2>&1 &
-PIDS+=($!)
+sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, belabox, direct, ffmpeg)"; exit 2; }
+if [ "$PROFILE_TRANSPORT" = srt ]; then
+  # Plain SRT: the encoder publishes to the ingest port itself.
+  TARGET=$INGEST
+  echo "== $SENDER_KIND: plain SRT -> ingest :$INGEST"
+else
+  TARGET=$LOCAL
+  echo "== $SENDER_KIND srtla_send ($(tr '\n' ' ' < "$UPLINKS_FILE")) -> :$SRTLA"
+  RUST_LOG=info "${CMD[@]}" > "$WORK/sender.log" 2>&1 &
+  PIDS+=($!)
 
-for _ in $(seq 1 150); do
-  grep -q 'connection established' "$WORK/sender.log" && break
-  kill -0 "${PIDS[0]}" 2>/dev/null || break
-  sleep 0.1
-done
-if ! grep -q 'connection established' "$WORK/sender.log"; then
-  echo "::error::srtla_send never registered with the server"
-  tail -30 "$WORK/sender.log"
-  exit 1
+  for _ in $(seq 1 150); do
+    grep -q 'connection established' "$WORK/sender.log" && break
+    kill -0 "${PIDS[0]}" 2>/dev/null || break
+    sleep 0.1
+  done
+  if ! grep -q 'connection established' "$WORK/sender.log"; then
+    echo "::error::srtla_send never registered with the server"
+    tail -30 "$WORK/sender.log"
+    exit 1
+  fi
 fi
 
 if [ "$FLAP_DOWN" -gt 0 ]; then
@@ -192,7 +261,8 @@ fi
 
 echo "== encoder: ${BITRATE} kbit/s, latency ${LATENCY} ms, ${DURATION} s"
 ENCODER_END=$(($(date +%s) + DURATION))
-"$CALLER" "$LOCAL" "$KEY" "$BITRATE" "$LATENCY" "$DURATION" > "$WORK/encoder.log" 2>&1 &
+encoder_argv
+"${ENC[@]}" > "$WORK/encoder.log" 2>&1 &
 ENCODER=$!
 PIDS+=("$ENCODER")
 
@@ -301,6 +371,9 @@ while kill -0 "$ENCODER" 2>/dev/null; do
   sleep 1
 done
 unblock_all
+wait "$ENCODER" 2>/dev/null
+ENCODER_RC=$?
+ENCODER_DONE=$(date +%s)
 # A link that returned in the last seconds of the run had no time to register.
 if [ -n "$PENDING_ADDED" ] && [ $((ENCODER_END - UP_AT)) -lt 10 ]; then
   UNCHECKED=1
@@ -308,15 +381,32 @@ fi
 
 echo "--- encoder ---"
 cat "$WORK/encoder.log"
-echo "--- srtla_send (tail) ---"
-tail -10 "$WORK/sender.log"
+if [ -f "$WORK/sender.log" ]; then
+  echo "--- srtla_send (tail) ---"
+  tail -10 "$WORK/sender.log"
+fi
 echo "--- samples (first and last) ---"
 head -3 "$WORK/samples.csv"
 tail -2 "$WORK/samples.csv"
 
 fail=0
-if ! grep -q '(time ran out)' "$WORK/encoder.log"; then
+if [ "$SENDER_KIND" = ffmpeg ]; then
+  # ffmpeg ends with 0 after -t; an earlier end or an error status means the
+  # connection broke. -re paces it in real time, so it cannot finish early.
+  if [ "$ENCODER_RC" -ne 0 ] || [ "$ENCODER_DONE" -lt $((ENCODER_END - 3)) ]; then
+    echo "::error::ffmpeg ended before its time was up (exit $ENCODER_RC, $((ENCODER_END - ENCODER_DONE)) s early)"
+    fail=1
+  fi
+elif ! grep -q '(time ran out)' "$WORK/encoder.log"; then
   echo "::error::the encoder's connection ended before its time was up"
+  fail=1
+fi
+# The path, again for the whole run: plain SRT must never open an SRTLA link.
+if ! links=$(need_metric srtla_links_added_total); then
+  echo "::error::cannot read srtla_links_added_total to check the whole run's path"
+  fail=1
+elif [ "$PROFILE_TRANSPORT" = srt ] && [ "$links" != 0 ]; then
+  echo "::error::a plain SRT run opened ${links} SRTLA link(s)"
   fail=1
 fi
 if [ "$SAMPLES" -lt 1 ]; then

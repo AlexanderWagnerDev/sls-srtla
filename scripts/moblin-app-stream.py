@@ -5,7 +5,7 @@
 
 Moblin documents a settings import through its URL scheme,
 `moblin://?<URL-encoded JSON>` (README, "Import settings using moblin://"). The
-JSON creates a selected SRTLA stream with the profile's video bitrate and SRT
+JSON creates a selected SRTLA (or, with TRANSPORT=srt, plain SRT) stream with the profile's video bitrate and SRT
 latency, so no form has to be filled. The app asks before it applies imported
 settings; Appium taps that confirmation and then the go-live control.
 
@@ -13,8 +13,9 @@ Every screen is saved to the artifact directory, so a failing run shows where
 it stopped. Whether the run passed is decided by the server (interop-server.sh
 assert), not by this script.
 
-Usage: moblin-app-stream.py <bundle-id> <stream-key> <srtla-port> [artifact-dir]
-Profile: PROFILE_BITRATE_KBPS, PROFILE_LATENCY_MS.
+Usage: moblin-app-stream.py <bundle-id> <stream-key> <port> [artifact-dir]
+Profile: PROFILE_BITRATE_KBPS, PROFILE_LATENCY_MS. TRANSPORT: srtla (default)
+or srt; <port> is the server's SRTLA port or its SRT ingest port accordingly.
 """
 import json
 import os
@@ -36,6 +37,9 @@ APPIUM_URL = os.environ.get("APPIUM_URL", "http://127.0.0.1:4723")
 SERVER_HOST = os.environ.get("SERVER_HOST", "127.0.0.1")
 BITRATE_KBPS = int(os.environ.get("PROFILE_BITRATE_KBPS", "2500"))
 LATENCY_MS = int(os.environ.get("PROFILE_LATENCY_MS", "500"))
+TRANSPORT = os.environ.get("TRANSPORT", "srtla")
+if TRANSPORT not in ("srtla", "srt"):
+    raise SystemExit(f"unknown TRANSPORT={TRANSPORT!r} (srtla, srt)")
 
 CONFIRM = re.compile(r"(?i)^(import|ok|yes|accept|add|confirm|allow|continue|done)$")
 DISMISS = re.compile(r"(?i)^(skip|not now|later|close|got it|dismiss|allow while using app)$")
@@ -48,7 +52,7 @@ def settings_url():
         "streams": [
             {
                 "name": "sls-srtla matrix",
-                "url": f"srtla://{SERVER_HOST}:{PORT}?streamid={KEY}",
+                "url": f"{TRANSPORT}://{SERVER_HOST}:{PORT}?streamid={KEY}",
                 "selected": True,
                 # Moblin validates 50 000..50 000 000 bit/s.
                 "video": {"bitrate": max(50_000, BITRATE_KBPS * 1000)},

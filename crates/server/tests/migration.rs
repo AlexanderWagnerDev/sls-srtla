@@ -239,7 +239,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
             None,
         )
         .unwrap();
-    assert!(stats.plaintext.starts_with("sk_"));
+    assert!(stats.plaintext.starts_with("sts_"));
     assert_eq!(stats.hash_hex.len(), 64);
 
     store
@@ -256,7 +256,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
     assert_eq!(snapshot.stats_stream_id(&stats.hash_hex), Some(id));
     // A different key does not.
     assert_eq!(
-        snapshot.stats_stream_id(&server::secret::hash_key("sk_other")),
+        snapshot.stats_stream_id(&server::secret::hash_key("sts_other")),
         None
     );
 
@@ -448,4 +448,64 @@ fn check_reports_a_missing_database_without_creating_it() {
     assert!(!path.exists());
     assert!(server::db::check(&path, true, true).unwrap().would_create);
     assert!(!path.exists(), "check must not create the file");
+}
+
+#[test]
+fn a_taken_player_key_rolls_back_the_whole_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("atomic.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let stats = || server::secret::generate_key(server::secret::STATS_PREFIX).unwrap();
+    store
+        .create_stream_with_stats_key(
+            "live_first",
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            None,
+            stats(),
+            &["watch".into()],
+        )
+        .unwrap();
+    // The second stream asks for the same player key: nothing may be written.
+    let err = store
+        .create_stream_with_stats_key(
+            "live_second",
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            None,
+            stats(),
+            &["own".into(), "watch".into()],
+        )
+        .unwrap_err();
+    assert!(matches!(err, server::db::DbError::Conflict(_)), "{err}");
+    assert!(
+        store
+            .snapshot()
+            .stream_by_publisher("live_second")
+            .is_none()
+    );
+    assert!(store.player_key_owner("own").unwrap().is_none());
+    // The publisher key is still free.
+    store
+        .create_stream_with_stats_key(
+            "live_second",
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            None,
+            stats(),
+            &["own".into()],
+        )
+        .unwrap();
 }

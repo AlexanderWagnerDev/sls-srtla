@@ -92,8 +92,25 @@ Requires `write`. The `stats_key` is returned exactly once.
  "passphrase":"optional-srt-passphrase"}
 ```
 
-Omit `publisher_key` to have the server generate a token. A supplied key must be one
-token, like `live_hsgif789`; a path is rejected with 400.
+Omit a key to have it generated; generated keys always carry their prefix. Supply
+a key to use your own; it needs no prefix:
+
+| Field | Omitted | Supplied |
+|---|---|---|
+| `publisher_key` | generated, `live_` + 26 base32 characters | any token |
+| `player_keys` | one key is generated, `play_…`; send `[]` for no players | any tokens |
+| `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters, without `+` or `%` |
+
+A supplied key must be one token (see
+[stream keys](CONFIGURATION.md#stream-keys)) of at most 256 bytes in UTF-8;
+a longer key, a path, whitespace or `, # ? &` is rejected with 400. A publisher key, player key or stats key that another stream
+already uses answers 409. The request is checked
+before anything is written, so a rejected request creates nothing.
+
+```json
+{"publisher_key":"myfeed","stats_key":"mystatskey1",
+ "player_keys":["myfeed-watch"]}
+```
 
 `passphrase` is stored per stream, encrypted, and returned by `GET`. It does **not**
 configure the listener: the SRT passphrase is one secret per listening port
@@ -103,7 +120,7 @@ A value here is stored and returned, but it does not gate the handshake. Use
 
 ```json
 {"id":1,"publisher_key":"live_hsgif789",
- "stats_key":"sk_…","player_keys":["play_feed1"]}
+ "stats_key":"sts_…","player_keys":["play_feed1"]}
 ```
 
 `takeover`: `0` never, `1` same source IP, `2` always.
@@ -124,19 +141,28 @@ publisher.
 
 ### `POST /api/v1/streams/{id}/players`
 
-Requires `write`. Replaces the player key list.
+Requires `write`. Replaces the player key list. Each key needs no prefix but must
+follow the same token rules; a key that belongs to another stream answers 409.
+Send `{}` (no `player_keys` field) to replace the list with one generated `play_`
+key.
 
 ```json
-{"player_keys":["play/feed1","play/feed1-low"]}
+{"player_keys":["play_feed1","play_feed1-low"]}
 ```
 
 ### `POST /api/v1/streams/{id}/rotate-stats-key`
 
 Requires `write`. The new key is returned once; the old one stops working
-immediately.
+immediately. Without a body the server generates the key. To set your own, send
+it; it needs no prefix, must be at least 8 characters without `+` or `%`, and must
+not be used by another stream (409).
 
 ```json
-{"id":1,"stats_key":"sk_…"}
+{"stats_key":"mystatskey2"}
+```
+
+```json
+{"id":1,"stats_key":"sts_…"}
 ```
 
 ## Sessions
@@ -172,7 +198,7 @@ Requires `admin`. Every stream.
 
 ### `GET /stats?key=<stats_key>`
 
-No bearer token. The key is the stream's own `sk_…` key in the query string.
+No bearer token. The key is the stream's own `sts_…` key in the query string.
 Without a flag the body is `stats.v1`, this server's own format, the one a new
 stats client would be written against:
 

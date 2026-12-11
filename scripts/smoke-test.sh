@@ -80,7 +80,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT_API/api/v1/streams" \
   | tee "$WORK/created.json"
 grep -q '"publisher_key":"live_' "$WORK/created.json"
 PUBLISHER=$(sed -n 's/.*"publisher_key":"\([^"]*\)".*/\1/p' "$WORK/created.json")
-grep -q '"stats_key":"sk_' "$WORK/created.json"
+grep -q '"stats_key":"sts_' "$WORK/created.json"
 STATS=$(sed -n 's/.*"stats_key":"\([^"]*\)".*/\1/p' "$WORK/created.json")
 
 echo
