@@ -25,8 +25,8 @@ worker thread, and a real SRT player. It is not a mock and it is not a microbenc
 | Latency | 500 ms on both listeners |
 | Payload | 752 B (4 MPEG-TS packets) unless stated |
 
-A shared WSL2 host means the absolute throughput is a lower bound. The *ratios*
-and the correctness of the delivery figure are what this run establishes.
+A shared WSL2 host makes absolute throughput environment-dependent. These
+figures describe this run, not a guaranteed production lower bound.
 
 ## Results
 
@@ -51,7 +51,8 @@ Lengthening the run proves it:
 
 The shortfall is roughly constant at ~500 packets. That is 500 ms of stream at
 1000 pkt/s: the interval between the sender starting and the player's handshake
-completing. **The server does not lose packets.**
+completing. The observed shortfall is consistent with startup timing; proving
+zero loss after both endpoints are ready requires sequence-aware measurements.
 
 ## Throughput ceiling, unpaced
 
@@ -69,7 +70,7 @@ loop is syscall-bound rather than bandwidth-bound.
 At 96 Mbit/s through one publisher, one worker and one player on a shared VM,
 the server is not the constraining factor. A production measurement on dedicated
 hardware with `tc netem` is still needed before quoting a capacity number, and is
-listed as D-1/D-2 in the status file.
+listed as D-8 in the status file.
 
 ### Re-run after the independent SRTLA receiver
 
@@ -108,7 +109,7 @@ worker.
 
 - Throughput on dedicated hardware with `tc netem` for loss, jitter and delay.
 - 50 publishers + 100 players (the phase 5 criterion).
-- The 24/72/168 h soak, and therefore the RSS drift figure.
+- The 24/72/168 h soak and long-term RSS drift (the status file records a separate 10-minute run).
 - The SRTLA reordering measurement (`SRTLA-021b`), which decides the patch question.
 - The loopback CPU share at 500 SRTLA groups (`B-06`).
 
