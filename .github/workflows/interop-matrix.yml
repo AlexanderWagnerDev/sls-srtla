@@ -7,6 +7,7 @@
 # Clients:
 # - srtla_send   irlserver/srtla_send with two uplinks, fed by a paced SRT
 #                encoder (crates/server/examples/paced_caller.rs).
+# - belabox      BELABOX/srtla_send (C), the reference v2 sender, same encoder.
 # - irlwhatever  Android app on an emulator, driven by its UI.
 # - irl-pro      Android app on an emulator, driven by its UI.
 # - moblin       iOS app on a simulator, configured through its documented
@@ -87,11 +88,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [srtla_send, irlwhatever, irl-pro, moblin]
+        client: [srtla_send, belabox, irlwhatever, irl-pro, moblin]
         profile: [low-latency, default, high-latency, over-limit]
         include:
           # Where each client runs.
           - client: srtla_send
+            runner: ubuntu-latest
+            platform: linux
+          - client: belabox
             runner: ubuntu-latest
             platform: linux
           - client: irlwhatever
@@ -260,6 +264,25 @@ jobs:
         run: |
           bash scripts/matrix-srtla-send.sh \
             "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
+            target/release/sls-srtla \
+            target/release/examples/paced_caller \
+            "$ARTIFACT_DIR"
+      - name: Build BELABOX srtla_send
+        if: matrix.client == 'belabox'
+        env:
+          # renovate: datasource=git-refs depName=belabox_srtla packageName=https://github.com/BELABOX/srtla branch=main
+          BELABOX_SRTLA_REF: 37862da3d0c13b46956efd3f88877053293d97d6
+        run: |
+          git init -q "$RUNNER_TEMP/belabox-srtla"
+          git -C "$RUNNER_TEMP/belabox-srtla" fetch -q --depth 1 https://github.com/BELABOX/srtla.git "$BELABOX_SRTLA_REF"
+          git -C "$RUNNER_TEMP/belabox-srtla" checkout -q FETCH_HEAD
+          git -C "$RUNNER_TEMP/belabox-srtla" log --oneline -1
+          make -C "$RUNNER_TEMP/belabox-srtla" srtla_send
+      - name: Run BELABOX srtla_send against the server
+        if: matrix.client == 'belabox'
+        run: |
+          SENDER_KIND=belabox bash scripts/matrix-srtla-send.sh \
+            "$RUNNER_TEMP/belabox-srtla/srtla_send" \
             target/release/sls-srtla \
             target/release/examples/paced_caller \
             "$ARTIFACT_DIR"
