@@ -2683,10 +2683,10 @@ mod tests {
         reordering_load(&mut receiver, at);
         let _ = tick(&mut receiver, at);
         assert!(link_state(&receiver, group, addr(1)).ack_stride > ACK_EVERY);
-        let later = at + Duration::from_secs(6);
+        let later = at + Duration::from_secs(4);
         feed(&mut receiver, addr(1), 400..=650, later);
         feed(&mut receiver, addr(2), 2000..=2250, later);
-        let _ = tick(&mut receiver, later);
+        let _ = tick(&mut receiver, at + Duration::from_secs(6));
         assert_eq!(link_state(&receiver, group, addr(1)).ack_stride, ACK_EVERY);
     }
 
