@@ -154,8 +154,6 @@ not direct measurements of network RTT.
 | `crates/server/tests/srtla_e2e.rs` | 2 tests: a two-link sender through the server, and a local process refused |
 
 The interop test against `irlserver/srtla_send` runs in CI
-(`scripts/interop-srtla-send.sh`). BELABOX `srtla_send` runs through the matrix
-driver (`scripts/matrix-srtla-send.sh` with `SENDER_KIND=belabox`). CERALIVE's
-sender is a hard fork of irlserver's and is not public; the driver supports its
-arguments (`SENDER_KIND=ceralive`), but interop with it is unverified. Moblin's
-sender is not a standalone binary and is not tested directly.
+(`scripts/interop-srtla-send.sh`), and BELABOX `srtla_send` runs through the
+matrix driver (`scripts/matrix-srtla-send.sh` with `SENDER_KIND=belabox`).
+Moblin's sender is not a standalone binary and is not tested directly.

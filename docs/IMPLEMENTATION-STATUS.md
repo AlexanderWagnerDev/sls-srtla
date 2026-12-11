@@ -21,7 +21,7 @@ projects.
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, ABI probe, RAII wrapper |
 | `srtla` receiver | done | 106 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
-| SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player; the driver supports CERALIVE's arguments, interop with its fork is unverified |
+| SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
 | Media worker, fan-out, slow player | done | unit and end-to-end |
@@ -49,8 +49,9 @@ projects.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test and the conformance probe run in CI.
 - Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
-  clients `srtla_send`, IRLwhatever, IRL Pro and Moblin, each with the
-  profiles `low-latency` (200 ms), `default` (500 ms), `high-latency`
+  clients `srtla_send` (irlserver), BELABOX `srtla_send`, IRLwhatever, IRL Pro
+  and Moblin, each with the profiles
+  `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
   `limits.max_bitrate_kbps`; the cell passes only when the publisher arrived
   and the server disconnected it (`scripts/interop-server.sh`): the warning

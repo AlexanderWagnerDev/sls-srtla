@@ -124,7 +124,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server
-        run: cargo build --release --bin sls-srtla --example paced_caller
+        run: cargo build --release --bin sls-srtla
       # irlserver/srtla_send is MIT and is the sender IRL broadcasters ship. Testing
       # against it is what proves the protocol, not our reading of it: it found a
       # return-path bug that every self-authored test had agreed with.
@@ -142,26 +142,6 @@ jobs:
           bash scripts/interop-srtla-send.sh \
             /tmp/srtla_send/target/release/srtla_send \
             target/release/sls-srtla
-      # BELABOX's C sender is the reference implementation of SRTLA v2 (AGPL:
-      # fetched and run in CI only, never linked or committed). It is also the
-      # sender CERALIVE's OBS plugin launches. Its window-based link balancing
-      # consumes our ACKs differently than irlserver's Rust sender.
-      - name: Build BELABOX srtla_send
-        env:
-          # renovate: datasource=git-refs depName=belabox_srtla packageName=https://github.com/BELABOX/srtla branch=main
-          BELABOX_SRTLA_REF: 37862da3d0c13b46956efd3f88877053293d97d6
-        run: |
-          git init -q /tmp/belabox-srtla
-          git -C /tmp/belabox-srtla fetch -q --depth 1 https://github.com/BELABOX/srtla.git "$BELABOX_SRTLA_REF"
-          git -C /tmp/belabox-srtla checkout -q FETCH_HEAD
-          make -C /tmp/belabox-srtla srtla_send
-      - name: Run BELABOX srtla_send against the server
-        run: |
-          SENDER_KIND=belabox DURATION_S=20 \
-            bash scripts/matrix-srtla-send.sh \
-              /tmp/belabox-srtla/srtla_send \
-              target/release/sls-srtla \
-              target/release/examples/paced_caller
       # SRT retransmits, so the media should survive heavy uplink loss. The
       # proxy drops and reorders without root (no tc netem here). 50 KB is a
       # floor: a working run delivers ~200 KB in the same window.
