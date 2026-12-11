@@ -73,9 +73,8 @@ projects.
   (`why=Evicted`) are both required. The limit is 300 kbit/s, 100 for IRL
   Pro (its emulated camera streams about 280 kbit/s) and 40 for Moblin
   (black frames in the simulator). Fork pull requests skip this workflow
-  (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
-  test (`srtla_send` publishes, a player receives; ffmpeg publishes plain
-  SRT). The app cells over plain SRT are new and verified only in CI. All cells start at
+  (no secrets for the app packages). macOS runners are used only for
+  Moblin. The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
   for a separate build job. A `live` cell waits up to 10 s for the
   client's encoder plus three bitrate windows (2 s each in the matrix

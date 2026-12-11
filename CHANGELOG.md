@@ -84,7 +84,7 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - Plain SRT is tested like SRTLA: `SENDER_KIND=direct|ffmpeg` publish straight
   to the ingest port, `TRANSPORT=srt` for the loss test, a `transport` axis
   (`srtla`, `srt`) in the interop matrix (apps included) and the soak test, a
-  `srt-interop` CI job and an ffmpeg SRT step on macOS. Every verdict checks
+  `srt-interop` CI job. Every verdict checks
   that the publisher took the intended path.
 - CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`
   and BELABOX `srtla_send`, protocol conformance, loss resilience, Miri,
