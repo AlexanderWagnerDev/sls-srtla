@@ -2746,10 +2746,12 @@ mod tests {
         reordering_load(&mut receiver, at);
         let _ = tick(&mut receiver, at);
         assert!(link_state(&receiver, group, addr(1)).ack_stride > ACK_EVERY);
-        // Peer 2 stops delivering: the next window has only one sample.
-        let next = at + Duration::from_secs(6);
-        feed(&mut receiver, addr(1), 400..=650, next);
-        let _ = tick(&mut receiver, next);
+        // Peer 2 stops delivering: the next window has only one sample. The
+        // 4 s feed gap stays below RECOVERY_GAP, so the sole-sample branch,
+        // not silence recovery, must clear the penalty.
+        let feed_at = at + Duration::from_secs(4);
+        feed(&mut receiver, addr(1), 400..=650, feed_at);
+        let _ = tick(&mut receiver, at + Duration::from_secs(6));
         assert_eq!(link_state(&receiver, group, addr(1)).ack_stride, ACK_EVERY);
     }
 
