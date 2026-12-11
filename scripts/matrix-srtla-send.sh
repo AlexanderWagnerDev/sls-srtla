@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# Interop matrix and soak test, client "srtla_send": irlserver/srtla_send with
+# Interop matrix and soak test, client "srtla_send": a real SRTLA sender over
 # two uplinks, fed by a paced SRT encoder at the profile's bitrate and latency.
+#
+# SENDER_KIND selects the sender's command line (default: irlserver):
+#   irlserver  irlserver/srtla_send
+#   ceralive   CERALIVE's hard fork of it, launched as CeraUI launches it
+#   belabox    BELABOX/srtla_send (C)
 #
 # srtla_send produces no media itself: it accepts one SRT connection locally and
 # spreads it over several uplinks. The encoder in front of it is
@@ -31,6 +36,54 @@
 #
 # Drop-outs use iptables on the loopback interface (Linux, root or sudo -n).
 set -uo pipefail
+
+# The sender's argv is the only per-sender difference, in one place so the
+# self-test can pin every branch without starting a server.
+sender_argv() {
+  case "$SENDER_KIND" in
+    irlserver)
+      CMD=("$SENDER" --listen-addr 127.0.0.1 "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE")
+      ;;
+    ceralive)
+      # CeraUI's argv: an unconditional 15 s link-liveness timeout.
+      CMD=("$SENDER" --listen-addr 127.0.0.1 "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE" --conn-timeout-ms 15000)
+      ;;
+    belabox)
+      # No listen-address flag: BELABOX's SRT listener is INADDR_ANY.
+      CMD=("$SENDER" "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE")
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
+if [ "${1:-}" = --self-test ]; then
+  fail=0
+  ok() { echo "ok   $1"; }
+  bad() { echo "FAIL $1"; fail=1; }
+  SENDER=/stub/srtla_send LOCAL=9000 SRTLA_HOST=10.0.0.1 SRTLA=5000 UPLINKS_FILE=/tmp/ips
+  SENDER_KIND=irlserver
+  sender_argv
+  [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = --listen-addr ] &&
+    [ "${CMD[2]:-}" = 127.0.0.1 ] && [ "${CMD[3]:-}" = "$LOCAL" ] &&
+    [ "${CMD[4]:-}" = "$SRTLA_HOST" ] && [ "${CMD[5]:-}" = "$SRTLA" ] &&
+    [ "${CMD[6]:-}" = "$UPLINKS_FILE" ] &&
+    ok sender_kind_default_is_irlserver || bad sender_kind_default_is_irlserver
+  SENDER_KIND=ceralive
+  sender_argv
+  [ "${CMD[7]:-}" = --conn-timeout-ms ] && [ "${CMD[8]:-}" = 15000 ] &&
+    ok sender_kind_ceralive_appends_conn_timeout || bad sender_kind_ceralive_appends_conn_timeout
+  SENDER_KIND=belabox
+  sender_argv
+  [ "${#CMD[@]}" = 5 ] && [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = "$LOCAL" ] &&
+    ok sender_kind_belabox_has_no_listen_addr || bad sender_kind_belabox_has_no_listen_addr
+  SENDER_KIND=unknown
+  sender_argv
+  [ $? -eq 2 ] && ok sender_kind_unknown_exits_2 || bad sender_kind_unknown_exits_2
+  exit "$fail"
+fi
+
 SENDER=${1:?srtla_send binary}
 SERVER=${2:?server binary}
 CALLER=${3:?paced_caller binary}
@@ -116,9 +169,12 @@ fi
 # that for short custom runs).
 MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
-echo "== srtla_send ($(tr '\n' ' ' < "$WORK/uplinks.txt")) -> :$SRTLA"
-RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
-  > "$WORK/sender.log" 2>&1 &
+SENDER_KIND=${SENDER_KIND:-irlserver}
+SRTLA_HOST=127.0.0.1
+UPLINKS_FILE=$WORK/uplinks.txt
+echo "== $SENDER_KIND srtla_send ($(tr '\n' ' ' < "$UPLINKS_FILE")) -> :$SRTLA"
+sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, ceralive, belabox)"; exit 2; }
+RUST_LOG=info "${CMD[@]}" > "$WORK/sender.log" 2>&1 &
 PIDS+=($!)
 
 for _ in $(seq 1 150); do
