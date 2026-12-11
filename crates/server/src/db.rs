@@ -679,7 +679,7 @@ impl Store {
         // One transaction for the stream and its player keys: a taken player key
         // rolls the stream back instead of leaving it behind without players.
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
         tx.execute(
             "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
@@ -779,9 +779,12 @@ impl Store {
         stream_id: i64,
         stats: GeneratedKey,
     ) -> Result<GeneratedKey, DbError> {
-        let conn = self.conn.lock();
-        ensure_stats_key_unused(&conn, &stats.hash_hex, Some(stream_id))?;
-        let changed = conn.execute(
+        // IMMEDIATE takes the write lock before the check, so a panel writing to
+        // the same file cannot slip the same key in between check and update.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_stats_key_unused(&tx, &stats.hash_hex, Some(stream_id))?;
+        let changed = tx.execute(
             "UPDATE streams SET stats_key_hash = ?1, stats_key_hint = ?2, updated_at = datetime('now') WHERE id = ?3",
             params![stats.hash_hex, stats.hint, stream_id],
         )?;
@@ -790,6 +793,7 @@ impl Store {
                 "stream {stream_id} does not exist"
             )));
         }
+        tx.commit()?;
         drop(conn);
         self.reload()?;
         Ok(stats)
