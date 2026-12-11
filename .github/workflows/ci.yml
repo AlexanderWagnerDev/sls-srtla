@@ -91,6 +91,9 @@ jobs:
       # Which uploaded app file the interop matrix picks (plain name, highest
       # version, directory listings).
       - run: python3 scripts/stage-android-app.py --self-test
+      # The sender command line per SENDER_KIND, pinned without a server or a
+      # private sender binary.
+      - run: bash scripts/matrix-srtla-send.sh --self-test
       # The rules a release tag is checked against (VERSIONING.md).
       - run: python3 scripts/release-check.py --self-test
 
