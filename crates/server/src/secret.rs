@@ -136,7 +136,7 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
         return Err("a stream key must not be empty".into());
     }
     if key.len() > 256 {
-        return Err("a stream key must be at most 256 characters".into());
+        return Err("a stream key must be at most 256 bytes (UTF-8)".into());
     }
     if key.trim() != key {
         return Err("a stream key must not start or end with whitespace".into());

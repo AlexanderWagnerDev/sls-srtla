@@ -102,8 +102,8 @@ a key to use your own; it needs no prefix:
 | `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters, without `+` or `%` |
 
 A supplied key must be one token (see
-[stream keys](CONFIGURATION.md#stream-keys)); a path, whitespace or `, # ? &` is
-rejected with 400. A publisher key, player key or stats key that another stream
+[stream keys](CONFIGURATION.md#stream-keys)) of at most 256 bytes in UTF-8;
+a longer key, a path, whitespace or `, # ? &` is rejected with 400. A publisher key, player key or stats key that another stream
 already uses answers 409. The request is checked
 before anything is written, so a rejected request creates nothing.
 

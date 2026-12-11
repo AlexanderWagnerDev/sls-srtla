@@ -54,27 +54,27 @@
       "CreateStream": {
         "type": "object",
         "properties": {
-          "publisher_key": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "description": "Omit to have one generated (`live_` + 26 base32 characters). A supplied key needs no prefix but must be one token; a `/` is rejected." },
-          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "description": "Omit to have one generated (`sts_…`). A supplied key needs no prefix, must be at least 8 characters, and must not be used by another stream. Shown back once." },
+          "publisher_key": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "maxLength": 256, "description": "Omit to have one generated (`live_` + 26 base32 characters). A supplied key needs no prefix but must be one token of at most 256 UTF-8 bytes; a `/` is rejected." },
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "maxLength": 256, "description": "Omit to have one generated (`sts_…`). A supplied key needs no prefix, must be 8 characters to 256 UTF-8 bytes long, and must not be used by another stream. Shown back once." },
           "name": { "type": "string" },
           "description": { "type": "string" },
           "max_bitrate_kbps": { "type": "integer", "format": "int32" },
           "max_players": { "type": "integer" },
           "takeover": { "type": "integer", "enum": [0, 1, 2] },
           "passphrase": { "type": "string", "description": "Stored encrypted per stream. Does not gate the handshake; see `ingest.passphrase`." },
-          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$" }, "description": "Own keys need no prefix. Omit the field to have one generated (`play_…`); `[]` creates a stream without players." }
+          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "maxLength": 256 }, "description": "Own keys need no prefix and are at most 256 UTF-8 bytes each. Omit the field to have one generated (`play_…`); `[]` creates a stream without players." }
         }
       },
       "PlayerKeys": {
         "type": "object",
         "properties": {
-          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$" }, "description": "The new list; own keys need no prefix. Omit the field to replace the list with one generated `play_` key." }
+          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "maxLength": 256 }, "description": "The new list; own keys need no prefix and are at most 256 UTF-8 bytes each. Omit the field to replace the list with one generated `play_` key." }
         }
       },
       "RotateStatsKey": {
         "type": "object",
         "properties": {
-          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "description": "Your own key, no prefix needed. Omit it, or send no body, to have one generated (`sts_…`)." }
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "maxLength": 256, "description": "Your own key, no prefix needed, 8 characters to 256 UTF-8 bytes. Omit it, or send no body, to have one generated (`sts_…`)." }
         }
       },
       "Stats": {

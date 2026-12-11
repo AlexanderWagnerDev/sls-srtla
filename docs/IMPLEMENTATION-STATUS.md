@@ -51,8 +51,8 @@ projects.
 - The loss test (over SRTLA and over plain SRT) and the conformance probe run
   in CI.
 - Plain SRT, the same way as SRTLA (job `srt-interop` in `ci.yml`): ffmpeg
-  with libsrt and the paced encoder publish straight to the ingest port, live
-  and over the limit, and the loss test puts the lossy proxy in front of the
+  with libsrt publishes straight to the ingest port both live and over the
+  limit, the paced encoder publishes live, and the loss test puts the lossy proxy in front of the
   ingest port. Verified locally: ffmpeg and the paced encoder live at
   200/500/2000 ms and evicted over the limit, 20 % loss still delivers the
   stream to an ffmpeg player.

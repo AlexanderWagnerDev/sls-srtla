@@ -402,8 +402,10 @@ elif ! grep -q '(time ran out)' "$WORK/encoder.log"; then
   fail=1
 fi
 # The path, again for the whole run: plain SRT must never open an SRTLA link.
-links=$(metric srtla_links_added_total)
-if [ "$PROFILE_TRANSPORT" = srt ] && [ "${links:-0}" != 0 ]; then
+if ! links=$(need_metric srtla_links_added_total); then
+  echo "::error::cannot read srtla_links_added_total to check the whole run's path"
+  fail=1
+elif [ "$PROFILE_TRANSPORT" = srt ] && [ "$links" != 0 ]; then
   echo "::error::a plain SRT run opened ${links} SRTLA link(s)"
   fail=1
 fi
