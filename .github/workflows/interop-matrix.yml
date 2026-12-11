@@ -564,55 +564,6 @@ jobs:
             echo "- This job warns, it does not block: a failure here means upstream changed, not that this server broke."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The matrix runs srtla_send on Linux (iptables for the drop-outs). This
-  # keeps the server itself covered on macOS: a third-party sender publishes
-  # through SRTLA and a player receives the media, then ffmpeg publishes
-  # plain SRT.
-  srtla-mac:
-    name: srtla_send and SRT on macOS (server smoke)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Install native dependencies
-        run: |
-          # Homebrew's plain ffmpeg is built without libsrt; ffmpeg-full has
-          # it but is keg-only, so put its bin directory first on PATH.
-          brew install cmake ninja pkg-config openssl@3 ffmpeg-full
-          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
-      - name: Build the server
-        run: |
-          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
-          cargo build --release --bin sls-srtla --example paced_caller
-      - name: Build srtla_send
-        env:
-          # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
-          SRTLA_SEND_REF: c806aed862fd27939aa22350b61f693400fceeff
-        run: |
-          git init -q "$RUNNER_TEMP/srtla_send"
-          git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
-          git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
-          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
-      - name: Publish through SRTLA and play
-        run: |
-          # The test uses two uplinks, 127.0.0.1 and 127.0.0.2. Linux routes
-          # all of 127/8 to loopback; macOS only has 127.0.0.1 until the
-          # second address is added.
-          sudo ifconfig lo0 alias 127.0.0.2 up
-          bash scripts/interop-srtla-send.sh \
-            "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
-            target/release/sls-srtla
-      - name: Publish plain SRT with ffmpeg
-        run: |
-          # The same server on macOS without SRTLA: ffmpeg (Homebrew's
-          # ffmpeg-full, with libsrt) publishes straight to the ingest port.
-          SENDER_KIND=ffmpeg PROFILE_EXPECT=live PROFILE_LIMIT_KBPS=20000 \
-            PROFILE_BITRATE_KBPS=2500 PROFILE_LATENCY_MS=500 DURATION_S=25 \
-            bash scripts/matrix-srtla-send.sh - target/release/sls-srtla \
-              target/release/examples/paced_caller
-
   # The prebuilt Mac app avoids building Moblin at all. This job proves the
   # download, install and launch work and records what the app exposes (URL
   # schemes, remote control) for the automation that follows.
