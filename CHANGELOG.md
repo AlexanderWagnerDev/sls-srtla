@@ -68,9 +68,11 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - `scripts/conformance-check.sh`: probes a running server and asserts the
   protocol rules.
 - `scripts/verify-all.sh`: every local gate in one command.
-- CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`,
-  protocol conformance, loss resilience, Miri, fuzzing, SBOM, REUSE and
-  `cargo-deny`.
+- `scripts/matrix-srtla-send.sh --self-test`: pins the sender command line for
+  every `SENDER_KIND`.
+- CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`
+  and BELABOX `srtla_send`, protocol conformance, loss resilience, Miri,
+  fuzzing, SBOM, REUSE and `cargo-deny`.
 - `VERSIONING.md`: the version scheme, what counts as a breaking change, and
   the release procedure.
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag, or a manual
