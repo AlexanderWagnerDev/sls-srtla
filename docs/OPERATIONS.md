@@ -91,10 +91,10 @@ net.core.wmem_max = 16777216
 net.core.wmem_default = 4194304
 ```
 
-The server requests a 4 MiB send and receive buffer on its UDP sockets
-(`UDP_BUFFER_BYTES` in `crates/srtla/src/driver.rs`), but the kernel caps the
-receive request at `net.core.rmem_max` and the send request at
-`net.core.wmem_max`. Raise both host limits as above. Verify with
+The server requests a 4 MiB send and receive buffer on the public SRTLA socket
+(`UDP_BUFFER_BYTES` in `crates/srtla/src/driver.rs`); the per-group upstream
+sockets keep the OS default. The kernel caps the request at `net.core.rmem_max`
+and `net.core.wmem_max`. Raise both host limits as above. Verify with
 `ss -unm 'sport = :5000'` and look at the receive and send queues.
 
 ### File descriptors
