@@ -48,10 +48,23 @@ projects.
 - Under 0, 5, 10, 20 and 30 % uplink loss the player still receives its stream;
   SRT retransmits.
 - A short soak (10 min) showed a 1.5 % RSS drift.
-- The loss test and the conformance probe run in CI.
+- The loss test (over SRTLA and over plain SRT) and the conformance probe run
+  in CI.
+- Plain SRT, the same way as SRTLA (job `srt-interop` in `ci.yml`): ffmpeg
+  with libsrt and the paced encoder publish straight to the ingest port, live
+  and over the limit, and the loss test puts the lossy proxy in front of the
+  ingest port. Verified locally: ffmpeg and the paced encoder live at
+  200/500/2000 ms and evicted over the limit, 20 % loss still delivers the
+  stream to an ffmpeg player.
+- Every interop verdict also checks the path through
+  `srtla_links_added_total`: a plain SRT cell is red when an SRTLA link was
+  opened, an SRTLA cell is red when none was (verified locally with a plain
+  SRT publisher in an SRTLA cell, which fails).
 - Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
-  clients `srtla_send` (irlserver), BELABOX `srtla_send`, IRLwhatever, IRL Pro
-  and Moblin, each with the profiles
+  transports `srtla` and `srt`, the clients `srtla_send` (irlserver) and
+  BELABOX `srtla_send` (SRTLA only), `srt-caller` and `ffmpeg` (plain SRT
+  only), IRLwhatever, IRL Pro and Moblin (both transports; in `srt` the apps
+  are pointed at the ingest port with `srt://`), each with the profiles
   `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
   `limits.max_bitrate_kbps`; the cell passes only when the publisher arrived
@@ -61,7 +74,8 @@ projects.
   Pro (its emulated camera streams about 280 kbit/s) and 40 for Moblin
   (black frames in the simulator). Fork pull requests skip this workflow
   (no secrets for the app packages); `srtla-mac` keeps a macOS server smoke
-  test (`srtla_send` publishes, a player receives). All cells start at
+  test (`srtla_send` publishes, a player receives; ffmpeg publishes plain
+  SRT). The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
   for a separate build job. A `live` cell waits up to 10 s for the
   client's encoder plus three bitrate windows (2 s each in the matrix
@@ -91,7 +105,8 @@ projects.
   from when the DROP rules are in place, and a sample whose answer arrives
   after the planned end is dropped.
 - Soak test (`.github/workflows/soak-test.yml`, manual only): 1 to 5 hours of
-  `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), sampled
+  `srtla_send` per scenario (`steady`, `high-bitrate`, `link-flap`), and the
+  same paced encoder over plain SRT (`steady`, `high-bitrate`), sampled
   every 30 s; red on any non-live sample, an early disconnect or RSS growth
   above the given percentage. Runnable once the file is on `main`
   (`workflow_dispatch` needs it there).
