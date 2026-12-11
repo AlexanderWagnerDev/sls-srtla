@@ -157,7 +157,16 @@ pub fn render(shared: &Shared) -> String {
         metric(&mut out, "srtla_links", "gauge", "SRTLA links", |w| {
             let _ = writeln!(w, "srtla_links {}", status.links());
         });
-        let pairs: [(&str, &str, u64); 11] = [
+        metric(
+            &mut out,
+            "srtla_links_throttled",
+            "gauge",
+            "SRTLA links with a throttled ACK rate",
+            |w| {
+                let _ = writeln!(w, "srtla_links_throttled {}", status.throttled_links());
+            },
+        );
+        let pairs: [(&str, &str, u64); 12] = [
             ("srtla_datagrams_total", "Datagrams received", c.datagrams),
             (
                 "srtla_bad_length_total",
@@ -196,6 +205,11 @@ pub fn render(shared: &Shared) -> String {
                 c.data_forwarded,
             ),
             ("srtla_acks_sent_total", "SRTLA ACKs sent", c.acks_sent),
+            (
+                "srtla_acks_throttled_total",
+                "SRTLA ACK batches held back by the link throttle",
+                c.acks_throttled,
+            ),
             (
                 "srtla_keepalives_total",
                 "Keepalives echoed",

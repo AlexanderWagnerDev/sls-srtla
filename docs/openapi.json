@@ -86,6 +86,7 @@
                 "bandwidth_kbps": { "type": ["number", "null"] },
                 "packets_received": { "type": "integer" },
                 "reordered": { "type": "integer" },
+                "ack_stride": { "type": "integer", "description": "Data packets per SRTLA ACK; above 10 means the ACK throttle demoted the link." },
                 "stale": { "type": "boolean" }
               }
             }

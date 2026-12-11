@@ -168,6 +168,7 @@ matching caller and rejects a wrong one and an unencrypted one.
 | `reg_burst` | `16` | Registration burst per source IP (`SEC-06` is a MUST, so 0 is rejected). |
 | `reg_per_sec` | `8` | Refill rate for the burst. |
 | `max_rate_sources` | `1024` | Tracked sources in the rate limiter. |
+| `ack_throttle` | `true` | Throttle SRTLA ACKs on links that reorder or duplicate more than their peers. It uses only local arrival order; sender-reported RTT, bitrate or window never steer it. `false` restores a fixed ACK every ten packets. See [`SRTLA.md`](SRTLA.md#ack-throttle). |
 
 Removed in the move to the independent receiver: `max_pending_per_ip` (one
 pending group per source is kept, bounded by `max_groups`), `max_datagram` (the

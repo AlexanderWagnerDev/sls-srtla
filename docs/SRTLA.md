@@ -68,11 +68,37 @@ Duplicates and reordering are tracked for statistics only. Forwarding is never
 suppressed, because SRT does its own deduplication and a receiver-side filter would
 add latency for no gain.
 
+## ACK throttle
+
+An SRTLA ACK feeds the sender's per-link in-flight count, so how often a link is
+ACKed influences how much traffic the sender gives it. The receiver therefore
+throttles ACKs on a link that is clearly worse than its peers:
+
+- Every 5 s it compares each link's **reordering** and **duplicate** ratios with the
+  median of the other links in the same group. Both come from arrival order only.
+- Each ratio scores on its own: at twice the peer median (at least 5 %) one point,
+  at four times (at least 15 %) two. The points add and are capped at three, so
+  one bad ratio gives stride 20 or 30 and both give 40.
+- A group with one link is never throttled: there is nowhere to move traffic.
+- A link is not throttled for its first 10 s, needs 100 packets in a window before
+  its ratios count, and gets a clean window when it goes idle.
+- A link that resumes after at least 5 s of silence is exempt for 10 s, so it can
+  rejoin the load balance instead of staying demoted.
+- Recovery is automatic: the next clean window restores one ACK per 10 packets.
+
+Sender-reported values from an extended KEEPALIVE (RTT, window, bitrate) are
+statistics and never control input; see "Keepalive" above. This is a heuristic for
+the sender's link choice, not a reliability mechanism: SRT's own ACK/NAK path is
+unaffected. Disable it with `[srtla.receiver] ack_throttle = false`.
+
 ## Return path
 
 - An SRT ACK (`0x8002`) from the upstream goes to **every** link, so the
   retransmission request takes whichever path is fastest.
-- Every other upstream packet goes to the link that delivered data most recently.
+- Every other upstream control packet is fanned out to every link as well.
+- An exact NAK repeat within 10 ms is forwarded once per group, up to 64
+  distinct NAKs of at most 512 bytes. SRT's deliberate retries are spaced
+  further apart and still get through.
 
 ## Keepalive
 

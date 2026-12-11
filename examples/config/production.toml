@@ -52,6 +52,9 @@ group_timeout = "10s"
 reg_burst = 4
 reg_per_sec = 4
 max_rate_sources = 8192
+# Throttle SRTLA ACKs on links that reorder or duplicate more than their
+# peers, from local measurements only. false disables it.
+ack_throttle = true
 
 [api]
 # Every interface, like an SLS deployment: firewall it or put a reverse proxy
