@@ -74,6 +74,9 @@ pub struct LinkStats {
     /// Round-trip estimate from ACK/ACKACK pairing, if samples exist.
     pub rtt_est_ms: Option<f64>,
     pub rtt_est_method: Option<String>,
+    /// Data packets per SRTLA ACK; above 10 means the ACK throttle demoted
+    /// the link.
+    pub ack_stride: u32,
 }
 
 /// The SLS-compatible subset that NOALBS reads (`DATABASE-AUTH-API.md` §3.1).
@@ -595,6 +598,7 @@ mod tests {
                 owd_rel_ms: Some(0.0),
                 rtt_est_ms: Some(42.0),
                 rtt_est_method: Some("ackack".into()),
+                ack_stride: 10,
             }]),
             health: Some(0.9),
         };
@@ -702,10 +706,12 @@ mod tests {
             owd_rel_ms: Some(0.0),
             rtt_est_ms: Some(42.0),
             rtt_est_method: Some("ackack".into()),
+            ack_stride: 10,
         };
         let v = serde_json::to_value(&link).unwrap();
         assert_eq!(v["link_id"], "0a1b2c3d");
         assert_eq!(v["rtt_est_method"], "ackack");
         assert_eq!(v["stale"], false);
+        assert_eq!(v["ack_stride"], 10);
     }
 }

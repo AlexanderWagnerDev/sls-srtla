@@ -48,7 +48,8 @@ it.
 ```rust
 pub struct Config { pending_group_timeout, link_timeout, max_groups,
     max_links_per_group, registration_burst, registration_per_second,
-    rate_limit_slots }  // Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots
+    rate_limit_slots, ack_throttle }
+// Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots, true
 
 pub struct Receiver;
 impl Receiver {
@@ -62,7 +63,7 @@ impl Receiver {
 }
 
 pub struct LinkStats { link_id, state, age_ms, uptime_ms, retrans_pkts, rtt_ms,
-    duplicate_pkts, throughput_kbit_s, jitter_ms, owd_rel_ms }
+    duplicate_pkts, throughput_kbit_s, jitter_ms, owd_rel_ms, ack_stride }
 
 pub enum Action { Forward { group, datagram: Vec<u8> },
                   Send { to: SocketAddr, datagram: Vec<u8> },
@@ -203,6 +204,22 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
    link.
 4. **16+ links.** `max_links_per_group` defaults to 32 and is configurable. A
    link that would exceed it receives REG_ERR.
+5. **ACK throttle.** A completed ACK batch may be held back on a link whose
+   reordering or duplicate ratio is an outlier against the other links of its
+   group. The window is 5 s, the grace 10 s, at least 100 packets are required,
+   and a link is never throttled below one ACK per 40 packets or when it is the
+   group's only link. A link that resumes after 5 s of silence is exempt for
+   10 s. It steers the sender's per-link window using measurements made here;
+   sender-reported values are never control input. `Config::ack_throttle`
+   (default `true`); set it to `false` to disable it. Tests:
+   `ack_throttle_*`, `ack_credit_*`.
+6. **Upstream NAK dedup.** An exact NAK repeat within 10 ms is forwarded once
+   per group; SRT's own retries are spaced further apart. The window remembers
+   at most 64 distinct NAKs of at most 512 bytes, so a larger control packet or
+   a bigger burst is forwarded again rather than falsely suppressed. Tests:
+   `identical_naks_within_the_window_are_suppressed`,
+   `an_interleaved_repeat_is_still_suppressed`, `every_live_nak_is_remembered`,
+   `a_different_nak_or_other_control_is_never_suppressed`.
 
 ## Other decisions where the spec is silent or ambiguous
 

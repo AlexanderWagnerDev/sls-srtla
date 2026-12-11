@@ -213,6 +213,9 @@ pub struct SrtlaReceiverConfig {
     pub reg_per_sec: u32,
     /// Slots in the registration rate table.
     pub max_rate_sources: usize,
+    /// Throttle SRTLA ACKs on links that reorder or duplicate more than their
+    /// peers, from local measurements only.
+    pub ack_throttle: bool,
 }
 
 impl SrtlaReceiverConfig {
@@ -227,6 +230,7 @@ impl SrtlaReceiverConfig {
             registration_burst: self.reg_burst,
             registration_per_second: self.reg_per_sec,
             rate_limit_slots: self.max_rate_sources,
+            ack_throttle: self.ack_throttle,
         }
     }
 }
@@ -242,6 +246,7 @@ impl Default for SrtlaReceiverConfig {
             reg_burst: base.registration_burst,
             reg_per_sec: base.registration_per_second,
             max_rate_sources: base.rate_limit_slots,
+            ack_throttle: base.ack_throttle,
         }
     }
 }
