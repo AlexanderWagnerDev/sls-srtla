@@ -49,7 +49,10 @@ curl -X POST http://127.0.0.1:8080/api/v1/streams \
 ```
 
 The response contains the generated `publisher_key` (a token such as
-`live_hsgif789`) and the `stats_key`, both shown once. Then publish and play:
+`live_hsgif789`) and the `stats_key` (`sts_…`, shown once). Keys always carry their
+prefix: `live_` for publishers, `play_` for players, `sts_` for stats. Omit a key
+to have it generated, or supply your own with the same prefix (see
+[`docs/API.md`](docs/API.md#post-apiv1streams)). Then publish and play:
 
 ```bash
 ffmpeg -re -i input.mp4 -c copy -f mpegts 'srt://127.0.0.1:4001?streamid=live_hsgif789'

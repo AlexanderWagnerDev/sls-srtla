@@ -36,7 +36,7 @@ On first start, when `database.path` names an existing SLS database and
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
 | 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
 | 4 | `api_keys` rows are copied with their SHA-256 hex unchanged, so **existing API keys keep working**. |
-| 5 | Each imported stream gets a new per-stream `stats_key`. |
+| 5 | Each imported stream gets a new per-stream `stats_key` (`sts_…`). |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
 | 7 | The SLS tables are left in place and untouched. |
 
@@ -79,7 +79,7 @@ SLS adapter with its explicit format flag and the current publisher key:
 
 ```json
 {"type":"SrtLiveServer",
- "statsUrl":"http://host:8080/stats?key=sk_…&slsstats",
+ "statsUrl":"http://host:8080/stats?key=sts_…&slsstats",
  "publisher":"live_hsgif789"}
 ```
 

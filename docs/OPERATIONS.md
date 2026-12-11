@@ -164,7 +164,7 @@ RUST_LOG=server::worker=trace       # per-socket detail
 ```
 
 Keys are never logged. A stats key in a URL is stripped before the line is
-written, so `GET /stats?key=sk_…` appears as `GET /stats`.
+written, so `GET /stats?key=sts_…` appears as `GET /stats`.
 
 ## Troubleshooting
 

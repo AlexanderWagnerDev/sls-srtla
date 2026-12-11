@@ -117,7 +117,8 @@ on shutdown, so a reused port cannot authorise anything.
   78 instead of falling back to `/tmp`.
 - **API**: axum, bearer tokens with constant-time hash comparison, RFC 9457
   problems, rate limits per subject kind.
-- **Stats keys**: one per stream, `sk_`-prefixed, stored as a SHA-256 hex. A wrong
+- **Stats keys**: one per stream, `sts_`-prefixed (generated or supplied), stored
+  as a SHA-256 hex. Publisher keys are `live_…`, player keys `play_…`. A wrong
   key and an unknown stream both answer 404, so a probe learns nothing.
 
 ## 7. Shutdown

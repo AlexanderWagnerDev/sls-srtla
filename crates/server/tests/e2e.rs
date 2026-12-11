@@ -66,7 +66,7 @@ fn harness() -> Harness {
         .create_stream("live_e2e", Some("e2e"), None, None, None, 1, None, None)
         .unwrap();
     store
-        .set_player_keys(id, &["play/e2e".to_string()])
+        .set_player_keys(id, &["play_e2e".to_string()])
         .unwrap();
 
     let mut config = Config::default();
@@ -95,7 +95,7 @@ fn harness() -> Harness {
         ingest: ingest.unwrap(),
         egress: egress.unwrap(),
         publisher_key: "live_e2e".into(),
-        player_key: "play/e2e".into(),
+        player_key: "play_e2e".into(),
         _dir: dir,
         _serial: serial,
     }
@@ -232,7 +232,7 @@ fn an_unknown_publisher_key_is_rejected() {
 #[test]
 fn an_unknown_player_key_is_rejected() {
     let h = harness();
-    let (_s, err) = connect(h.egress, "play/nobody");
+    let (_s, err) = connect(h.egress, "play_nobody");
     assert!(err.is_err(), "an unknown player key must not be accepted");
     h.server.shutdown();
 }
@@ -301,7 +301,7 @@ fn the_health_flag_is_set_before_shutdown() {
 #[test]
 fn a_publisher_with_the_player_key_is_refused_on_ingest() {
     let h = harness();
-    // `play/e2e` is a player key; using it on the ingest port must not publish.
+    // `play_e2e` is a player key; using it on the ingest port must not publish.
     let (_s, err) = connect(h.ingest, &h.player_key);
     assert!(err.is_err(), "a player key must not publish: {err:?}");
     h.server.shutdown();

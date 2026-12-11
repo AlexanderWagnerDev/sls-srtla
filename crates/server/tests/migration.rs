@@ -239,7 +239,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
             None,
         )
         .unwrap();
-    assert!(stats.plaintext.starts_with("sk_"));
+    assert!(stats.plaintext.starts_with("sts_"));
     assert_eq!(stats.hash_hex.len(), 64);
 
     store
@@ -256,7 +256,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
     assert_eq!(snapshot.stats_stream_id(&stats.hash_hex), Some(id));
     // A different key does not.
     assert_eq!(
-        snapshot.stats_stream_id(&server::secret::hash_key("sk_other")),
+        snapshot.stats_stream_id(&server::secret::hash_key("sts_other")),
         None
     );
 

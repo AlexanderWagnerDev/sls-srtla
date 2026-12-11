@@ -94,7 +94,7 @@ fn srtla_registers_forwards_and_answers() {
             None,
         )
         .unwrap();
-    store.set_player_keys(id, &["play/srtla".into()]).unwrap();
+    store.set_player_keys(id, &["play_srtla".into()]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -217,7 +217,7 @@ fn a_local_process_cannot_publish_to_the_internal_listener() {
     let (id, _stats) = store
         .create_stream("live_realtest", None, None, None, None, 1, None, None)
         .unwrap();
-    store.set_player_keys(id, &["play/real".into()]).unwrap();
+    store.set_player_keys(id, &["play_real".into()]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
