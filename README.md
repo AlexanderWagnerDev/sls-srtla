@@ -9,7 +9,8 @@ It is compatible with an SLS deployment: the same ports, the same
 
 **Status: working, pre-release.** Ingest, egress, SRTLA, the media path, the
 database and the API work and are tested against real libsrt sockets. What is
-missing is measurement on real hardware; see
+missing includes native NOALBS support, release validation and measurement on
+real hardware; see
 [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md).
 
 ## What it does
@@ -69,6 +70,7 @@ With SRTLA, point a sender (`srtla_send`, Moblin, IRL Pro, BELABOX) at UDP port
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | Deployment, limits, troubleshooting |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Moving from SLS, and rolling back |
 | [`docs/IMPLEMENTATION-STATUS.md`](docs/IMPLEMENTATION-STATUS.md) | What works, what is open |
+| [`docs/NOALBS-INTEGRATION.md`](docs/NOALBS-INTEGRATION.md) | Native NOALBS adapter and end-to-end test plan |
 | [`VERSIONING.md`](VERSIONING.md) | Version scheme, compatibility promise, release procedure |
 | [`CHANGELOG.md`](CHANGELOG.md) | Changes per version |
 

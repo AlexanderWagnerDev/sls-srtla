@@ -136,9 +136,9 @@ handle.
 | Plan | Code | Why |
 |---|---|---|
 | libsrt as a git submodule | vendored tree | this repository uses SHA-256 git objects; git refuses a SHA-1 submodule ("cannot add a submodule of a different hash algorithm") |
-| Webhook delivery worker | signing, storage and retry policy only | the worker is not started; listed as D-6 in the status file |
-| External auth (SRV-021) | not implemented | optional feature, phase 6 remainder |
-| `sls.conf` import (FR-13) | not implemented | phase 7 remainder |
+| Webhook delivery worker | implemented and started by the runtime | delivery wiring tests exist |
+| External auth (SRV-021) | not implemented | not committed to the current roadmap; revisit only with an explicit use case |
+| `sls.conf` import (FR-13) | CLI translates supported directives to TOML | stream definitions are created separately |
 | MPL reordering patch | not needed yet | waiting on the SRTLA-021b measurement |
 
-Nothing else in the plan is missing from the code.
+See [Implementation status](IMPLEMENTATION-STATUS.md) for the current scope and remaining work; this table is not a completeness claim.
