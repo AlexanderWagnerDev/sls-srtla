@@ -856,8 +856,8 @@ async fn create_stream(
     if !(0..=2).contains(&takeover) {
         return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
     }
-    // Player keys are checked before the stream is written, so a bad or taken
-    // player key does not leave a stream behind without its players.
+    // Player keys are checked up front for a clear error, and written in the same
+    // transaction as the stream, so a taken one never leaves a stream behind.
     let player_keys = match body.player_keys {
         Some(keys) => keys,
         None => generated_player_key()?,
@@ -878,6 +878,7 @@ async fn create_stream(
             body.passphrase.as_deref(),
             secrets.as_ref(),
             stats,
+            &player_keys,
         )
         .map_err(|e| match e {
             crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
@@ -891,13 +892,6 @@ async fn create_stream(
             }
             other => store_problem(other),
         })?;
-    if !player_keys.is_empty() {
-        state
-            .shared
-            .store
-            .set_player_keys(id, &player_keys)
-            .map_err(store_problem)?;
-    }
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok((
         StatusCode::CREATED,

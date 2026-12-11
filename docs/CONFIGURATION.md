@@ -57,7 +57,8 @@ Nothing is parsed out of it: no domain, no app, no separator, no normalisation.
 
 ### Rules for a supplied key
 
-No prefix is required. Rejected with 400: a stats key shorter than 8 characters,
+No prefix is required. Rejected with 400: a stats key shorter than 8 characters or containing `+` or `%`
+(the `/stats?key=` query would decode them),
 empty, leading or trailing whitespace, internal whitespace, more than 256 characters, a path (any key containing `/`),
 and the characters reserved inside an SRT stream id:
 

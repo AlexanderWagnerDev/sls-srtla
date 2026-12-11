@@ -55,7 +55,7 @@
         "type": "object",
         "properties": {
           "publisher_key": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "description": "Omit to have one generated (`live_` + 26 base32 characters). A supplied key needs no prefix but must be one token; a `/` is rejected." },
-          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&]{8,}$", "description": "Omit to have one generated (`sts_…`). A supplied key needs no prefix, must be at least 8 characters, and must not be used by another stream. Shown back once." },
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "description": "Omit to have one generated (`sts_…`). A supplied key needs no prefix, must be at least 8 characters, and must not be used by another stream. Shown back once." },
           "name": { "type": "string" },
           "description": { "type": "string" },
           "max_bitrate_kbps": { "type": "integer", "format": "int32" },
@@ -74,7 +74,7 @@
       "RotateStatsKey": {
         "type": "object",
         "properties": {
-          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&]{8,}$", "description": "Your own key, no prefix needed. Omit it, or send no body, to have one generated (`sts_…`)." }
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&+%]{8,}$", "description": "Your own key, no prefix needed. Omit it, or send no body, to have one generated (`sts_…`)." }
         }
       },
       "Stats": {

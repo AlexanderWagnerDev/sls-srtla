@@ -102,6 +102,13 @@ impl StreamKeyKind {
 /// Returns the reason, so the API can answer 400 with something actionable.
 pub fn supplied_stats_key(key: &str) -> Result<GeneratedKey, String> {
     validate_stream_key(key).map_err(|e| e.replace("a stream key", "a stats key"))?;
+    // The key travels in `/stats?key=`, whose query decoding turns `+` into a
+    // space and `%xx` into a byte: such a key would never match what is stored.
+    if let Some(c) = key.chars().find(|c| matches!(c, '+' | '%')) {
+        return Err(format!(
+            "a stats key must not contain `{c}`: it is decoded in the URL query"
+        ));
+    }
     if key.chars().count() < MIN_STATS_KEY_LEN {
         return Err(format!(
             "a stats key must be at least {MIN_STATS_KEY_LEN} characters long"
@@ -521,6 +528,16 @@ mod tests {
         assert!(supplied_stats_key("has space1").is_err());
         assert!(supplied_stats_key("with&amp1").is_err());
         assert!(supplied_stats_key("a/path/key").is_err());
+        assert!(
+            supplied_stats_key("plus+sign1")
+                .unwrap_err()
+                .contains("decoded")
+        );
+        assert!(
+            supplied_stats_key("percent%201")
+                .unwrap_err()
+                .contains("decoded")
+        );
     }
 
     #[test]

@@ -639,6 +639,7 @@ impl Store {
             passphrase,
             secrets,
             stats,
+            &[],
         )
     }
 
@@ -647,7 +648,8 @@ impl Store {
     ///
     /// # Errors
     /// Fails for a duplicate publisher key, a stats key another active stream
-    /// already uses, or a database error.
+    /// already uses, a player key another stream owns, or a database error.
+    /// Nothing is written when it fails.
     #[allow(clippy::too_many_arguments)]
     pub fn create_stream_with_stats_key(
         &self,
@@ -660,6 +662,7 @@ impl Store {
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
         stats: GeneratedKey,
+        player_keys: &[String],
     ) -> Result<(i64, GeneratedKey), DbError> {
         if publisher_key.trim().is_empty() {
             return Err(DbError::Invalid("publisher_key must not be empty".into()));
@@ -673,9 +676,12 @@ impl Store {
             }
             _ => None,
         };
-        let conn = self.conn.lock();
-        ensure_stats_key_unused(&conn, &stats.hash_hex, None)?;
-        conn.execute(
+        // One transaction for the stream and its player keys: a taken player key
+        // rolls the stream back instead of leaving it behind without players.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
+        tx.execute(
             "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
              passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
@@ -691,7 +697,23 @@ impl Store {
                 takeover
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        for key in player_keys {
+            if key.trim().is_empty() {
+                return Err(DbError::Invalid("a player key must not be empty".into()));
+            }
+            tx.execute(
+                "INSERT INTO player_keys(stream_id, player_key) VALUES (?1, ?2)",
+                params![id, key],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
+                    DbError::Conflict(format!("player key `{key}` already exists"))
+                }
+                other => DbError::Sqlite(other),
+            })?;
+        }
+        tx.commit()?;
         drop(conn);
         self.reload()?;
         Ok((id, stats))
