@@ -2,8 +2,18 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version: the server works and is tested on real sockets; measurement on
-dedicated hardware is not done.
+short version: the server works and is tested on real sockets; native NOALBS
+support, release validation and dedicated-hardware measurements remain open.
+
+## Project scope
+
+A standalone SRT Live Server with integrated SRTLA reception, SRT playback,
+stream management, authentication, statistics and operational tooling. Cluster
+coordination and forwarding, external panel-specific legacy APIs, encoder/sender
+implementations, other streaming protocols and OBS scene automation itself are
+not part of this server. NOALBS is an external consumer, not a bundled service.
+Compatibility is explicit; it does not mean implementing every endpoint of other
+projects.
 
 ## Components
 
@@ -18,7 +28,10 @@ dedicated hardware is not done.
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
 | Auth, keys, brute force | done | unit tests |
-| API v1, SLS stats, metrics | done | API tests |
+| API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
+| Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
+| `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
+| SRTLA link metrics | partial | jitter, relative delay, throughput and RTT estimates exist; unique bitrate and share are not populated |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
@@ -108,21 +121,27 @@ dedicated hardware is not done.
 
 ## Open work
 
-| ID | Item | Why it matters |
-|---|---|---|
-| D-1 | Reordering measurement | decides whether an SRT patch is needed |
-| D-2 | Loopback CPU share at 500 SRTLA groups | scaling evidence |
-| D-4 | NOALBS end to end with the real binary | proves the SLS stats route against the real consumer |
-| D-5 | 168 h soak | long-term stability; the manual soak workflow covers up to 5 h per run |
-| D-8 | Throughput on dedicated hardware with `tc netem` | the numbers so far are from a shared VM |
-| D-9 | TSan run | needs a nightly libsrt build |
-| D-10 | `srtla-cluster` control API | a later phase |
-| D-11 | SLS panel endpoints (`/api/stream-ids`, `/api/keys`) | the panel format is not documented publicly |
-| D-12 | Link jitter, one-way delay, share and unique bitrate | the receiver reports what it measures, not more |
+| ID | Priority | Item | Acceptance evidence |
+|---|---|---|---|
+| D-4 | P0 | Native NOALBS support and end-to-end verification | [Implementation plan](NOALBS-INTEGRATION.md); upstream adapter, actual consumer, direct SRT and SRTLA, LIVE/LOW/OFFLINE transitions, and regression tests for existing formats |
+| D-13 | P0 | Release pipeline validation | successful real tagged pre-release with all expected assets, checksums and SBOM |
+| D-12 | P1 | Unique link bitrate and link share | bounded deduplication across links, sequence wrap/reorder/retransmission tests; relative delay and jitter already exist; do not claim absolute one-way delay |
+| D-1 | P1 | Reordering measurement | controlled baseline and impairment runs; change libsrt only if evidence requires it |
+| D-2 | P1 | Loopback CPU share at 500 SRTLA groups | reproducible CPU/RSS and delivery measurements with active traffic |
+| D-8 | P1 | Dedicated-hardware throughput and scaling | loss, jitter and delay via `tc netem`; include 50 publishers + 100 players, per-stream fairness and delivery |
+| D-5 | P1 | Long soak | 24/72/168 h; current manual workflow supports 1–5 h per run, so longer uninterrupted execution is still required |
+| D-9 | P1 | ThreadSanitizer | compatible instrumented libsrt/Rust build, documented findings and reproducible commands |
+| D-14 | P1 | Remaining client interoperability | verify CERALIVE sender fork with real media; preserve existing client matrix evidence and distinguish simulator from physical-device results |
 
-Nothing in this list is a placeholder in shipped code: each item is either a
-measurement that needs hardware, a check that needs another binary, or a
-feature scheduled for later.
+P0 denotes proposed pre-release integration/packaging priorities, not proof of
+completion. P1 covers remaining reliability and measurement work; release claims
+must reflect the evidence actually available. Old external-project tasks D-10
+and D-11 are retired rather than deferred. IDs are retained for existing work
+and not reused.
+
+No task is complete merely because a serializer, endpoint, test script or CI
+workflow exists. Record the tested commit, platform, client version and result;
+distinguish code inspection, automated tests, actual runs and missing evidence.
 
 ## How to resume
 

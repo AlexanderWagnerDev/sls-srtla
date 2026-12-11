@@ -216,12 +216,19 @@ adapter reads:
 
 For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` plus the
 `publisher` key, `OpenIRL` needs `&openirlstats` and no publisher field.
+These are compatibility formats, not native NOALBS support or proof of
+end-to-end compatibility. See [NOALBS integration plan](NOALBS-INTEGRATION.md).
+Existing NOALBS adapters may log the full stats URL on errors; treat their logs
+as sensitive.
 
-**Without a valid key the answer is 404, not 401.** A 401 would confirm that a
+**With the default `api.require_stats_key = true`, without a valid key the answer is 404, not 401.** A 401 would confirm that a
 publisher exists. A wrong key and an unknown stream are indistinguishable.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
-and returns the connected publisher for a player key.
+and returns the connected publisher for a player key. Setting
+`api.require_stats_key = false` explicitly exposes the aggregate SLS response on
+`/stats` regardless of the requested format; it is not appropriate for a
+public endpoint or native NOALBS integration.
 
 ### `GET /stats/{publisher}?key=<stats_key>`
 

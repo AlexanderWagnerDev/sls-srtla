@@ -131,13 +131,17 @@ Two things the receiver cannot measure and does not pretend to:
 - **Per-link RTT.** The ACK/ACKACK exchange happens at the sender. A receiver-side
   estimate from ACK timing is marked `_est` with its method, or left `null`.
 
-## What is not implemented
+Unique bitrate and percentage share are currently unpopulated in the native API.
+Relative one-way delay is not an absolute end-to-end delay; RTT estimates are
+not direct measurements of network RTT.
+
+## Out of scope
 
 - The sender side (weighting, congestion control).
 - SRTLA v1, which registers differently.
 - Encryption of SRTLA itself; it has none. SRT's own encryption rides through
   unchanged.
-- Cluster forwarding.
+- Multi-server cluster coordination and forwarding.
 
 ## Testing
 

@@ -18,8 +18,9 @@ implementation template. Implement from public protocol facts and the documents
 in this repository.
 
 The compatibility target, `srt-live-server` (SLS), is **MIT**: you may read it
-and derive from it. Compatibility means the same endpoints, the same
-`streams.db` and the same ports.
+and derive from it. Compatibility means the documented migration and stats contracts and the same
+streaming ports, not every legacy endpoint. See the project scope and open work
+in `docs/IMPLEMENTATION-STATUS.md` before proposing new functionality.
 
 ## Binding rules
 
