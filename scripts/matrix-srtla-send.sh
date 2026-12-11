@@ -7,7 +7,6 @@
 #
 # SENDER_KIND selects the sender's command line (default: irlserver):
 #   irlserver  irlserver/srtla_send
-#   ceralive   CERALIVE's hard fork of it, launched as CeraUI launches it
 #   belabox    BELABOX/srtla_send (C)
 #
 # srtla_send produces no media itself: it accepts one SRT connection locally and
@@ -44,10 +43,6 @@ sender_argv() {
     irlserver)
       CMD=("$SENDER" --listen-addr 127.0.0.1 "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE")
       ;;
-    ceralive)
-      # CeraUI's argv: an unconditional 15 s link-liveness timeout.
-      CMD=("$SENDER" --listen-addr 127.0.0.1 "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE" --conn-timeout-ms 15000)
-      ;;
     belabox)
       # No listen-address flag: BELABOX's SRT listener is INADDR_ANY.
       CMD=("$SENDER" "$LOCAL" "$SRTLA_HOST" "$SRTLA" "$UPLINKS_FILE")
@@ -70,10 +65,6 @@ if [ "${1:-}" = --self-test ]; then
     [ "${CMD[4]:-}" = "$SRTLA_HOST" ] && [ "${CMD[5]:-}" = "$SRTLA" ] &&
     [ "${CMD[6]:-}" = "$UPLINKS_FILE" ] &&
     ok sender_kind_default_is_irlserver || bad sender_kind_default_is_irlserver
-  SENDER_KIND=ceralive
-  sender_argv
-  [ "${CMD[7]:-}" = --conn-timeout-ms ] && [ "${CMD[8]:-}" = 15000 ] &&
-    ok sender_kind_ceralive_appends_conn_timeout || bad sender_kind_ceralive_appends_conn_timeout
   SENDER_KIND=belabox
   sender_argv
   [ "${#CMD[@]}" = 5 ] && [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = "$LOCAL" ] &&
@@ -173,7 +164,7 @@ SENDER_KIND=${SENDER_KIND:-irlserver}
 SRTLA_HOST=127.0.0.1
 UPLINKS_FILE=$WORK/uplinks.txt
 echo "== $SENDER_KIND srtla_send ($(tr '\n' ' ' < "$UPLINKS_FILE")) -> :$SRTLA"
-sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, ceralive, belabox)"; exit 2; }
+sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, belabox)"; exit 2; }
 RUST_LOG=info "${CMD[@]}" > "$WORK/sender.log" 2>&1 &
 PIDS+=($!)
 
