@@ -28,10 +28,10 @@
         "required": ["id", "publisher_key", "stats_key_hint", "takeover", "active", "player_keys", "state", "players"],
         "properties": {
           "id": { "type": "integer", "format": "int64" },
-          "publisher_key": { "type": "string", "description": "One opaque token starting with `live_`, e.g. `live_hsgif789`." },
+          "publisher_key": { "type": "string", "description": "One opaque token, e.g. `live_hsgif789` when generated." },
           "name": { "type": ["string", "null"] },
           "description": { "type": ["string", "null"] },
-          "stats_key_hint": { "type": "string", "description": "First four characters after `sts_`." },
+          "stats_key_hint": { "type": "string", "description": "First four characters of the key, after `sts_` if it has one." },
           "max_bitrate_kbps": { "type": ["integer", "null"], "format": "int32" },
           "max_players": { "type": ["integer", "null"] },
           "takeover": { "type": "integer", "enum": [0, 1, 2] },
@@ -54,27 +54,27 @@
       "CreateStream": {
         "type": "object",
         "properties": {
-          "publisher_key": { "type": "string", "pattern": "^live_[^\\s/,#?&]+$", "description": "Omit to have one generated (`live_` + 26 base32 characters). A supplied key must start with `live_` and be one token; a `/` is rejected." },
-          "stats_key": { "type": "string", "pattern": "^sts_[^\\s/,#?&]{8,}$", "description": "Omit to have one generated. A supplied key must start with `sts_` followed by at least 8 characters, and must not be used by another stream. Shown back once." },
+          "publisher_key": { "type": "string", "pattern": "^[^\\s/,#?&]+$", "description": "Omit to have one generated (`live_` + 26 base32 characters). A supplied key needs no prefix but must be one token; a `/` is rejected." },
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&]{8,}$", "description": "Omit to have one generated (`sts_…`). A supplied key needs no prefix, must be at least 8 characters, and must not be used by another stream. Shown back once." },
           "name": { "type": "string" },
           "description": { "type": "string" },
           "max_bitrate_kbps": { "type": "integer", "format": "int32" },
           "max_players": { "type": "integer" },
           "takeover": { "type": "integer", "enum": [0, 1, 2] },
           "passphrase": { "type": "string", "description": "Stored encrypted per stream. Does not gate the handshake; see `ingest.passphrase`." },
-          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^play_[^\\s/,#?&]+$" }, "description": "Each key starts with `play_`. Omit the field to have one generated; `[]` creates a stream without players." }
+          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$" }, "description": "Own keys need no prefix. Omit the field to have one generated (`play_…`); `[]` creates a stream without players." }
         }
       },
       "PlayerKeys": {
         "type": "object",
         "properties": {
-          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^play_[^\\s/,#?&]+$" }, "description": "The new list. Omit the field to replace the list with one generated `play_` key." }
+          "player_keys": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s/,#?&]+$" }, "description": "The new list; own keys need no prefix. Omit the field to replace the list with one generated `play_` key." }
         }
       },
       "RotateStatsKey": {
         "type": "object",
         "properties": {
-          "stats_key": { "type": "string", "pattern": "^sts_[^\\s/,#?&]{8,}$", "description": "Your own key. Omit it, or send no body, to have one generated." }
+          "stats_key": { "type": "string", "pattern": "^[^\\s/,#?&]{8,}$", "description": "Your own key, no prefix needed. Omit it, or send no body, to have one generated (`sts_…`)." }
         }
       },
       "Stats": {

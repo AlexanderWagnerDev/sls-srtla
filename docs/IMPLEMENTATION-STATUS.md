@@ -28,7 +28,7 @@ projects.
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
 | Auth, keys, brute force | done | unit tests |
-| Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, generated or supplied through the API with the prefix enforced; imported SLS keys are kept as they are; API tests for each rule |
+| Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |

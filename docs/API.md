@@ -92,23 +92,24 @@ Requires `write`. The `stats_key` is returned exactly once.
  "passphrase":"optional-srt-passphrase"}
 ```
 
-Every key has a fixed prefix, whether the server generates it or you supply it:
+Omit a key to have it generated; generated keys always carry their prefix. Supply
+a key to use your own; it needs no prefix:
 
-| Field | Prefix | Omitted | Supplied |
-|---|---|---|---|
-| `publisher_key` | `live_` | generated, `live_` + 26 base32 characters | must start with `live_`, at least one character after it |
-| `player_keys` | `play_` | one key is generated; send `[]` for no players | each must start with `play_`, at least one character after it |
-| `stats_key` | `sts_` | generated, `sts_` + 52 base32 characters | must start with `sts_`, at least 8 characters after it |
+| Field | Omitted | Supplied |
+|---|---|---|
+| `publisher_key` | generated, `live_` + 26 base32 characters | any token |
+| `player_keys` | one key is generated, `play_…`; send `[]` for no players | any tokens |
+| `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters |
 
 A supplied key must be one token (see
 [stream keys](CONFIGURATION.md#stream-keys)); a path, whitespace or `, # ? &` is
-rejected with 400, and so is a key without its prefix. A publisher key, player key
-or stats key that another stream already uses answers 409. The request is checked
+rejected with 400. A publisher key, player key or stats key that another stream
+already uses answers 409. The request is checked
 before anything is written, so a rejected request creates nothing.
 
 ```json
-{"publisher_key":"live_myown123","stats_key":"sts_mystatskey1",
- "player_keys":["play_myown123"]}
+{"publisher_key":"myfeed","stats_key":"mystatskey1",
+ "player_keys":["myfeed-watch"]}
 ```
 
 `passphrase` is stored per stream, encrypted, and returned by `GET`. It does **not**
@@ -140,9 +141,10 @@ publisher.
 
 ### `POST /api/v1/streams/{id}/players`
 
-Requires `write`. Replaces the player key list. Each key must start with `play_`
-and follow the same token rules; a key that belongs to another stream answers 409.
-Send `{}` (no `player_keys` field) to replace the list with one generated key.
+Requires `write`. Replaces the player key list. Each key needs no prefix but must
+follow the same token rules; a key that belongs to another stream answers 409.
+Send `{}` (no `player_keys` field) to replace the list with one generated `play_`
+key.
 
 ```json
 {"player_keys":["play_feed1","play_feed1-low"]}
@@ -152,11 +154,11 @@ Send `{}` (no `player_keys` field) to replace the list with one generated key.
 
 Requires `write`. The new key is returned once; the old one stops working
 immediately. Without a body the server generates the key. To set your own, send
-it; it must start with `sts_` followed by at least 8 characters, and must not be
-used by another stream (409).
+it; it needs no prefix, must be at least 8 characters, and must not be used by
+another stream (409).
 
 ```json
-{"stats_key":"sts_mystatskey2"}
+{"stats_key":"mystatskey2"}
 ```
 
 ```json
