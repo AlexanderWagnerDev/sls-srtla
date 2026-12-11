@@ -82,7 +82,7 @@ fn media_flows_over_ipv6_loopback() {
     let (id, _) = store
         .create_stream("live_ipv6test", None, None, None, None, 1, None, None)
         .unwrap();
-    store.set_player_keys(id, &["play/v6".into()]).unwrap();
+    store.set_player_keys(id, &["play_v6".into()]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, free_v6_port()));
@@ -127,7 +127,7 @@ fn media_flows_over_ipv6_loopback() {
     }
     assert_eq!(server.shared().registry.live_count(), 1);
 
-    let player = connect(egress, "play/v6").expect("player over IPv6");
+    let player = connect(egress, "play_v6").expect("player over IPv6");
 
     let payload = vec![0x47u8; 1316];
     let mut buf = vec![0u8; 2048];

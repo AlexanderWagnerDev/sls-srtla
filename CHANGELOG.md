@@ -55,6 +55,17 @@ First working implementation, planned as 0.1.0. Pre-release: see
   import marker.
 - Encrypted stream passphrases with a key file next to the database.
 - Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
+- Fixed key prefixes: publisher keys `live_…`, player keys `play_…`, stats keys
+  `sts_…` (was `sk_…`; existing stats keys keep working, since only their hash is
+  stored). Keys supplied through the API must carry their prefix.
+- Own keys through the API: `stats_key` on `POST /api/v1/streams` and an optional
+  `{"stats_key":…}` body on `rotate-stats-key`, next to the existing
+  `publisher_key` and `player_keys`. A stream created without `player_keys` gets
+  one generated `play_` key; `[]` still creates one without players.
+- `POST /api/v1/streams/{id}/players` validates its keys like stream creation
+  (before, any string, including a path, was stored), answers 404 for an unknown
+  stream and 409 for a key another stream owns. A taken player key on
+  `POST /api/v1/streams` no longer leaves a stream behind without its players.
 - REST API v1 with RFC 9457 errors, ordered permissions, rate limiting and an
   OpenAPI document.
 - Webhook signing, retry and delivery.

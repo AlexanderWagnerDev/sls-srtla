@@ -101,7 +101,7 @@ fn main() -> std::process::ExitCode {
         .unwrap();
     let mut player_keys = Vec::new();
     for i in 0..players {
-        player_keys.push(format!("play/bench{i}"));
+        player_keys.push(format!("play_bench{i}"));
     }
     store.set_player_keys(id, &player_keys).unwrap();
 
