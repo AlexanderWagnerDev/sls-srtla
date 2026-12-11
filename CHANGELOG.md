@@ -33,8 +33,8 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - Link-quality ACK throttle: a link that reorders or duplicates more than its
   peers gets fewer SRTLA ACKs (`[srtla.receiver] ack_throttle`, default on). It
   uses local arrival order only; sender-reported values never steer it.
-- UDP sockets request 4 MiB send and receive buffers (the kernel may cap them),
-  so bonded bursts are not dropped before the receiver sees them.
+- The public SRTLA socket requests 4 MiB send and receive buffers (the kernel
+  may cap them), so bonded bursts are not dropped before the receiver sees them.
 - Link recovery: a link that resumes after 5 s of silence gets a clean throttle
   window and 10 s at full ACK rate.
 - Exact upstream NAK repeats within 10 ms are forwarded once per group.

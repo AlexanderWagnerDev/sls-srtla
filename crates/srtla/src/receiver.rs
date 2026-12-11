@@ -998,11 +998,10 @@ impl Receiver {
                 }
             }
             if samples.len() < 2 {
-                // Nothing to compare against, but the window must not roll
-                // into the next period: close it without touching the penalty.
+                // No peer to compare with: no evidence, no penalty.
                 for (address, _, _) in &samples {
                     if let Some(link) = group.links.get_mut(address) {
-                        link.close_quality_window(now);
+                        link.set_ack_penalty(0, now);
                     }
                 }
                 continue;
@@ -2737,6 +2736,21 @@ mod tests {
             ACK_EVERY,
             "reordering inside the recovery period does not re-penalize"
         );
+    }
+
+    #[test]
+    fn a_link_without_a_peer_sample_is_not_throttled() {
+        let (mut receiver, now) = harness();
+        let group = two_links(&mut receiver, now);
+        let at = now + Duration::from_secs(12);
+        reordering_load(&mut receiver, at);
+        let _ = tick(&mut receiver, at);
+        assert!(link_state(&receiver, group, addr(1)).ack_stride > ACK_EVERY);
+        // Peer 2 stops delivering: the next window has only one sample.
+        let next = at + Duration::from_secs(6);
+        feed(&mut receiver, addr(1), 400..=650, next);
+        let _ = tick(&mut receiver, next);
+        assert_eq!(link_state(&receiver, group, addr(1)).ack_stride, ACK_EVERY);
     }
 
     #[test]
