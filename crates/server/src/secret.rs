@@ -16,7 +16,14 @@ use subtle::ConstantTimeEq;
 pub const KEY_BYTES: usize = 32;
 
 /// Prefix for stats keys, so an operator can tell them from API keys.
-pub const STATS_PREFIX: &str = "sk_";
+pub const STATS_PREFIX: &str = "sts_";
+/// Prefix for publisher keys.
+pub const PUBLISHER_PREFIX: &str = "live_";
+/// Prefix for player keys.
+pub const PLAYER_PREFIX: &str = "play_";
+/// Minimum length of a supplied stats key. The stats key is a bearer secret on an
+/// unauthenticated route, so a short one is refused.
+pub const MIN_STATS_KEY_LEN: usize = 8;
 /// Prefix for API keys.
 pub const API_PREFIX: &str = "ak_";
 
@@ -62,10 +69,7 @@ pub fn generate_stream_key(kind: StreamKeyKind) -> Result<String, SecretError> {
     getrandom::fill(&mut raw).map_err(|_| SecretError::NoEntropy)?;
     // Lowercase base32, no padding, no separator: 26 characters for 128 bits.
     let encoded = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw).to_lowercase();
-    Ok(match kind {
-        StreamKeyKind::Publisher => format!("live_{encoded}"),
-        StreamKeyKind::Player => format!("play_{encoded}"),
-    })
+    Ok(format!("{}{encoded}", kind.prefix()))
 }
 
 /// Which kind of stream key to generate.
@@ -73,6 +77,49 @@ pub fn generate_stream_key(kind: StreamKeyKind) -> Result<String, SecretError> {
 pub enum StreamKeyKind {
     Publisher,
     Player,
+}
+
+impl StreamKeyKind {
+    /// The prefix of a generated key of this kind: `live_` or `play_`. Keys an
+    /// operator supplies need no prefix.
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Publisher => PUBLISHER_PREFIX,
+            Self::Player => PLAYER_PREFIX,
+        }
+    }
+}
+
+/// Validate a stats key an operator supplies, and return what to store for it.
+///
+/// A supplied key needs no prefix: the `sts_` prefix marks generated keys only.
+/// It follows the same character rules as a stream key (it travels in a URL query
+/// string) and must be at least [`MIN_STATS_KEY_LEN`] characters long, because it
+/// is a bearer secret on an unauthenticated route.
+///
+/// # Errors
+/// Returns the reason, so the API can answer 400 with something actionable.
+pub fn supplied_stats_key(key: &str) -> Result<GeneratedKey, String> {
+    validate_stream_key(key).map_err(|e| e.replace("a stream key", "a stats key"))?;
+    // The key travels in `/stats?key=`, whose query decoding turns `+` into a
+    // space and `%xx` into a byte: such a key would never match what is stored.
+    if let Some(c) = key.chars().find(|c| matches!(c, '+' | '%')) {
+        return Err(format!(
+            "a stats key must not contain `{c}`: it is decoded in the URL query"
+        ));
+    }
+    if key.chars().count() < MIN_STATS_KEY_LEN {
+        return Err(format!(
+            "a stats key must be at least {MIN_STATS_KEY_LEN} characters long"
+        ));
+    }
+    let shown = key.strip_prefix(STATS_PREFIX).unwrap_or(key);
+    Ok(GeneratedKey {
+        hash_hex: hash_key(key),
+        hint: shown.chars().take(4).collect(),
+        plaintext: key.to_string(),
+    })
 }
 
 /// Validate a key an operator supplies.
@@ -89,7 +136,7 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
         return Err("a stream key must not be empty".into());
     }
     if key.len() > 256 {
-        return Err("a stream key must be at most 256 characters".into());
+        return Err("a stream key must be at most 256 bytes (UTF-8)".into());
     }
     if key.trim() != key {
         return Err("a stream key must not start or end with whitespace".into());
@@ -279,7 +326,7 @@ pub fn redact(secret: &str) -> String {
 
 /// Strip the query string from a URL or path, keeping the path.
 ///
-/// `/stats?key=sk_abc` becomes `/stats`. Used by every log line and metric label
+/// `/stats?key=sts_abc` becomes `/stats`. Used by every log line and metric label
 /// that could contain a stats key.
 #[must_use]
 pub fn redacted_url(url: &str) -> &str {
@@ -332,7 +379,7 @@ mod tests {
     fn verification_accepts_only_the_exact_key() {
         let k = generate_key(STATS_PREFIX).unwrap();
         assert!(verify_key(&k.plaintext, &k.hash_hex));
-        assert!(!verify_key("sk_wrong", &k.hash_hex));
+        assert!(!verify_key("sts_wrong", &k.hash_hex));
         assert!(!verify_key(
             &k.plaintext[..k.plaintext.len() - 1],
             &k.hash_hex
@@ -398,8 +445,8 @@ mod tests {
 
     #[test]
     fn urls_are_redacted_before_logging() {
-        assert_eq!(redacted_url("/stats?key=sk_abcdef"), "/stats");
-        assert_eq!(redacted_url("/stats/feed1?key=sk_abcdef"), "/stats/feed1");
+        assert_eq!(redacted_url("/stats?key=sts_abcdef"), "/stats");
+        assert_eq!(redacted_url("/stats/feed1?key=sts_abcdef"), "/stats/feed1");
         assert_eq!(redacted_url("/healthz"), "/healthz");
     }
 
@@ -409,11 +456,7 @@ mod tests {
             let key = generate_stream_key(kind).unwrap();
             assert!(!key.contains('/'), "{key}");
             assert!(!key.contains('_') || key.matches('_').count() == 1, "{key}");
-            let prefix = if kind == StreamKeyKind::Publisher {
-                "live_"
-            } else {
-                "play_"
-            };
+            let prefix = kind.prefix();
             assert!(key.starts_with(prefix), "{key}");
             assert!(key.len() > prefix.len() + 20, "too short: {key}");
             assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
@@ -457,9 +500,50 @@ mod tests {
     }
 
     #[test]
+    fn key_prefixes_are_live_play_and_sts() {
+        assert_eq!(StreamKeyKind::Publisher.prefix(), "live_");
+        assert_eq!(StreamKeyKind::Player.prefix(), "play_");
+        assert_eq!(STATS_PREFIX, "sts_");
+        assert!(
+            generate_key(STATS_PREFIX)
+                .unwrap()
+                .plaintext
+                .starts_with("sts_")
+        );
+    }
+
+    #[test]
+    fn a_supplied_stats_key_needs_no_prefix_but_a_minimum_length() {
+        let k = supplied_stats_key("sts_myownstats1").unwrap();
+        assert_eq!(k.hint, "myow");
+        assert!(verify_key("sts_myownstats1", &k.hash_hex));
+        let k = supplied_stats_key("myownstats").unwrap();
+        assert_eq!(k.plaintext, "myownstats");
+        assert_eq!(k.hint, "myow");
+        assert!(
+            supplied_stats_key("short")
+                .unwrap_err()
+                .contains("at least")
+        );
+        assert!(supplied_stats_key("has space1").is_err());
+        assert!(supplied_stats_key("with&amp1").is_err());
+        assert!(supplied_stats_key("a/path/key").is_err());
+        assert!(
+            supplied_stats_key("plus+sign1")
+                .unwrap_err()
+                .contains("decoded")
+        );
+        assert!(
+            supplied_stats_key("percent%201")
+                .unwrap_err()
+                .contains("decoded")
+        );
+    }
+
+    #[test]
     fn secrets_are_masked() {
-        let masked = redact("sk_ABCDEFGHIJKLMNOP");
-        assert!(masked.starts_with("sk_ABCD"));
+        let masked = redact("sts_ABCDEFGHIJKLMNOP");
+        assert!(masked.starts_with("sts_ABC"));
         assert!(!masked.contains("IJKLMNOP"));
     }
 }

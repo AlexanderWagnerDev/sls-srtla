@@ -754,8 +754,12 @@ struct CreateStream {
     /// The publisher key. Omit it to have one generated.
     ///
     /// A generated key is a single token (`live_…`), following OpenRTMP and
-    /// OpenIRL. A supplied key is validated and must be a token too.
+    /// OpenIRL. A supplied key is validated and must be a token too; it needs no
+    /// prefix.
     publisher_key: Option<String>,
+    /// The stats key. Omit it to have one generated (`sts_…`). A supplied key needs
+    /// no prefix, must be at least 8 characters, and is shown back once.
+    stats_key: Option<String>,
     name: Option<String>,
     description: Option<String>,
     max_bitrate_kbps: Option<u32>,
@@ -763,8 +767,9 @@ struct CreateStream {
     takeover: Option<i32>,
     /// SRT passphrase; encrypted at rest.
     passphrase: Option<String>,
-    #[serde(default)]
-    player_keys: Vec<String>,
+    /// Player keys, any tokens. Omit the field to have one generated (`play_…`);
+    /// send `[]` for a stream without players.
+    player_keys: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -776,6 +781,54 @@ struct CreatedStream {
     player_keys: Vec<String>,
 }
 
+/// Validate supplied player keys: token rules, no duplicate in
+/// the list, and none owned by another stream (`own` is the stream being
+/// changed, whose current keys may be kept).
+fn check_player_keys(shared: &Shared, keys: &[String], own: Option<i64>) -> Result<(), Problem> {
+    let mut seen = std::collections::HashSet::new();
+    for key in keys {
+        crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
+        if !seen.insert(key.as_str()) {
+            return Err(Problem::bad_request(format!(
+                "player key `{key}` is listed twice"
+            )));
+        }
+        let owner = shared
+            .store
+            .player_key_owner(key)
+            .map_err(|e| Problem::server(e.to_string()))?;
+        if let Some(owner) = owner
+            && Some(owner) != own
+        {
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("player key `{key}` already belongs to another stream"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn generated_player_key() -> Result<Vec<String>, Problem> {
+    crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Player)
+        .map(|k| vec![k])
+        .map_err(|e| Problem::server(e.to_string()))
+}
+
+fn store_problem(e: crate::db::DbError) -> Problem {
+    match e {
+        crate::db::DbError::Conflict(msg) => Problem::new(StatusCode::CONFLICT, "conflict", msg),
+        crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
+            if msg.contains("UNIQUE") =>
+        {
+            Problem::new(StatusCode::CONFLICT, "conflict", "the key already exists")
+        }
+        crate::db::DbError::Invalid(msg) => Problem::bad_request(msg),
+        other => Problem::server(other.to_string()),
+    }
+}
+
 async fn create_stream(
     State(state): State<ApiState>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
@@ -784,8 +837,8 @@ async fn create_stream(
 ) -> Result<(StatusCode, Json<CreatedStream>), Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
     // A generated key is the norm, following OpenRTMP and OpenIRL: one token, no
-    // path. A supplied key is validated and may be an SLS path for a migrated
-    // database.
+    // path. A supplied key is validated the same way; only generated keys carry
+    // the `live_` prefix.
     let publisher_key = match body.publisher_key.as_deref() {
         Some(key) => {
             crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
@@ -794,21 +847,28 @@ async fn create_stream(
         None => crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Publisher)
             .map_err(|e| Problem::server(e.to_string()))?,
     };
+    let stats = match body.stats_key.as_deref() {
+        Some(key) => crate::secret::supplied_stats_key(key).map_err(Problem::bad_request)?,
+        None => crate::secret::generate_key(crate::secret::STATS_PREFIX)
+            .map_err(|e| Problem::server(e.to_string()))?,
+    };
     let takeover = body.takeover.unwrap_or(1);
     if !(0..=2).contains(&takeover) {
         return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
     }
-    // Player keys are validated the same way; an empty one would authenticate
-    // nothing and a path is only valid if the operator wrote it deliberately.
-    for key in &body.player_keys {
-        crate::secret::validate_stream_key(key).map_err(Problem::bad_request)?;
-    }
+    // Player keys are checked up front for a clear error, and written in the same
+    // transaction as the stream, so a taken one never leaves a stream behind.
+    let player_keys = match body.player_keys {
+        Some(keys) => keys,
+        None => generated_player_key()?,
+    };
+    check_player_keys(&state.shared, &player_keys, None)?;
     let secrets = state.shared.config.database.path.with_extension("key");
     let secrets = crate::secret::SecretBox::from_key_file(&secrets).ok();
     let (id, key) = state
         .shared
         .store
-        .create_stream(
+        .create_stream_with_stats_key(
             &publisher_key,
             body.name.as_deref(),
             body.description.as_deref(),
@@ -817,6 +877,8 @@ async fn create_stream(
             takeover,
             body.passphrase.as_deref(),
             secrets.as_ref(),
+            stats,
+            &player_keys,
         )
         .map_err(|e| match e {
             crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
@@ -828,15 +890,8 @@ async fn create_stream(
                     "publisher_key already exists",
                 )
             }
-            other => Problem::server(other.to_string()),
+            other => store_problem(other),
         })?;
-    if !body.player_keys.is_empty() {
-        state
-            .shared
-            .store
-            .set_player_keys(id, &body.player_keys)
-            .map_err(|e| Problem::bad_request(e.to_string()))?;
-    }
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok((
         StatusCode::CREATED,
@@ -844,7 +899,7 @@ async fn create_stream(
             id,
             publisher_key,
             stats_key: key.plaintext,
-            player_keys: body.player_keys,
+            player_keys,
         }),
     ))
 }
@@ -935,7 +990,9 @@ async fn delete_stream(
 
 #[derive(Debug, Deserialize)]
 struct PlayerKeys {
-    player_keys: Vec<String>,
+    /// The new list, any tokens. Omit the field to replace the list with one
+    /// generated `play_` key.
+    player_keys: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -952,16 +1009,35 @@ async fn add_players(
     Json(body): Json<PlayerKeys>,
 ) -> Result<Json<PlayerKeysResult>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    if !state
+        .shared
+        .auth
+        .snapshot()
+        .streams()
+        .iter()
+        .any(|s| s.id == id)
+    {
+        return Err(Problem::not_found("stream"));
+    }
+    let player_keys = match body.player_keys {
+        Some(keys) => keys,
+        None => generated_player_key()?,
+    };
+    check_player_keys(&state.shared, &player_keys, Some(id))?;
     state
         .shared
         .store
-        .set_player_keys(id, &body.player_keys)
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .set_player_keys(id, &player_keys)
+        .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
-    Ok(Json(PlayerKeysResult {
-        id,
-        player_keys: body.player_keys,
-    }))
+    Ok(Json(PlayerKeysResult { id, player_keys }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RotateStatsKey {
+    /// Your own stats key, any token of at least 8 characters. Omit it, or send
+    /// no body, to have one generated (`sts_…`).
+    stats_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -975,13 +1051,38 @@ async fn rotate_stats_key(
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    body: axum::body::Bytes,
 ) -> Result<Json<RotatedKey>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    if !state
+        .shared
+        .auth
+        .snapshot()
+        .streams()
+        .iter()
+        .any(|s| s.id == id)
+    {
+        return Err(Problem::not_found("stream"));
+    }
+    // The body is optional: an empty request rotates to a generated key, as
+    // before; `{"stats_key":"sts_…"}` sets the operator's own.
+    let supplied = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<RotateStatsKey>(&body)
+            .map_err(|e| Problem::bad_request(format!("invalid JSON body: {e}")))?
+            .stats_key
+    };
+    let stats = match supplied.as_deref() {
+        Some(key) => crate::secret::supplied_stats_key(key).map_err(Problem::bad_request)?,
+        None => crate::secret::generate_key(crate::secret::STATS_PREFIX)
+            .map_err(|e| Problem::server(e.to_string()))?,
+    };
     let key = state
         .shared
         .store
-        .rotate_stats_key(id)
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .set_stats_key(id, stats)
+        .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok(Json(RotatedKey {
         id,
@@ -1502,13 +1603,14 @@ mod tests {
         *req.body_mut() = Body::from(r#"{"publisher_key":"live_a","player_keys":["play_a"]}"#);
         let (status, body) = call(&app, req).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert!(body.contains("\"stats_key\":\"sk_"), "{body}");
+        assert!(body.contains("\"stats_key\":\"sts_"), "{body}");
         assert!(body.contains("\"player_keys\":[\"play_a\"]"));
     }
 
     #[tokio::test]
     async fn a_duplicate_publisher_key_is_a_conflict() {
         let (app, _, admin, _dir) = app();
+        let mut statuses = Vec::new();
         for _ in 0..2 {
             let mut req = with_conn(
                 Request::builder()
@@ -1517,12 +1619,10 @@ mod tests {
                     .header("authorization", format!("Bearer {admin}"))
                     .header("content-type", "application/json"),
             );
-            *req.body_mut() = Body::from(r#"{"publisher_key":"dup"}"#);
-            let (status, body) = call(&app, req).await;
-            if status != StatusCode::CREATED {
-                assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            }
+            *req.body_mut() = Body::from(r#"{"publisher_key":"live_dup"}"#);
+            statuses.push(call(&app, req).await.0);
         }
+        assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
     }
 
     #[tokio::test]
@@ -1537,7 +1637,7 @@ mod tests {
         let (app, _, _, _dir) = app();
         let (status, _) = call(
             &app,
-            with_conn(Request::builder().uri("/stats?key=sk_wrong")),
+            with_conn(Request::builder().uri("/stats?key=sts_wrong")),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1814,7 +1914,7 @@ mod tests {
             !body.contains("publisher_key\":\"live_") || !body.contains('/'),
             "a generated key must not be a path: {body}"
         );
-        assert!(body.contains("\"stats_key\":\"sk_"), "{body}");
+        assert!(body.contains("\"stats_key\":\"sts_"), "{body}");
     }
 
     #[tokio::test]
@@ -1964,5 +2064,253 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    async fn send_json(
+        app: &Router,
+        admin: &str,
+        method: &str,
+        uri: &str,
+        json: &str,
+    ) -> (StatusCode, String) {
+        let mut req = with_conn(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(json.to_string());
+        call(app, req).await
+    }
+
+    fn field(body: &str, name: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v[name].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn generated_keys_are_live_play_and_sts() {
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(field(&body, "publisher_key").starts_with("live_"), "{body}");
+        assert!(field(&body, "stats_key").starts_with("sts_"), "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let players = v["player_keys"].as_array().unwrap();
+        assert_eq!(players.len(), 1, "one player key is generated: {body}");
+        assert!(players[0].as_str().unwrap().starts_with("play_"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_player_list_creates_a_stream_without_players() {
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"player_keys":[]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("\"player_keys\":[]"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn manual_keys_need_no_prefix() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"mine","stats_key":"mystatskey","player_keys":["watch1","watch1-low"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(field(&body, "publisher_key"), "mine");
+        assert_eq!(field(&body, "stats_key"), "mystatskey");
+        assert!(body.contains("\"watch1-low\""), "{body}");
+        shared.auth.reload(shared.store.snapshot());
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=mystatskey")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the supplied stats key must work: {body}"
+        );
+        // A prefixed own key is just as fine.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_mine","stats_key":"sts_mystatskey1","player_keys":["play_mine"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[tokio::test]
+    async fn manual_keys_that_break_a_stream_id_are_rejected() {
+        let (app, _, admin, _dir) = app();
+        for (json, reason) in [
+            (r#"{"publisher_key":"a/b"}"#, "token"),
+            (r#"{"player_keys":["play/feed1"]}"#, "token"),
+            (r#"{"player_keys":["a,b"]}"#, "reserved"),
+            (r#"{"stats_key":"short"}"#, "at least"),
+            (r#"{"stats_key":"has space1"}"#, "whitespace"),
+        ] {
+            let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", json).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}: {body}");
+            assert!(body.contains(reason), "{json}: {body}");
+        }
+        // Nothing was created by the rejected requests.
+        let (_, body) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert_eq!(body, "[]");
+    }
+
+    #[tokio::test]
+    async fn a_taken_player_key_is_a_conflict_and_creates_nothing() {
+        let (app, _, admin, _dir) = app();
+        let (status, _) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_one","player_keys":["play_shared"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_two","player_keys":["play_shared"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        // live_two must not exist without its players.
+        let (status, _) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_two","player_keys":["play_two"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn a_taken_stats_key_is_a_conflict() {
+        let (app, _, admin, _dir) = app();
+        let one = r#"{"publisher_key":"live_one","stats_key":"sts_samestats1"}"#;
+        let two = r#"{"publisher_key":"live_two","stats_key":"sts_samestats1"}"#;
+        assert_eq!(
+            send_json(&app, &admin, "POST", "/api/v1/streams", one)
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", two).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_player_list_is_validated_and_can_be_generated() {
+        let (app, _, admin, _dir) = app();
+        let (_, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let uri = format!("/api/v1/streams/{id}/players");
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &uri,
+            r#"{"player_keys":["play/feed1"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &uri,
+            r#"{"player_keys":["play_feed1","play_feed1-low"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("play_feed1-low"), "{body}");
+        let (status, body) = send_json(&app, &admin, "POST", &uri, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"player_keys\":[\"play_"), "{body}");
+        let (status, _) =
+            send_json(&app, &admin, "POST", "/api/v1/streams/999/players", "{}").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_stats_key_can_be_rotated_to_a_generated_or_own_key() {
+        let (app, shared, admin, _dir) = app();
+        let (_, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let old = field(&body, "stats_key");
+        let uri = format!("/api/v1/streams/{id}/rotate-stats-key");
+        // No body: a generated key, as before.
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        *req.body_mut() = Body::empty();
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let generated = field(&body, "stats_key");
+        assert!(generated.starts_with("sts_") && generated != old, "{body}");
+        // An own key.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &uri,
+            r#"{"stats_key":"sts_rotatedown1"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(field(&body, "stats_key"), "sts_rotatedown1");
+        let (status, _) = send_json(&app, &admin, "POST", &uri, r#"{"stats_key":"short"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        shared.auth.reload(shared.store.snapshot());
+        for (key, expected) in [
+            (old.as_str(), StatusCode::NOT_FOUND),
+            (generated.as_str(), StatusCode::NOT_FOUND),
+            ("sts_rotatedown1", StatusCode::OK),
+        ] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+            )
+            .await;
+            assert_eq!(status, expected, "{key}");
+        }
     }
 }

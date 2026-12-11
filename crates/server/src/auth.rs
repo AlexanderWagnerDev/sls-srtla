@@ -306,8 +306,8 @@ mod tests {
             publisher_key: publisher.to_string(),
             name: None,
             description: None,
-            stats_key_hash: secret::hash_key(&format!("sk_test{id}")),
-            stats_key_hint: "sk_t".into(),
+            stats_key_hash: secret::hash_key(&format!("sts_test{id}")),
+            stats_key_hint: "sts_t".into(),
             passphrase_enc: None,
             max_bitrate_kbps: None,
             max_players: None,
@@ -319,7 +319,7 @@ mod tests {
 
     fn auth() -> Auth {
         let mut snapshot = AuthSnapshot::default();
-        snapshot = snapshot.with_streams(vec![stream(1, "live_test_a", &["play/a"])]);
+        snapshot = snapshot.with_streams(vec![stream(1, "live_test_a", &["play_a"])]);
         snapshot = snapshot.with_api_key(
             secret::hash_key("ak_admin"),
             ApiKey {
@@ -365,11 +365,11 @@ mod tests {
     fn a_known_player_key_resolves_to_its_stream() {
         let a = auth();
         assert!(matches!(
-            a.player("play/a", ip(), Instant::now()),
+            a.player("play_a", ip(), Instant::now()),
             PlayerAuth::Accepted { stream_id: 1, .. }
         ));
         assert_eq!(
-            a.player("play/nope", ip(), Instant::now()),
+            a.player("play_nope", ip(), Instant::now()),
             PlayerAuth::UnknownKey
         );
     }
@@ -433,10 +433,10 @@ mod tests {
     fn the_stats_key_resolves_only_to_its_stream() {
         let a = auth();
         let s = a
-            .stats("sk_test1", ip(), Instant::now())
+            .stats("sts_test1", ip(), Instant::now())
             .expect("valid key");
         assert_eq!(s.id, 1);
-        assert!(a.stats("sk_test2", ip(), Instant::now()).is_none());
+        assert!(a.stats("sts_test2", ip(), Instant::now()).is_none());
     }
 
     #[test]

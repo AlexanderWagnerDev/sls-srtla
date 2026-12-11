@@ -21,32 +21,46 @@ A stream key is **one opaque token**, following OpenRTMP and OpenIRL:
 live_hsgif789
 ```
 
-The server generates it when you create a stream without one. It is 128 bits of
-CSPRNG, lowercase base32, prefixed `live_` for publishers and `play_` for players.
+Every generated key carries a fixed prefix, so its role is visible at a glance:
+
+| Key | Prefix | Generated form |
+|---|---|---|
+| Publisher key | `live_` | `live_` + 128 bits of CSPRNG, lowercase base32 |
+| Player key | `play_` | `play_` + 128 bits of CSPRNG, lowercase base32 |
+| Stats key | `sts_` | `sts_` + 256 bits of CSPRNG, base32 |
+| API key | `ak_` | `ak_` + 256 bits of CSPRNG, base32 |
+
+The server generates the publisher key, one player key and the stats key when you
+create a stream without them. You can also supply your own publisher, player and
+stats keys; those need no prefix.
 
 ```bash
 # Let the server generate the key.
 curl -X POST http://127.0.0.1:8080/api/v1/streams \
   -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
   -d '{"name":"my stream"}'
-# -> {"id":1,"publisher_key":"live_k3m9...","stats_key":"sk_..."}
+# -> {"id":1,"publisher_key":"live_k3m9...","stats_key":"sts_...","player_keys":["play_..."]}
 ```
 
 ```bash
 # Or supply your own.
 curl -X POST http://127.0.0.1:8080/api/v1/streams \
   -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
-  -d '{"publisher_key":"live_myown123"}'
+  -d '{"publisher_key":"myfeed","player_keys":["myfeed-watch"],"stats_key":"mystatskey1"}'
 ```
+
+The stats key can also be replaced later with your own:
+`POST /api/v1/streams/{id}/rotate-stats-key` with `{"stats_key":"…"}`.
 
 The key is compared as **one opaque string** against `streams.publisher_key`.
 Nothing is parsed out of it: no domain, no app, no separator, no normalisation.
 
 ### Rules for a supplied key
 
-Rejected with 400: empty, leading or trailing whitespace, internal whitespace, more
-than 256 characters, a path (any key containing `/`), and the characters reserved
-inside an SRT stream id:
+No prefix is required. Rejected with 400: a stats key shorter than 8 characters or containing `+` or `%`
+(the `/stats?key=` query would decode them),
+empty, leading or trailing whitespace, internal whitespace, more than 256 bytes (UTF-8), a path (any key containing `/`),
+and the characters reserved inside an SRT stream id:
 
 | Character | Why |
 |---|---|
@@ -63,9 +77,10 @@ a path is reissued as a token. The old SLS publisher string is stored as the str
 `name`, so `GET /api/v1/streams` shows which key belongs to which old sender
 configuration.
 
-Player keys and API-key hashes are carried over unchanged.
+Player keys and API-key hashes are carried over unchanged, so existing players
+keep working. Every imported stream gets a new generated `sts_` stats key.
 
-A sender therefore has to be pointed at the new token once. The import is a one-time
+A sender whose id was reissued has to be pointed at the new token once. The import is a one-time
 migration, not a running compatibility layer.
 
 ### Why a token, not a path

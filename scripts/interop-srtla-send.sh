@@ -98,7 +98,7 @@ curl -fsS -X POST "http://127.0.0.1:$API_PORT/api/v1/streams" \
   -H 'content-type: application/json' \
   -d '{"name":"interop","player_keys":["play_interop"]}' \
   > "$WORK/stream.json"
-grep -q '"stats_key":"sk_' "$WORK/stream.json" || { echo "stream not created"; cat "$WORK/stream.json"; exit 1; }
+grep -q '"stats_key":"sts_' "$WORK/stream.json" || { echo "stream not created"; cat "$WORK/stream.json"; exit 1; }
 STATS_KEY=$(sed -n 's/.*"stats_key":"\([^"]*\)".*/\1/p' "$WORK/stream.json")
 # The server generated a token key; read it back.
 PUBLISHER_KEY=$(sed -n 's/.*"publisher_key":"\([^"]*\)".*/\1/p' "$WORK/stream.json")

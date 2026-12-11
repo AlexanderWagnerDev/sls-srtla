@@ -4,8 +4,9 @@
 """Drive a streaming app on an Android emulator without knowing its layout.
 
 The app is closed source, so the script follows the wizard it shows: it
-dismisses the onboarding, opens the connection editor, picks SRTLA and the
-srtla_rec relay software, fills server, port and stream id, then goes live.
+dismisses the onboarding, opens the connection editor, picks the transport
+(SRTLA with the srtla_rec relay software, or plain SRT with SRT Live Server),
+fills server, port and stream id, then goes live.
 Every step is dumped, so a failing run shows exactly which screen it could not
 handle.
 
@@ -13,7 +14,10 @@ This is a best-effort harness. It can be wrong about an app's wording, and the
 workflow's assertion (did a publisher reach the server?) is what decides pass or
 fail, not this script alone.
 
-Usage: android-app-stream.py <package> <stream-key> <srtla-port>
+Usage: android-app-stream.py <package> <stream-key> <port>
+
+TRANSPORT (environment): srtla (default) or srt. <port> is the server's SRTLA
+port or its SRT ingest port accordingly.
 """
 import os
 import re
@@ -26,6 +30,12 @@ PACKAGE = sys.argv[1]
 KEY = sys.argv[2]
 PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
+TRANSPORT = os.environ.get("TRANSPORT", "srtla")
+if TRANSPORT not in ("srtla", "srt"):
+    raise SystemExit(f"unknown TRANSPORT={TRANSPORT!r} (srtla, srt)")
+# The relay software and protocol labels the IRLwhatever wizard offers.
+SOFTWARE = "srtla_rec" if TRANSPORT == "srtla" else "srt live server"
+PROTOCOL = TRANSPORT.upper()
 
 ONBOARD_WORDS = re.compile(
     r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|^ok$|get started)"
@@ -190,7 +200,7 @@ def irl_pro(nodes):
     """IRL Pro: Settings > Connections > New connection, then broadcast.
 
     The steps follow the public setup guides: the URL takes
-    srtla://host:port, the key goes into the separate streamid field (a URL
+    srtla://host:port (or srt://host:port for plain SRT), the key goes into the separate streamid field (a URL
     with ?streamid= is refused), Save, tick the connection, go back and start
     the broadcast with the round button.
     """
@@ -212,7 +222,7 @@ def irl_pro(nodes):
     latency = os.environ.get("PROFILE_LATENCY_MS", "")
     for suffix, value in (
         ("conn_name", "sls-srtla"),
-        ("conn_uri", f"srtla://{HOST}:{PORT}"),
+        ("conn_uri", f"{TRANSPORT}://{HOST}:{PORT}"),
         ("conn_latency", latency),
         ("conn_streamid", KEY),
     ):
@@ -376,22 +386,19 @@ def main():
             break
 
     # Then which software runs on it. `srtla_rec` is the SRTLA receiver this
-    # server speaks for; the others are plain SRT relays.
-    software = next(
-        (n for n in nodes if n["text"].strip().lower() in ("srtla_rec", "srt live server")),
-        None,
-    )
+    # server speaks for; "SRT Live Server" is the plain SRT relay it replaces.
+    software = next((n for n in nodes if n["text"].strip().lower() == SOFTWARE), None)
     if software is not None:
         print(f"relay software: tapping {software['text']!r}", flush=True)
         tap(software)
         time.sleep(1)
         nodes = dump("after choosing the relay software")
 
-    srtla = next((n for n in nodes if n["text"].strip().upper() == "SRTLA"), None)
-    if srtla is not None:
-        tap(srtla)
+    protocol = next((n for n in nodes if n["text"].strip().upper() == PROTOCOL), None)
+    if protocol is not None:
+        tap(protocol)
         time.sleep(1)
-        nodes = dump("after selecting SRTLA")
+        nodes = dump(f"after selecting {PROTOCOL}")
 
     for value, label in ((HOST, "server"),):
         _, nodes = fill_next(nodes, value, label)
