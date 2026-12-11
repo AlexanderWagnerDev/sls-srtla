@@ -11,7 +11,7 @@ dedicated hardware is not done.
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, ABI probe, RAII wrapper |
 | `srtla` receiver | done | 106 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
-| SRTLA in the server | done | interop with `irlserver/srtla_send`, 2 links, media to a player |
+| SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player; CERALIVE's fork runs locally via the driver (`SENDER_KIND=ceralive`) |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
 | Media worker, fan-out, slow player | done | unit and end-to-end |

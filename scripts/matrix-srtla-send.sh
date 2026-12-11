@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# Interop matrix and soak test, client "srtla_send": irlserver/srtla_send with
+# Interop matrix and soak test, client "srtla_send": a real SRTLA sender over
 # two uplinks, fed by a paced SRT encoder at the profile's bitrate and latency.
+#
+# SENDER_KIND selects the sender's command line (default: irlserver):
+#   irlserver  irlserver/srtla_send
+#   ceralive   CERALIVE's hard fork of it, launched as CeraUI launches it
+#   belabox    BELABOX/srtla_send (C)
 #
 # srtla_send produces no media itself: it accepts one SRT connection locally and
 # spreads it over several uplinks. The encoder in front of it is
@@ -116,9 +121,29 @@ fi
 # that for short custom runs).
 MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
-echo "== srtla_send ($(tr '\n' ' ' < "$WORK/uplinks.txt")) -> :$SRTLA"
-RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
-  > "$WORK/sender.log" 2>&1 &
+SENDER_KIND=${SENDER_KIND:-irlserver}
+echo "== $SENDER_KIND srtla_send ($(tr '\n' ' ' < "$WORK/uplinks.txt")) -> :$SRTLA"
+case "$SENDER_KIND" in
+  irlserver)
+    RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
+      > "$WORK/sender.log" 2>&1 &
+    ;;
+  ceralive)
+    # CeraUI's argv: the four positionals, then an unconditional link-liveness
+    # timeout of 15 s (its receiver model holds a link that long).
+    RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
+      --conn-timeout-ms 15000 > "$WORK/sender.log" 2>&1 &
+    ;;
+  belabox)
+    # BELABOX has no listen-address flag: its SRT listener is INADDR_ANY.
+    "$SENDER" "$LOCAL" 127.0.0.1 "$SRTLA" "$WORK/uplinks.txt" \
+      > "$WORK/sender.log" 2>&1 &
+    ;;
+  *)
+    echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, ceralive, belabox)"
+    exit 2
+    ;;
+esac
 PIDS+=($!)
 
 for _ in $(seq 1 150); do
