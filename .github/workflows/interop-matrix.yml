@@ -2,16 +2,28 @@
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
 # Interop matrix: every real client against this server, with several
-# latency and bitrate profiles.
+# latency and bitrate profiles, over SRTLA and over plain SRT.
+#
+# Transports:
+# - srtla  the client publishes through the SRTLA port (bonded uplinks).
+# - srt    the client publishes plain SRT straight to the ingest port.
+# Every profile runs on both transports wherever the client speaks both; only
+# link-flap is SRTLA-only (it needs several uplinks). The server checks the
+# path as well: an srt cell fails if an SRTLA link was opened, an srtla cell
+# fails if none was (scripts/interop-server.sh).
 #
 # Clients:
 # - srtla_send   irlserver/srtla_send with two uplinks, fed by a paced SRT
-#                encoder (crates/server/examples/paced_caller.rs).
+#                encoder (crates/server/examples/paced_caller.rs). SRTLA only.
 # - belabox      BELABOX/srtla_send (C), the reference v2 sender, same encoder.
-# - irlwhatever  Android app on an emulator, driven by its UI.
-# - irl-pro      Android app on an emulator, driven by its UI.
+#                SRTLA only.
+# - srt-caller   the same paced encoder, straight to the ingest. SRT only.
+# - ffmpeg       ffmpeg with libsrt (x264 test pattern, CBR), straight to the
+#                ingest. SRT only.
+# - irlwhatever  Android app on an emulator, driven by its UI. Both.
+# - irl-pro      Android app on an emulator, driven by its UI. Both.
 # - moblin       iOS app on a simulator, configured through its documented
-#                moblin:// settings import and driven with Appium.
+#                moblin:// settings import and driven with Appium. Both.
 #
 # Profiles set the server's latency and limits.max_bitrate_kbps (action
 # "disconnect") and, where the client takes it, the client's bitrate and SRT
@@ -47,7 +59,7 @@
 # (IRL+Pro_3.10.1_APKPure.xapk beats IRL+Pro_3.5.23_APKPure.xapk). For a
 # directory URL the server's listing is read; without a listing only the
 # plain names can be found.
-name: Interop matrix (IRLwhatever, IRL Pro, Moblin, srtla_send)
+name: Interop matrix (IRLwhatever, IRL Pro, Moblin, srtla_send, SRT)
 
 on:
   workflow_dispatch:
@@ -77,7 +89,7 @@ concurrency:
 
 jobs:
   interop:
-    name: matrix ${{ matrix.client }} / ${{ matrix.profile }}
+    name: matrix ${{ matrix.client }} / ${{ matrix.transport }} / ${{ matrix.profile }}
     # Pull requests from forks get no secrets, so the app packages cannot be
     # fetched; they run ci.yml (including srtla_send) instead of this matrix.
     # Every cell starts at once: each Moblin cell builds Moblin itself, so the
@@ -88,14 +100,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [srtla_send, belabox, irlwhatever, irl-pro, moblin]
+        client: [srtla_send, belabox, srt-caller, ffmpeg, irlwhatever, irl-pro, moblin]
+        transport: [srtla, srt]
         profile: [low-latency, default, high-latency, over-limit]
+        exclude:
+          # The SRTLA senders cannot publish plain SRT, the plain SRT
+          # senders cannot bond.
+          - client: srtla_send
+            transport: srt
+          - client: belabox
+            transport: srt
+          - client: srt-caller
+            transport: srtla
+          - client: ffmpeg
+            transport: srtla
         include:
           # Where each client runs.
           - client: srtla_send
             runner: ubuntu-latest
             platform: linux
           - client: belabox
+            runner: ubuntu-latest
+            platform: linux
+          - client: srt-caller
+            runner: ubuntu-latest
+            platform: linux
+          - client: ffmpeg
             runner: ubuntu-latest
             platform: linux
           - client: irlwhatever
@@ -153,6 +183,7 @@ jobs:
             limit: 100
           # srtla_send only: uplinks drop out in turn and come back.
           - client: srtla_send
+            transport: srtla
             profile: link-flap
             runner: ubuntu-latest
             platform: linux
@@ -163,6 +194,7 @@ jobs:
             duration: 90
             flap_down: 15
     env:
+      PROFILE_TRANSPORT: ${{ matrix.transport }}
       PROFILE_LATENCY_MS: ${{ matrix.latency }}
       PROFILE_BITRATE_KBPS: ${{ matrix.bitrate }}
       PROFILE_LIMIT_KBPS: ${{ matrix.limit }}
@@ -172,7 +204,7 @@ jobs:
       # Empty outside link-flap: the driver's defaults apply.
       DURATION_S: ${{ matrix.duration }}
       FLAP_DOWN_S: ${{ matrix.flap_down }}
-      ARTIFACT_DIR: artifacts/${{ matrix.client }}-${{ matrix.profile }}
+      ARTIFACT_DIR: artifacts/${{ matrix.client }}-${{ matrix.transport }}-${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Stage the app package
@@ -283,6 +315,25 @@ jobs:
         run: |
           SENDER_KIND=belabox bash scripts/matrix-srtla-send.sh \
             "$RUNNER_TEMP/belabox-srtla/srtla_send" \
+            target/release/sls-srtla \
+            target/release/examples/paced_caller \
+            "$ARTIFACT_DIR"
+
+      # --- plain SRT senders ----------------------------------------------
+      - name: Install ffmpeg with SRT
+        if: matrix.client == 'ffmpeg'
+        run: |
+          if ! ffmpeg -hide_banner -protocols 2>/dev/null | grep -qx ' *srt'; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -hide_banner -version | head -1
+      - name: Run the plain SRT sender against the server
+        if: matrix.client == 'srt-caller' || matrix.client == 'ffmpeg'
+        env:
+          SENDER_KIND: ${{ matrix.client == 'ffmpeg' && 'ffmpeg' || 'direct' }}
+        run: |
+          bash scripts/matrix-srtla-send.sh - \
             target/release/sls-srtla \
             target/release/examples/paced_caller \
             "$ARTIFACT_DIR"
@@ -432,8 +483,8 @@ jobs:
             echo "::error::the runner has no LAN address for Moblin to reach (en0 and the default route have none)"
             exit 1
           fi
-          echo "SRTLA target for Moblin: $SERVER_HOST:$SRTLA"
-          export SERVER_HOST
+          echo "$TRANSPORT target for Moblin: $SERVER_HOST:$PUBLISH_PORT"
+          export SERVER_HOST TRANSPORT
           # The simulator's system log for Moblin (capture and audio session
           # errors) goes into the artifacts: it shows why a connected Moblin
           # sends no media.
@@ -441,7 +492,7 @@ jobs:
             --predicate 'process == "Moblin"' > "$ARTIFACT_DIR/simulator.log" 2>&1 &
           SIMLOG=$!
           "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
-            "$MOBLIN_BUNDLE" "$KEY" "$SRTLA" "$ARTIFACT_DIR" || echo "driver: exit $?"
+            "$MOBLIN_BUNDLE" "$KEY" "$PUBLISH_PORT" "$ARTIFACT_DIR" || echo "driver: exit $?"
           rc=0
           bash scripts/interop-server.sh assert "$WORK" 60 || rc=$?
           kill "$SIMLOG" 2>/dev/null || true
@@ -454,7 +505,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### ${{ matrix.client }} / ${{ matrix.profile }}"
+            echo "### ${{ matrix.client }} / ${{ matrix.transport }} / ${{ matrix.profile }}"
             echo ""
             echo "| latency | client bitrate | server limit | expected |"
             echo "|---|---|---|---|"
@@ -465,7 +516,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: interop-${{ matrix.client }}-${{ matrix.profile }}
+          name: interop-${{ matrix.client }}-${{ matrix.transport }}-${{ matrix.profile }}
           path: ${{ env.ARTIFACT_DIR }}
           if-no-files-found: ignore
 
@@ -515,9 +566,10 @@ jobs:
 
   # The matrix runs srtla_send on Linux (iptables for the drop-outs). This
   # keeps the server itself covered on macOS: a third-party sender publishes
-  # through SRTLA and a player receives the media.
+  # through SRTLA and a player receives the media, then ffmpeg publishes
+  # plain SRT.
   srtla-mac:
-    name: srtla_send on macOS (server smoke)
+    name: srtla_send and SRT on macOS (server smoke)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-latest
     timeout-minutes: 30
@@ -529,7 +581,7 @@ jobs:
       - name: Build the server
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
-          cargo build --release --bin sls-srtla
+          cargo build --release --bin sls-srtla --example paced_caller
       - name: Build srtla_send
         env:
           # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
@@ -548,6 +600,14 @@ jobs:
           bash scripts/interop-srtla-send.sh \
             "$RUNNER_TEMP/srtla_send/target/release/srtla_send" \
             target/release/sls-srtla
+      - name: Publish plain SRT with ffmpeg
+        run: |
+          # The same server on macOS without SRTLA: ffmpeg (Homebrew, with
+          # libsrt) publishes straight to the ingest port.
+          SENDER_KIND=ffmpeg PROFILE_EXPECT=live PROFILE_LIMIT_KBPS=20000 \
+            PROFILE_BITRATE_KBPS=2500 PROFILE_LATENCY_MS=500 DURATION_S=25 \
+            bash scripts/matrix-srtla-send.sh - target/release/sls-srtla \
+              target/release/examples/paced_caller
 
   # The prebuilt Mac app avoids building Moblin at all. This job proves the
   # download, install and launch work and records what the app exposes (URL

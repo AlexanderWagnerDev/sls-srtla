@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# End-to-end: a real Android streaming app publishes to this SRTLA server.
+# End-to-end: a real Android streaming app publishes to this server, through
+# SRTLA or plain SRT (PROFILE_TRANSPORT, default srtla).
 #
 # Starts the server on the host (the emulator reaches it at 10.0.2.2), installs
 # the app, drives it with android-app-stream.py, and then asserts that a
@@ -26,7 +27,7 @@ trap cleanup EXIT
 bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 # shellcheck disable=SC1091
 . "$WORK/env"
-echo "server on 10.0.2.2:$SRTLA, stream key $KEY"
+echo "server on 10.0.2.2:$PUBLISH_PORT ($TRANSPORT), stream key $KEY"
 
 before=$(adb shell pm list packages -3 | sort)
 if [ "$KIND" = "xapk" ]; then
@@ -44,7 +45,7 @@ for perm in android.permission.CAMERA android.permission.RECORD_AUDIO; do
   adb shell pm grant "$PKG" "$perm" 2>/dev/null
 done
 
-python3 "$ROOT/scripts/android-app-stream.py" "$PKG" "$KEY" "$SRTLA" || true
+TRANSPORT=$TRANSPORT python3 "$ROOT/scripts/android-app-stream.py" "$PKG" "$KEY" "$PUBLISH_PORT" || true
 
 bash "$ROOT/scripts/interop-server.sh" assert "$WORK" 60
 rc=$?

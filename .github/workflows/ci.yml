@@ -153,6 +153,43 @@ jobs:
           SENDER=/tmp/srtla_send/target/release/srtla_send \
           bash scripts/loss-test.sh 0 20
 
+  # The same checks without SRTLA: a third-party SRT encoder (ffmpeg with
+  # libsrt) and the paced encoder publish plain SRT straight to the ingest,
+  # and the loss test runs with the lossy proxy in front of the ingest port.
+  # The server also checks that no SRTLA link was opened.
+  srt-interop:
+    name: SRT interop with a third-party sender
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the server and the paced encoder
+        run: cargo build --release --bin sls-srtla --example paced_caller
+      - name: ffmpeg publishes plain SRT (live, then over the limit)
+        run: |
+          for expect in live rejected; do
+            if [ "$expect" = live ]; then limit=20000; else limit=300; fi
+            echo "== ffmpeg, expect $expect"
+            SENDER_KIND=ffmpeg PROFILE_EXPECT=$expect PROFILE_LIMIT_KBPS=$limit \
+              PROFILE_BITRATE_KBPS=2500 PROFILE_LATENCY_MS=500 DURATION_S=25 \
+              bash scripts/matrix-srtla-send.sh - target/release/sls-srtla \
+                target/release/examples/paced_caller
+          done
+      - name: The paced encoder publishes plain SRT
+        run: |
+          SENDER_KIND=direct PROFILE_EXPECT=live PROFILE_LIMIT_KBPS=20000 \
+            PROFILE_BITRATE_KBPS=8000 PROFILE_LATENCY_MS=2000 DURATION_S=25 \
+            bash scripts/matrix-srtla-send.sh - target/release/sls-srtla \
+              target/release/examples/paced_caller
+      - name: Resilience under 20 % packet loss (plain SRT)
+        run: |
+          TRANSPORT=srt MIN_BYTES=50000 \
+          SERVER=target/release/sls-srtla \
+          bash scripts/loss-test.sh 0 20
+
   sbom:
     name: SBOM (CycloneDX)
     runs-on: ubuntu-latest
