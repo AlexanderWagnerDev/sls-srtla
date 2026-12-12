@@ -127,6 +127,11 @@ projects.
   from the listed href or full S3 key; without a
   listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
+- NOALBS stats compatibility (`scripts/noalbs-stats-check.sh`, CI job
+  `noalbs-stats`): the default, SLS and OpenIRL shapes are fetched from a live
+  server with real media and validated with the field types NOALBS's adapters
+  deserialize, plain SRT and bonded through `irlserver/srtla_send` (the
+  per-uplink link fields included).
 
 ## Versioning and releases
 
