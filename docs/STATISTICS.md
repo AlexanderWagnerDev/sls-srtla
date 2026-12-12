@@ -24,8 +24,11 @@ Every body is computed when it is requested, from counters the media path
 updates. The libsrt values (`rtt_ms`, the `pkt_*` counters except
 `pkt_dropped_total`, `buffer_ms`, `health`) are sampled from the publisher's SRT
 socket each time a bitrate window closes (`limits.bitrate_window`, default 5 s),
-so they are at most one window old and `null` or `0` until the first window
-has closed. Nothing is cached between requests, and nothing is stored in the
+so they are `null` or `0` until the first window has closed. The worker closes
+windows only while media arrives: when no window has closed for three window
+lengths, `bitrate_kbps` reads `0` and `pkt_loss_rate`, `buffer_ms` and
+`health` read `null` until the next window closes. The `_total` counters keep
+their values. Nothing is cached between requests, and nothing is stored in the
 database.
 
 ## Rules
@@ -58,13 +61,13 @@ Two link fields are not populated yet; see [Not measured yet](#not-measured-yet)
 | `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` until the first window has closed and while no publisher is connected. `0` when the publisher is connected but no window has closed for three window lengths (at least 3 s), because windows only close when media arrives. |
 | `throughput_kbps` | integer or `null` | kbit/s | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket. |
 | `pkt_loss_total` | integer | packets | Packets libsrt detected as missing since the current publisher connected (`pktRcvLossTotal`). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed. |
-| `pkt_loss_rate` | number or `null` | percent | Missing packets in the **last closed window** as a share of the packets expected in it: lost / (received unique + lost) × 100. `null` before the first window, without a publisher, and when the window expected no packets. |
+| `pkt_loss_rate` | number or `null` | percent | Missing packets in the **last closed window** as a share of the packets expected in it: lost / (received unique + lost) × 100. `null` before the first window, without a publisher, when the window expected no packets, and when no window has closed for three window lengths. |
 | `pkt_dropped_total` | integer | packets | Packets the server itself dropped because a worker's buffer pool was exhausted (the worker was behind). Counted per stream since the process started, across publisher reconnects. It does not count libsrt's too-late drops or packets dropped for a slow player (those are per player in [`/api/v1/sessions`](API.md#sessions)). |
 | `pkt_retrans_total` | integer | packets | Retransmitted packets received since the current publisher connected (`pktRcvRetrans`). Per-link retransmissions are in `links[].retrans_pkts`. `0` until the first window has closed. |
 | `pkt_reorder_distance` | integer | packets | The largest reorder distance libsrt has seen on the publisher socket (`pktReorderDistance`). `0` until the first window has closed. |
 | `rtt_ms` | number or `null` | ms | libsrt's smoothed round-trip time (`SRT_TRACEBSTATS.msRTT`) of the publisher's SRT socket, read each time a bitrate window closes. `null` without a publisher and until the first window has closed. See [RTT](#rtt). |
 | `latency_ms` | integer | ms | The configured receiver latency, `ingest.latency_ms`. It is not the value negotiated with this particular sender. |
-| `buffer_ms` | integer or `null` | ms | Timespan of acknowledged data in the receive buffer (`msRcvBuf`). With SRT's timestamp-based delivery this sits near `latency_ms` while the stream is healthy; a value well below it means data arrives late. `null` until the first window has closed and without a publisher. |
+| `buffer_ms` | integer or `null` | ms | Timespan of acknowledged data in the receive buffer (`msRcvBuf`). With SRT's timestamp-based delivery this sits near `latency_ms` while the stream is healthy; a value well below it means data arrives late. `null` until the first window has closed, without a publisher, and when no window has closed for three window lengths. |
 | `uptime_s` | integer | s | Time since the current publisher connected; `0` without a publisher. |
 | `players` | integer | | Players connected right now. |
 | `state` | string | | `reserved` (a publisher passed authentication and is connecting), `live` (a publisher is sending), `draining` (the publisher left, players are kept for `server.publisher_exit_delay` so a reconnect is seamless), `gone` (nothing is connected). |

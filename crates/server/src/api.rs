@@ -601,7 +601,7 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             // bitrate window, so it is present whenever a publisher is.
             let rtt = publisher.as_ref().and_then(|p| p.rtt_ms());
             // libsrt's receive counters, sampled at the same moment.
-            let srt = publisher.as_ref().and_then(|p| p.srt.latest());
+            let srt = publisher.as_ref().and_then(|p| p.srt.read(now));
             (state, e.player_count(), uptime, connected, rates, rtt, srt)
         }
         None => (StreamState::Gone, 0, 0, false, None, None, None),
@@ -626,14 +626,14 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         stream_id: stream.id,
         bitrate_kbps: bitrate,
         throughput_kbps: throughput,
-        pkt_loss_total: srt.map_or(0, |s| s.loss_total),
-        pkt_loss_rate: srt.and_then(|s| s.loss_rate_pct),
+        pkt_loss_total: srt.map_or(0, |s| s.sample.loss_total),
+        pkt_loss_rate: srt.and_then(|s| s.loss_rate_pct()),
         pkt_dropped_total: dropped,
-        pkt_retrans_total: srt.map_or(0, |s| s.retrans_total),
-        pkt_reorder_distance: srt.map_or(0, |s| s.reorder_distance),
+        pkt_retrans_total: srt.map_or(0, |s| s.sample.retrans_total),
+        pkt_reorder_distance: srt.map_or(0, |s| s.sample.reorder_distance),
         rtt_ms: rtt,
         latency_ms: shared.config.ingest.latency_ms,
-        buffer_ms: srt.map(|s| s.buffer_ms),
+        buffer_ms: srt.and_then(|s| s.buffer_ms()),
         uptime_s: uptime,
         players: players as u32,
         state: state.as_str().to_string(),

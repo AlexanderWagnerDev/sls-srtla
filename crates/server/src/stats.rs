@@ -529,22 +529,81 @@ impl SrtSample {
 /// replaced publisher cannot report for its successor.
 #[derive(Debug, Default)]
 pub struct SrtReceive {
-    latest: parking_lot::Mutex<Option<SrtSample>>,
+    latest: parking_lot::Mutex<Option<Recorded>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    sample: SrtSample,
+    at: Instant,
+    window: Duration,
+}
+
+/// A sample as the API reads it. `fresh` is false once no window has closed
+/// for three window lengths (the rule [`BitrateWindow::kbps`] uses): the
+/// worker closes windows only when media arrives, so a publisher that keeps
+/// its connection but stops sending would otherwise report its last window's
+/// rates, buffer and health forever.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SrtReading {
+    pub sample: SrtSample,
+    pub fresh: bool,
+}
+
+impl SrtReading {
+    /// Loss rate of the last window, `None` once it is no longer current.
+    #[must_use]
+    pub fn loss_rate_pct(&self) -> Option<f64> {
+        self.sample.loss_rate_pct.filter(|_| self.fresh)
+    }
+
+    /// Receive buffer of the last window, `None` once it is no longer current.
+    #[must_use]
+    pub fn buffer_ms(&self) -> Option<u32> {
+        self.fresh.then_some(self.sample.buffer_ms)
+    }
+
+    /// Health of the last window, `None` once it is no longer current.
+    #[must_use]
+    pub fn health(&self) -> Option<f64> {
+        if self.fresh {
+            self.sample.health()
+        } else {
+            None
+        }
+    }
 }
 
 impl SrtReceive {
-    /// Sample a snapshot against the previous one and keep the result.
-    pub fn record(&self, stats: &srt::Stats) -> SrtSample {
+    /// Sample a snapshot against the previous one and keep the result, with
+    /// the window length and the moment it closed.
+    pub fn record(&self, stats: &srt::Stats, window: Duration, now: Instant) -> SrtSample {
         let mut latest = self.latest.lock();
-        let sample = SrtSample::from_window(stats, latest.map(|s| s.totals));
-        *latest = Some(sample);
+        let sample = SrtSample::from_window(stats, latest.map(|r| r.sample.totals));
+        *latest = Some(Recorded {
+            sample,
+            at: now,
+            window,
+        });
         sample
     }
 
     /// The latest sample; `None` before the first window closed.
     #[must_use]
     pub fn latest(&self) -> Option<SrtSample> {
-        *self.latest.lock()
+        self.latest.lock().map(|r| r.sample)
+    }
+
+    /// The latest sample and whether its window is still current at `now`.
+    #[must_use]
+    pub fn read(&self, now: Instant) -> Option<SrtReading> {
+        self.latest.lock().map(|r| {
+            let limit = r.window.max(Duration::from_secs(1)).saturating_mul(3);
+            SrtReading {
+                sample: r.sample,
+                fresh: now.saturating_duration_since(r.at) <= limit,
+            }
+        })
     }
 }
 
@@ -823,12 +882,14 @@ mod tests {
         let rx = SrtReceive::default();
         assert_eq!(rx.latest(), None, "nothing before the first window");
         // First window: 990 received, 10 missing, nothing dropped -> 1 % loss.
-        let first = rx.record(&srt_stats(990, 10, 0));
+        let t0 = Instant::now();
+        let w = Duration::from_secs(5);
+        let first = rx.record(&srt_stats(990, 10, 0), w, t0);
         assert!((first.loss_rate_pct.unwrap() - 1.0).abs() < 1e-9);
         assert_eq!(first.drop_rate_pct, Some(0.0));
         // Second window: 1000 more received, no new loss, 0 % even though the
         // totals still carry the first window's loss.
-        let second = rx.record(&srt_stats(1990, 10, 0));
+        let second = rx.record(&srt_stats(1990, 10, 0), w, t0);
         assert_eq!(second.loss_rate_pct, Some(0.0));
         assert_eq!(second.loss_total, 10);
         assert_eq!(second.retrans_total, 7);
@@ -836,6 +897,31 @@ mod tests {
         assert_eq!(second.buffer_ms, 1980);
         assert_eq!(second.health(), Some(1.0));
         assert_eq!(rx.latest(), Some(second));
+    }
+
+    #[test]
+    fn an_srt_sample_stops_reporting_window_values_after_three_windows_without_media() {
+        let rx = SrtReceive::default();
+        let t0 = Instant::now();
+        let w = Duration::from_secs(5);
+        assert_eq!(rx.read(t0), None);
+        rx.record(&srt_stats(990, 10, 0), w, t0);
+        let current = rx.read(t0 + Duration::from_secs(15)).unwrap();
+        assert!(current.fresh, "three window lengths is still current");
+        assert_eq!(current.buffer_ms(), Some(current.sample.buffer_ms));
+        assert!(current.loss_rate_pct().is_some());
+        assert!(current.health().is_some());
+        // A publisher that stopped sending: no window closes any more.
+        let old = rx.read(t0 + Duration::from_secs(16)).unwrap();
+        assert!(!old.fresh);
+        assert_eq!(old.loss_rate_pct(), None);
+        assert_eq!(old.buffer_ms(), None);
+        assert_eq!(old.health(), None);
+        // The totals since connect stay true.
+        assert_eq!(old.sample.loss_total, 10);
+        // The next window brings the values back.
+        rx.record(&srt_stats(1990, 10, 0), w, t0 + Duration::from_secs(20));
+        assert!(rx.read(t0 + Duration::from_secs(20)).unwrap().fresh);
     }
 
     #[test]

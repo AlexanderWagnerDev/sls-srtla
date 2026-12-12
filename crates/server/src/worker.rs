@@ -488,7 +488,7 @@ impl Worker {
                 conn.session
                     .rtt_ms
                     .store(s.ms_rtt.to_bits(), Ordering::Relaxed);
-                conn.session.srt.record(&s);
+                conn.session.srt.record(&s, conn.meter.window(), now);
             }
             Err(e) => {
                 tracing::debug!(stream = stream_id, error = %e, "cannot read publisher stats")
