@@ -193,7 +193,11 @@ def screen_signature(nodes):
 def broadcast_button(nodes):
     """IRL Pro's round start button: the main screen's only plain Button (the
     others are ImageButtons: settings, camera, menu). Take the lowest one."""
-    buttons = [n for n in nodes if n["class"] == "android.widget.Button" and n["clickable"]]
+    buttons = [
+        n
+        for n in nodes
+        if n["class"] == "android.widget.Button" and n["clickable"] and n["package"] == PACKAGE
+    ]
     return max(buttons, key=lambda n: n["center"][1], default=None)
 
 
@@ -207,7 +211,9 @@ def foreground_package(nodes):
 
 
 def in_app(nodes):
-    return foreground_package(nodes) == PACKAGE
+    """Whether the app is on screen. Its own nodes decide, not the majority:
+    a system dialog or the keyboard can outnumber them while it is in front."""
+    return any(n["package"] == PACKAGE for n in nodes)
 
 
 def wait_for_change(before, label, timeout=8.0):
