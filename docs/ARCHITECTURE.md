@@ -118,7 +118,8 @@ on shutdown, so a reused port cannot authorise anything.
 - **API**: axum, bearer tokens with constant-time hash comparison, RFC 9457
   problems, rate limits per subject kind.
 - **Stats keys**: one per stream, generated as `sts_…` or supplied by the
-  operator without a prefix, stored as a SHA-256 hex. Generated publisher keys are
+  operator without a prefix, stored as HMAC-SHA-256 under the server's hashing
+  secret. Generated publisher keys are
   `live_…`, generated player keys `play_…`. A wrong
   key and an unknown stream both answer 404, so a probe learns nothing.
 

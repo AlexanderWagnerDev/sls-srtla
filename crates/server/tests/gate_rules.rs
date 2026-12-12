@@ -28,7 +28,7 @@ fn stream() -> StreamDef {
         publisher_key: "live_test_a".into(),
         name: None,
         description: None,
-        stats_key_hash: server::secret::hash_key("sts_test"),
+        stats_key_hash: server::secret::KeyHasher::ephemeral().hash("sts_test"),
         stats_key_hint: "sts_t".into(),
         passphrase_enc: None,
         max_bitrate_kbps: None,

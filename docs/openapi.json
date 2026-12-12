@@ -9,7 +9,7 @@
   "servers": [{ "url": "http://127.0.0.1:8080" }],
   "components": {
     "securitySchemes": {
-      "bearer": { "type": "http", "scheme": "bearer", "description": "An `ak_` API key, stored as SHA-256 hex." }
+      "bearer": { "type": "http", "scheme": "bearer", "description": "An `ak_` API key, stored as HMAC-SHA-256 under the server secret." }
     },
     "schemas": {
       "Problem": {

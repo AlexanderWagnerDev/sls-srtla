@@ -14,7 +14,10 @@ measured yet is in [`STATISTICS.md`](STATISTICS.md).
 ## Authentication
 
 `Authorization: Bearer <api_key>`, where the key starts with `ak_`. Keys are
-stored as SHA-256 hex and compared in constant time. Permissions are ordered:
+stored as HMAC-SHA-256 under the server's hashing secret (`streams.hashkey`,
+see [`CONFIGURATION.md`](CONFIGURATION.md#database)) and compared in constant
+time. An API key imported from SLS is accepted against its old SHA-256 hash
+once; that first use replaces the stored hash with the keyed one. Permissions are ordered:
 `read` < `write` < `admin`.
 
 The first start prints an admin key to stderr, once. `database.admin_key_file`

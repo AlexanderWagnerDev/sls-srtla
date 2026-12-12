@@ -3,12 +3,15 @@
 //! Secrets: API key generation, hashing and passphrase encryption.
 //!
 //! Keys never leave the process in clear text except at the moment they are
-//! created, and every comparison is constant time. Passphrases for SRT streams are
+//! created, and every comparison is constant time. API and stats keys are stored
+//! as HMAC-SHA-256 under a server secret ([`KeyHasher`]), so a copy of the
+//! database alone is not enough to check a guessed key. Passphrases for SRT streams are
 //! stored encrypted with a key file, because the database is a backup target and a
 //! stream passphrase is a credential.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -32,7 +35,7 @@ pub const API_PREFIX: &str = "ak_";
 pub struct GeneratedKey {
     /// The full key, shown once.
     pub plaintext: String,
-    /// SHA-256 hex of the key, as SLS stores it.
+    /// HMAC-SHA-256 hex of the key under the server's [`KeyHasher`].
     pub hash_hex: String,
     /// First four characters after the prefix, for display.
     pub hint: String,
@@ -43,13 +46,13 @@ pub struct GeneratedKey {
 /// # Errors
 /// Returns an error when the OS CSPRNG is unavailable. Callers must treat that as
 /// fatal: a predictable key is worse than no key.
-pub fn generate_key(prefix: &str) -> Result<GeneratedKey, SecretError> {
+pub fn generate_key(hasher: &KeyHasher, prefix: &str) -> Result<GeneratedKey, SecretError> {
     let mut raw = [0u8; KEY_BYTES];
     getrandom::fill(&mut raw).map_err(|_| SecretError::NoEntropy)?;
     let encoded = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw);
     let plaintext = format!("{prefix}{encoded}");
     Ok(GeneratedKey {
-        hash_hex: hash_key(&plaintext),
+        hash_hex: hasher.hash(&plaintext),
         hint: plaintext.chars().skip(prefix.len()).take(4).collect(),
         plaintext,
     })
@@ -100,7 +103,7 @@ impl StreamKeyKind {
 ///
 /// # Errors
 /// Returns the reason, so the API can answer 400 with something actionable.
-pub fn supplied_stats_key(key: &str) -> Result<GeneratedKey, String> {
+pub fn supplied_stats_key(hasher: &KeyHasher, key: &str) -> Result<GeneratedKey, String> {
     validate_stream_key(key).map_err(|e| e.replace("a stream key", "a stats key"))?;
     // The key travels in `/stats?key=`, whose query decoding turns `+` into a
     // space and `%xx` into a byte: such a key would never match what is stored.
@@ -116,7 +119,7 @@ pub fn supplied_stats_key(key: &str) -> Result<GeneratedKey, String> {
     }
     let shown = key.strip_prefix(STATS_PREFIX).unwrap_or(key);
     Ok(GeneratedKey {
-        hash_hex: hash_key(key),
+        hash_hex: hasher.hash(key),
         hint: shown.chars().take(4).collect(),
         plaintext: key.to_string(),
     })
@@ -161,32 +164,125 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// SHA-256 hex, lowercase. This is the format SLS stores and the format accepted
-/// by `api_keys.key_hash`, so imported keys keep working.
+/// Hashes API and stats keys: HMAC-SHA-256 under a 32-byte server secret.
+///
+/// A plain hash would let anyone with a copy of the database test guessed keys
+/// offline. With a keyed hash they also need the secret, which lives in its own
+/// file next to the database (`streams.hashkey`, mode `0600`). The keys are
+/// 256-bit random tokens, so a deliberately slow password hash would add
+/// nothing but CPU cost on every request.
+///
+/// Deliberately not derived `Debug`, like [`SecretBox`].
+#[derive(Clone)]
+pub struct KeyHasher {
+    key: [u8; 32],
+}
+
+impl std::fmt::Debug for KeyHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyHasher(<redacted>)")
+    }
+}
+
+impl KeyHasher {
+    /// Load the secret from `path`, creating it with `0600` when `create` is
+    /// set and the file is missing. Returns the hasher and whether the file was
+    /// created now.
+    ///
+    /// # Errors
+    /// Fails when the file is missing and `create` is off, cannot be read or
+    /// written, or does not hold exactly 32 bytes. A short file is never padded:
+    /// that would hide a truncated secret and silently invalidate every key.
+    pub fn from_key_file(path: &std::path::Path, create: bool) -> std::io::Result<(Self, bool)> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: the key-hashing secret must be exactly 32 bytes",
+                            path.display()
+                        ),
+                    )
+                })?;
+                Ok((Self { key }, false))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+                let mut key = [0u8; 32];
+                getrandom::fill(&mut key).map_err(|_| std::io::Error::other("no CSPRNG"))?;
+                write_private(path, &key)?;
+                Ok((Self { key }, true))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A hasher with a fresh random secret, for tests and in-memory snapshots
+    /// that are never persisted.
+    ///
+    /// # Panics
+    /// When the OS CSPRNG is unavailable, which a test cannot recover from.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).expect("the OS CSPRNG is available");
+        Self { key }
+    }
+
+    /// Build from raw key material, for tests.
+    #[must_use]
+    pub fn from_bytes(key: &[u8; 32]) -> Self {
+        Self { key: *key }
+    }
+
+    /// HMAC-SHA-256 of `key` under the secret, lowercase hex.
+    #[must_use]
+    pub fn hash(&self, key: &str) -> String {
+        let Ok(mut mac) = <Hmac<Sha256>>::new_from_slice(&self.key) else {
+            // HMAC accepts keys of any length; this branch cannot be taken.
+            return String::new();
+        };
+        mac.update(key.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// Constant-time comparison of a presented key against a stored hash.
+    ///
+    /// Both sides have a fixed length after hashing, so a timing observer cannot
+    /// learn the prefix length of a stored hash.
+    #[must_use]
+    pub fn verify(&self, presented: &str, stored_hash_hex: &str) -> bool {
+        let presented = self.hash(presented);
+        if presented.is_empty() {
+            return false;
+        }
+        constant_time_eq(&presented, stored_hash_hex)
+    }
+}
+
+/// Marks an API-key hash imported from an SLS/OpenIRL database: plain SHA-256
+/// hex, the format SLS stores. Such a hash is accepted once and replaced by the
+/// [`KeyHasher`] hash on the key's first successful use.
+pub const LEGACY_SLS_PREFIX: &str = "sls-sha256:";
+
+/// The stored form of an imported SLS API-key hash, for checking a presented
+/// key against it. Only for that migration path; new keys never use it.
 #[must_use]
-pub fn hash_key(key: &str) -> String {
+pub fn legacy_sls_hash(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
-    let mut out = String::with_capacity(64);
+    let mut out = String::with_capacity(LEGACY_SLS_PREFIX.len() + 64);
+    out.push_str(LEGACY_SLS_PREFIX);
     for byte in digest {
         use std::fmt::Write;
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-/// Constant-time comparison of a presented key against a stored hash.
-///
-/// Both sides are hashed to a fixed length first, so a timing observer cannot
-/// learn the prefix length of a stored hash.
-#[must_use]
-pub fn verify_key(presented: &str, stored_hash_hex: &str) -> bool {
-    let presented = hash_key(presented);
-    let a = presented.as_bytes();
-    let b = stored_hash_hex.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    a.ct_eq(b).into()
 }
 
 /// Secret-handling failures.
@@ -338,8 +434,8 @@ pub fn redacted_url(url: &str) -> &str {
 
 /// Compare two already-computed SHA-256 hex strings in constant time.
 ///
-/// `verify_key` re-hashes its first argument, so it must not be used to compare
-/// two hashes: doing so hashes the hash and never matches.
+/// [`KeyHasher::verify`] re-hashes its first argument, so it must not be used to
+/// compare two hashes: doing so hashes the hash and never matches.
 #[must_use]
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -355,8 +451,8 @@ mod tests {
 
     #[test]
     fn generated_keys_are_unique_and_long_enough() {
-        let a = generate_key(API_PREFIX).unwrap();
-        let b = generate_key(API_PREFIX).unwrap();
+        let a = generate_key(&hasher(), API_PREFIX).unwrap();
+        let b = generate_key(&hasher(), API_PREFIX).unwrap();
         assert_ne!(a.plaintext, b.plaintext);
         assert!(a.plaintext.starts_with(API_PREFIX));
         assert!(a.plaintext.len() >= 40, "{}", a.plaintext.len());
@@ -364,32 +460,68 @@ mod tests {
         assert_eq!(a.hint.len(), 4);
     }
 
+    fn hasher() -> KeyHasher {
+        KeyHasher::from_bytes(&[3u8; 32])
+    }
+
     #[test]
     fn hashes_are_lowercase_hex_and_stable() {
-        let h = hash_key("ak_example");
+        let h = hasher().hash("ak_example");
         assert_eq!(h.len(), 64);
         assert!(
             h.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
-        assert_eq!(h, hash_key("ak_example"));
+        assert_eq!(h, hasher().hash("ak_example"));
+    }
+
+    #[test]
+    fn a_key_hash_depends_on_the_server_secret() {
+        let a = KeyHasher::from_bytes(&[1u8; 32]).hash("ak_example");
+        let b = KeyHasher::from_bytes(&[2u8; 32]).hash("ak_example");
+        assert_ne!(a, b, "without the secret a copied hash cannot be checked");
+        assert_ne!(a, legacy_sls_hash("ak_example"));
+    }
+
+    #[test]
+    fn the_hashing_secret_file_is_created_once_and_must_be_32_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streams.hashkey");
+        assert!(
+            KeyHasher::from_key_file(&path, false).is_err(),
+            "no file, no create"
+        );
+        let (first, created) = KeyHasher::from_key_file(&path, true).unwrap();
+        assert!(created);
+        let (second, created) = KeyHasher::from_key_file(&path, true).unwrap();
+        assert!(!created, "an existing secret is reused");
+        assert_eq!(first.hash("k"), second.hash("k"));
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        assert!(
+            KeyHasher::from_key_file(&path, true).is_err(),
+            "a short secret is refused"
+        );
+    }
+
+    #[test]
+    fn a_legacy_sls_hash_is_prefixed_sha256_hex() {
+        let h = legacy_sls_hash("ak_example");
+        let hex = h.strip_prefix(LEGACY_SLS_PREFIX).unwrap();
+        assert_eq!(hex.len(), 64);
     }
 
     #[test]
     fn verification_accepts_only_the_exact_key() {
-        let k = generate_key(STATS_PREFIX).unwrap();
-        assert!(verify_key(&k.plaintext, &k.hash_hex));
-        assert!(!verify_key("sts_wrong", &k.hash_hex));
-        assert!(!verify_key(
-            &k.plaintext[..k.plaintext.len() - 1],
-            &k.hash_hex
-        ));
+        let k = generate_key(&hasher(), STATS_PREFIX).unwrap();
+        assert!(hasher().verify(&k.plaintext, &k.hash_hex));
+        assert!(!hasher().verify("sts_wrong", &k.hash_hex));
+        assert!(!hasher().verify(&k.plaintext[..k.plaintext.len() - 1], &k.hash_hex));
     }
 
     #[test]
     fn a_truncated_stored_hash_never_matches() {
-        let k = generate_key(API_PREFIX).unwrap();
-        assert!(!verify_key(&k.plaintext, &k.hash_hex[..32]));
+        let k = generate_key(&hasher(), API_PREFIX).unwrap();
+        assert!(!hasher().verify(&k.plaintext, &k.hash_hex[..32]));
     }
 
     #[test]
@@ -505,7 +637,7 @@ mod tests {
         assert_eq!(StreamKeyKind::Player.prefix(), "play_");
         assert_eq!(STATS_PREFIX, "sts_");
         assert!(
-            generate_key(STATS_PREFIX)
+            generate_key(&hasher(), STATS_PREFIX)
                 .unwrap()
                 .plaintext
                 .starts_with("sts_")
@@ -514,27 +646,27 @@ mod tests {
 
     #[test]
     fn a_supplied_stats_key_needs_no_prefix_but_a_minimum_length() {
-        let k = supplied_stats_key("sts_myownstats1").unwrap();
+        let k = supplied_stats_key(&hasher(), "sts_myownstats1").unwrap();
         assert_eq!(k.hint, "myow");
-        assert!(verify_key("sts_myownstats1", &k.hash_hex));
-        let k = supplied_stats_key("myownstats").unwrap();
+        assert!(hasher().verify("sts_myownstats1", &k.hash_hex));
+        let k = supplied_stats_key(&hasher(), "myownstats").unwrap();
         assert_eq!(k.plaintext, "myownstats");
         assert_eq!(k.hint, "myow");
         assert!(
-            supplied_stats_key("short")
+            supplied_stats_key(&hasher(), "short")
                 .unwrap_err()
                 .contains("at least")
         );
-        assert!(supplied_stats_key("has space1").is_err());
-        assert!(supplied_stats_key("with&amp1").is_err());
-        assert!(supplied_stats_key("a/path/key").is_err());
+        assert!(supplied_stats_key(&hasher(), "has space1").is_err());
+        assert!(supplied_stats_key(&hasher(), "with&amp1").is_err());
+        assert!(supplied_stats_key(&hasher(), "a/path/key").is_err());
         assert!(
-            supplied_stats_key("plus+sign1")
+            supplied_stats_key(&hasher(), "plus+sign1")
                 .unwrap_err()
                 .contains("decoded")
         );
         assert!(
-            supplied_stats_key("percent%201")
+            supplied_stats_key(&hasher(), "percent%201")
                 .unwrap_err()
                 .contains("decoded")
         );

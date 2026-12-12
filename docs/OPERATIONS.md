@@ -246,12 +246,16 @@ stderr names the file and the problem. Common causes:
 
 ## Backup and restore
 
-The database and the passphrase key belong together:
+The database and its two secrets belong together:
 
 ```
 /var/lib/sls/streams.db
-/var/lib/sls/streams.key
+/var/lib/sls/streams.key       # passphrase encryption
+/var/lib/sls/streams.hashkey   # API and stats key hashing
 ```
+
+Losing `streams.hashkey` makes every API and stats key unusable; the server
+then refuses to start (exit 78) rather than mint a new secret.
 
 Use SQLite's own backup (`sqlite3 streams.db ".backup copy.db"`) or stop the
 server; a plain file copy while it runs is not consistent because of the WAL. The

@@ -117,6 +117,12 @@ First working implementation, planned as 0.1.0. Pre-release: see
   values too.
 - `api`: `POST /api/v1/api-keys` answered with `"id": 0`; it now returns the
   new key's id.
+- `secret`: API and stats keys are stored as HMAC-SHA-256 under a server secret
+  (`streams.hashkey`, created with the database) instead of plain SHA-256, so
+  a copy of the database alone cannot test a key. API keys imported from SLS
+  keep their SHA-256 hash, marked as legacy, until their first use rehashes
+  them. A missing secret next to a database that holds keys stops the start
+  with exit 78.
 
 - `db`: importing an SLS database no longer fails on its `access_logs` table.
   SLS ships `access_logs` with a `timestamp` column, so `CREATE TABLE IF NOT

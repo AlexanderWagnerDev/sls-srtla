@@ -12,7 +12,7 @@ format. Everything else is this server's own API.
 2. **Copy the database.** Even though the import backs up first, take your own copy
    of `streams.db`. The import is one-way. For a container:
    `docker cp <container>:/var/lib/sls/streams.db .` (copy the whole directory if it
-   contains a `streams.key` from an earlier sls-srtla run).
+   contains `streams.key` and `streams.hashkey` from an earlier sls-srtla run).
 3. **Note the SLS version.** The importer handles the 1.5.2 schema: `stream_ids`,
    `api_keys`, `access_logs`.
 4. **The API port.** It listens on `0.0.0.0:8080` by default, like SLS, so a
@@ -35,7 +35,7 @@ On first start, when `database.path` names an existing SLS database and
 | 1 | `streams.db.bak-<unix seconds>` is written next to the database using SQLite's online backup API. |
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
 | 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
-| 4 | `api_keys` rows are copied with their SHA-256 hex unchanged, so **existing API keys keep working**. |
+| 4 | `api_keys` rows keep their SLS SHA-256 hash, marked as legacy, so **existing API keys keep working**. The first successful use of each key replaces that hash with this server's HMAC-SHA-256; a key never used stays on SHA-256 until it is. |
 | 5 | Each imported stream gets a new per-stream `stats_key` (`sts_…`). |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
 | 7 | The SLS tables are left in place and untouched. |

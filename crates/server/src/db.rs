@@ -96,8 +96,10 @@ impl Permissions {
 }
 
 /// The in-memory snapshot the media path reads (`DB-004`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AuthSnapshot {
+    /// Hashes presented API and stats keys the way the stored ones were hashed.
+    hasher: Arc<secret::KeyHasher>,
     streams: Vec<StreamDef>,
     stats_keys: Vec<(String, i64)>,
     api_keys: Vec<(String, ApiKey)>,
@@ -105,7 +107,40 @@ pub struct AuthSnapshot {
     pub data_version: i64,
 }
 
+impl Default for AuthSnapshot {
+    /// An empty snapshot with a throwaway hashing secret: nothing hashed with
+    /// it is ever stored. [`Store`] builds its snapshots with its own secret.
+    fn default() -> Self {
+        Self {
+            hasher: Arc::new(secret::KeyHasher::ephemeral()),
+            streams: Vec::new(),
+            stats_keys: Vec::new(),
+            api_keys: Vec::new(),
+            data_version: 0,
+        }
+    }
+}
+
 impl AuthSnapshot {
+    /// The hasher the stored key hashes were made with.
+    #[must_use]
+    pub fn hasher(&self) -> &secret::KeyHasher {
+        &self.hasher
+    }
+
+    /// Use another hashing secret (tests and [`Store::reload`]).
+    #[must_use]
+    pub fn with_hasher(mut self, hasher: Arc<secret::KeyHasher>) -> Self {
+        self.hasher = hasher;
+        self
+    }
+
+    /// Hash a key the way this snapshot's stored hashes were made.
+    #[must_use]
+    pub fn hash_key(&self, key: &str) -> String {
+        self.hasher.hash(key)
+    }
+
     /// Find a stream by its publisher key.
     #[must_use]
     pub fn stream_by_publisher(&self, key: &str) -> Option<&StreamDef> {
@@ -121,7 +156,7 @@ impl AuthSnapshot {
     /// Resolve a stats key hash to the stream id.
     ///
     /// The caller passes an already-computed hash; comparing it through
-    /// `verify_key` would hash it a second time and never match.
+    /// `KeyHasher::verify` would hash it a second time and never match.
     #[must_use]
     pub fn stats_stream_id(&self, hash_hex: &str) -> Option<i64> {
         self.stats_keys
@@ -137,6 +172,28 @@ impl AuthSnapshot {
             .iter()
             .find(|(h, _)| secret::constant_time_eq(h, hash_hex))
             .map(|(_, k)| k)
+    }
+
+    /// Resolve a presented key against the API keys imported from SLS, whose
+    /// stored hash is still the plain SHA-256 form ([`secret::LEGACY_SLS_PREFIX`]).
+    /// Every legacy entry is compared, so the count cannot leak through timing.
+    #[must_use]
+    pub fn legacy_api_key(&self, presented: &str) -> Option<&ApiKey> {
+        if !self
+            .api_keys
+            .iter()
+            .any(|(h, _)| h.starts_with(secret::LEGACY_SLS_PREFIX))
+        {
+            return None;
+        }
+        let legacy = secret::legacy_sls_hash(presented);
+        let mut found = None;
+        for (h, k) in &self.api_keys {
+            if secret::constant_time_eq(h, &legacy) && found.is_none() {
+                found = Some(k);
+            }
+        }
+        found
     }
 
     /// Every stream definition.
@@ -349,6 +406,8 @@ pub fn check(
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
+    /// Hashes API and stats keys; its secret lives next to the database.
+    hasher: Arc<secret::KeyHasher>,
     snapshot: arc_swap::ArcSwap<AuthSnapshot>,
 }
 
@@ -403,6 +462,30 @@ impl Store {
             return Err(DbError::Corrupt(check));
         }
 
+        // The key-hashing secret belongs to the database: created with it, and
+        // never recreated under one that already holds our keys (that would
+        // silently invalidate every API and stats key).
+        let hash_key_path = path.with_extension("hashkey");
+        let had_own_schema = table_exists(&conn, "schema_meta")?;
+        let (hasher, hasher_created) = secret::KeyHasher::from_key_file(&hash_key_path, true)?;
+        if hasher_created && had_own_schema {
+            let keys: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM streams)",
+                [],
+                |r| r.get(0),
+            )?;
+            if keys > 0 {
+                let _ = std::fs::remove_file(&hash_key_path);
+                return Err(DbError::Invalid(format!(
+                    "{} is missing but {} already holds API or stats keys hashed with it; \
+                     restore the file from the backup of this database",
+                    hash_key_path.display(),
+                    path.display()
+                )));
+            }
+        }
+        let hasher = Arc::new(hasher);
+
         let mut report = OpenReport {
             existed,
             imported_sls: false,
@@ -441,7 +524,7 @@ impl Store {
                 report.backup = Some(backup_database(path)?);
             }
             create_schema(&conn)?;
-            let (streams, keys) = import_sls_rows(&conn)?;
+            let (streams, keys) = import_sls_rows(&conn, &hasher)?;
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
                 params![IMPORT_MARKER, format!("sls-imported:{streams}:{keys}")],
@@ -480,12 +563,12 @@ impl Store {
                         )));
                     }
                     GeneratedKey {
-                        hash_hex: secret::hash_key(&plaintext),
+                        hash_hex: hasher.hash(&plaintext),
                         hint: plaintext.chars().take(6).collect(),
                         plaintext,
                     }
                 }
-                None => secret::generate_key(API_PREFIX)?,
+                None => secret::generate_key(&hasher, API_PREFIX)?,
             };
             conn.execute(
                 "INSERT INTO api_keys(key_hash, name, permissions, active) VALUES (?1, 'admin', 'admin', 1)",
@@ -502,6 +585,7 @@ impl Store {
         let store = Arc::new(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
+            hasher,
             snapshot: arc_swap::ArcSwap::from_pointee(AuthSnapshot::default()),
         });
         // The snapshot must be built *after* the admin key insert above, otherwise
@@ -583,6 +667,7 @@ impl Store {
         };
 
         self.snapshot.store(Arc::new(AuthSnapshot {
+            hasher: Arc::clone(&self.hasher),
             streams,
             stats_keys,
             api_keys,
@@ -628,7 +713,7 @@ impl Store {
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
     ) -> Result<(i64, GeneratedKey), DbError> {
-        let stats = secret::generate_key(STATS_PREFIX)?;
+        let stats = secret::generate_key(&self.hasher, STATS_PREFIX)?;
         self.create_stream_with_stats_key(
             publisher_key,
             name,
@@ -765,7 +850,7 @@ impl Store {
     /// # Errors
     /// Fails for an unknown stream.
     pub fn rotate_stats_key(&self, stream_id: i64) -> Result<GeneratedKey, DbError> {
-        let stats = secret::generate_key(STATS_PREFIX)?;
+        let stats = secret::generate_key(&self.hasher, STATS_PREFIX)?;
         self.set_stats_key(stream_id, stats)
     }
 
@@ -834,7 +919,7 @@ impl Store {
         name: &str,
         permissions: Permissions,
     ) -> Result<(i64, GeneratedKey), DbError> {
-        let key = secret::generate_key(API_PREFIX)?;
+        let key = secret::generate_key(&self.hasher, API_PREFIX)?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO api_keys(key_hash, name, permissions, active) VALUES (?1, ?2, ?3, 1)",
@@ -902,6 +987,28 @@ impl Store {
     ///
     /// # Errors
     /// Propagates SQLite failures.
+    /// The hasher for API and stats keys, so a caller can hash a key it
+    /// generates or receives the way this database stores it.
+    #[must_use]
+    pub fn hasher(&self) -> &secret::KeyHasher {
+        &self.hasher
+    }
+
+    /// Replace an imported SLS key's SHA-256 hash with this server's hash,
+    /// after the key was presented and matched. Only a legacy row is changed.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
+    pub fn rehash_api_key(&self, id: i64, hash_hex: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE api_keys SET key_hash = ?1 WHERE id = ?2 AND key_hash LIKE ?3",
+            params![hash_hex, id, format!("{}%", secret::LEGACY_SLS_PREFIX)],
+        )?;
+        drop(conn);
+        self.reload()
+    }
+
     pub fn touch_api_key(&self, id: i64) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1241,7 +1348,10 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// name either way, so the mapping from the old sender configuration to the key is
 /// visible in `GET /api/v1/streams`. Imported keys are not forced onto the
 /// `live_`/`play_` prefixes, so migrated senders and players keep working.
-fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error> {
+fn import_sls_rows(
+    conn: &Connection,
+    hasher: &secret::KeyHasher,
+) -> Result<(usize, usize), rusqlite::Error> {
     let has_stream_ids = table_exists(conn, "stream_ids")?;
     let mut streams = 0usize;
     if has_stream_ids {
@@ -1280,7 +1390,7 @@ fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error>
                         )?
                     };
                     used_keys.insert(key.clone());
-                    let stats = secret::generate_key(STATS_PREFIX).map_err(|_| {
+                    let stats = secret::generate_key(hasher, STATS_PREFIX).map_err(|_| {
                         rusqlite::Error::InvalidParameterName(
                             "no CSPRNG for the imported stats key".into(),
                         )
@@ -1321,6 +1431,15 @@ fn import_sls_rows(conn: &Connection) -> Result<(usize, usize), rusqlite::Error>
                  SELECT {hash_col}, name, COALESCE(permissions, 'read'), COALESCE(active, 1), last_used FROM api_keys"
             );
             keys = conn.execute(&sql, [])?;
+            // SLS stores plain SHA-256 hex. Mark those hashes so they are
+            // accepted once and replaced by this server's keyed hash on first use.
+            conn.execute(
+                "UPDATE api_keys SET key_hash = ?1 || lower(key_hash) WHERE key_hash NOT LIKE ?2",
+                params![
+                    secret::LEGACY_SLS_PREFIX,
+                    format!("{}%", secret::LEGACY_SLS_PREFIX)
+                ],
+            )?;
             // An unknown permission string would silently become `read` in the
             // snapshot; say so instead of letting a panel key lose its rights.
             let mut stmt =

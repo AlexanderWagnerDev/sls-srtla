@@ -47,8 +47,11 @@ The design assumes:
   process with a stolen stream id is still refused.
 - Learn whether a stream exists from `/stats`: a wrong key and an unknown stream
   both answer 404.
-- Recover a key from the database: API and stats keys are stored as SHA-256, and
-  stream passphrases are encrypted with ChaCha20-Poly1305 under a key file.
+- Recover or test a key from the database alone: API and stats keys are stored
+  as HMAC-SHA-256 under a secret in its own file (`streams.hashkey`), and stream
+  passphrases are encrypted with ChaCha20-Poly1305 under a key file
+  (`streams.key`). API keys imported from SLS keep their SHA-256 hash only until
+  their first use.
 - Find a key in a log: every request path is stripped of its query string before a
   log line or metric label is written.
 - Grow memory without bound: the SRTLA group, link, pending-group and rate-source

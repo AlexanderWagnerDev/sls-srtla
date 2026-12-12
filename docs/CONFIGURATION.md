@@ -246,8 +246,17 @@ has a route the document does not describe.
 | `access_log_retention_days` | `30` | `0` keeps logs forever. |
 | `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. |
 
-The passphrase encryption key lives next to the database: `streams.db` →
-`streams.key`, created with mode `0600` on first use. Back it up with the database.
+Two secrets live next to the database, both 32 random bytes with mode `0600`:
+
+| File | Created | Used for |
+|---|---|---|
+| `streams.key` | when the first passphrase is stored | encrypting stream passphrases |
+| `streams.hashkey` | with the database | HMAC-SHA-256 of API and stats keys |
+
+Back both up with the database. Without `streams.hashkey` no stored API or stats
+key can be checked, so the server refuses to start (exit 78) when the file is
+missing but the database already holds keys, instead of creating a new secret
+that would invalidate them all.
 
 ## `[server]`
 

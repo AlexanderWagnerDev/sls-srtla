@@ -365,7 +365,19 @@ fn authenticate(
         crate::auth::ApiAuth::Accepted {
             key_id,
             permissions,
+            rehash,
         } => {
+            // An imported SLS key matched its old SHA-256 hash: store the keyed
+            // hash now, so the old form stops being accepted. Best effort; it is
+            // retried on the next request if it fails.
+            if let Some(hash) = rehash {
+                match state.shared.store.rehash_api_key(key_id, &hash) {
+                    Ok(()) => state.shared.auth.reload(state.shared.store.snapshot()),
+                    Err(e) => {
+                        tracing::warn!(key_id, error = %e, "could not rehash an imported API key")
+                    }
+                }
+            }
             if !permissions.allows(required) {
                 return Err(Problem::forbidden());
             }
@@ -855,9 +867,12 @@ async fn create_stream(
             .map_err(|e| Problem::server(e.to_string()))?,
     };
     let stats = match body.stats_key.as_deref() {
-        Some(key) => crate::secret::supplied_stats_key(key).map_err(Problem::bad_request)?,
-        None => crate::secret::generate_key(crate::secret::STATS_PREFIX)
-            .map_err(|e| Problem::server(e.to_string()))?,
+        Some(key) => crate::secret::supplied_stats_key(state.shared.store.hasher(), key)
+            .map_err(Problem::bad_request)?,
+        None => {
+            crate::secret::generate_key(state.shared.store.hasher(), crate::secret::STATS_PREFIX)
+                .map_err(|e| Problem::server(e.to_string()))?
+        }
     };
     let takeover = body.takeover.unwrap_or(1);
     if !(0..=2).contains(&takeover) {
@@ -1081,9 +1096,12 @@ async fn rotate_stats_key(
             .stats_key
     };
     let stats = match supplied.as_deref() {
-        Some(key) => crate::secret::supplied_stats_key(key).map_err(Problem::bad_request)?,
-        None => crate::secret::generate_key(crate::secret::STATS_PREFIX)
-            .map_err(|e| Problem::server(e.to_string()))?,
+        Some(key) => crate::secret::supplied_stats_key(state.shared.store.hasher(), key)
+            .map_err(Problem::bad_request)?,
+        None => {
+            crate::secret::generate_key(state.shared.store.hasher(), crate::secret::STATS_PREFIX)
+                .map_err(|e| Problem::server(e.to_string()))?
+        }
     };
     let key = state
         .shared
