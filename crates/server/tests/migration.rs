@@ -32,6 +32,17 @@ fn sls_fixture(path: &std::path::Path) {
              last_used DATETIME,
              active BOOLEAN DEFAULT 1
          );
+         CREATE TABLE access_logs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             api_key_id INTEGER,
+             endpoint TEXT NOT NULL,
+             method TEXT NOT NULL,
+             ip_address TEXT NOT NULL,
+             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+             response_code INTEGER,
+             FOREIGN KEY (api_key_id) REFERENCES api_keys(id)
+         );
+         CREATE INDEX idx_access_logs_timestamp ON access_logs(timestamp);
          INSERT INTO stream_ids (publisher, player, description) VALUES
              ('publish/live/feed1', 'play/feed1', 'main feed'),
              ('publish/live/feed1', 'play/feed1-low', 'low latency'),
@@ -43,6 +54,14 @@ fn sls_fixture(path: &std::path::Path) {
     conn.execute(
         "INSERT INTO api_keys (key_hash, name, permissions, active) VALUES (?1, 'panel', 'admin', 1)",
         [server::secret::hash_key("ak_sls_existing")],
+    )
+    .unwrap();
+    // A real SLS database always has access_logs rows; the import must cope
+    // with the table and its different schema.
+    conn.execute(
+        "INSERT INTO access_logs (api_key_id, endpoint, method, ip_address, response_code) \
+         VALUES (1, '/api/stream-ids', 'GET', '127.0.0.1', 200)",
+        [],
     )
     .unwrap();
 }
@@ -116,6 +135,27 @@ fn an_sls_database_is_imported_once_and_only_read() {
         .query_row("SELECT COUNT(*) FROM stream_ids", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 4, "the source rows must not be modified");
+
+    // SLS's `access_logs` has a `timestamp` column, which is incompatible with
+    // the own table's `at`. It must be renamed, not dropped, so the import can
+    // create its own table and the old rows stay readable.
+    let legacy: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sls_access_logs_legacy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(legacy, 1, "the SLS log rows must survive the rename");
+    let own: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM access_logs WHERE at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        own, 0,
+        "the own access_logs table is empty and has an `at` column"
+    );
 
     drop(conn);
     drop(store);

@@ -104,6 +104,13 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Fixed
 
+- `db`: importing an SLS database no longer fails on its `access_logs` table.
+  SLS ships `access_logs` with a `timestamp` column, so `CREATE TABLE IF NOT
+  EXISTS` kept it and the own index on `at` aborted the first start with exit
+  78. The legacy table is renamed to `sls_access_logs_legacy` (rows kept)
+  before the own schema is created; the import test fixture now ships the real
+  SLS table.
+
 - `srt-sys`: the ABI check no longer compares against x86_64 constants. The
   Rust field lists now generate C mirror structs and the C compiler asserts
   every field's offset and size against `srt.h`, so 32-bit x86 (where `i64` is

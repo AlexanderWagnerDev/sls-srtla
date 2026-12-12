@@ -1165,6 +1165,12 @@ fn ensure_stats_key_unused(
 
 /// Create the own schema and additive migrations.
 fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // SLS ships `access_logs` with a `timestamp` column. `CREATE TABLE IF NOT
+    // EXISTS` would keep it, and the index on `at` would fail, so the
+    // incompatible legacy table is renamed first. Its rows are kept.
+    if table_exists(conn, "access_logs")? && !column_exists(conn, "access_logs", "at")? {
+        conn.execute_batch("ALTER TABLE access_logs RENAME TO sls_access_logs_legacy;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS streams (
              id INTEGER PRIMARY KEY AUTOINCREMENT,

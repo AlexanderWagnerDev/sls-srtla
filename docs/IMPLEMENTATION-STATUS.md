@@ -27,6 +27,7 @@ projects.
 | Media worker, fan-out, slow player | done | unit and end-to-end |
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
+| SLS import with an existing `access_logs` | fixed | SLS's `access_logs` (`timestamp`) made the own schema's index on `at` fail, so a first start on an upgraded SLS volume exited 78; it is renamed to `sls_access_logs_legacy` (rows kept) before the schema is created, and the import fixture now ships the real table |
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
