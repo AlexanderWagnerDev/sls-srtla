@@ -136,7 +136,7 @@ before anything is written, so a rejected request creates nothing.
 `passphrase` is stored per stream, encrypted. It is never returned: `GET` does
 not show it. It does **not** configure the listener: the SRT passphrase is one secret per listening port
 (`ingest.passphrase`), because libsrt does the key exchange before a stream is known.
-A value here is stored and returned, but it does not gate the handshake. Use
+A value here is stored, but it does not gate the handshake. Use
 `ingest.passphrase` or `SLS_INGEST_PASSPHRASE` for that.
 
 ```json

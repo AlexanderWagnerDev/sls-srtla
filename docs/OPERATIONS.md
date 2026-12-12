@@ -101,7 +101,7 @@ and `net.core.wmem_max`. Raise both host limits as above. Verify with
 
 Each publisher, each player and each SRTLA group uses descriptors. With the
 defaults (256 publishers, 1024 players, 1024 SRTLA groups) the theoretical maximum is
-about 5400. Set the service limit to at least twice your expected load:
+about 2300 (one per publisher, player and group). Set the service limit to at least twice your expected load:
 
 ```ini
 [Service]
