@@ -64,6 +64,7 @@ def parse_ui(xml):
         nodes.append(
             {
                 "class": node.get("class", ""),
+                "package": node.get("package", ""),
                 "id": node.get("resource-id", ""),
                 "text": node.get("text", ""),
                 "desc": node.get("content-desc", ""),
@@ -196,6 +197,69 @@ def broadcast_button(nodes):
     return max(buttons, key=lambda n: n["center"][1], default=None)
 
 
+def foreground_package(nodes):
+    """The package that owns most of the dumped nodes: the app on screen."""
+    counts = {}
+    for n in nodes:
+        if n["package"]:
+            counts[n["package"]] = counts.get(n["package"], 0) + 1
+    return max(counts, key=counts.get, default="")
+
+
+def in_app(nodes):
+    return foreground_package(nodes) == PACKAGE
+
+
+def wait_for_change(before, label, timeout=8.0):
+    """Dump until the screen differs from `before` or `timeout` runs out.
+
+    On a slow emulator an activity transition can take seconds; a single dump
+    right after a tap often still shows the old screen, and acting on that
+    stale view (another back press) walks out of the app.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        time.sleep(1)
+        nodes = dump(label)
+        if screen_signature(nodes) != before or time.monotonic() >= deadline:
+            return nodes
+
+
+def relaunch(label):
+    """Bring the app back to the front without resetting it.
+
+    `monkey` resumes the existing task, so the saved connection stays.
+    """
+    print(f"irl pro: left the app (now in {label}), bringing {PACKAGE} back", flush=True)
+    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    time.sleep(3)
+    return dump("irl pro: relaunched")
+
+
+def irl_pro_main_screen(nodes):
+    """Walk from the settings back to IRL Pro's main screen.
+
+    Each step waits until the screen really changed before deciding again, and
+    the system back key is only pressed when "Navigate up" verifiably did
+    nothing; if the app is left anyway, it is brought back to the front.
+    """
+    for _ in range(6):
+        if not in_app(nodes):
+            nodes = relaunch(foreground_package(nodes) or "nothing")
+            continue
+        up = next((n for n in nodes if n["desc"].strip().lower() == "navigate up"), None)
+        if up is None:
+            return nodes
+        before = screen_signature(nodes)
+        tap(up)
+        nodes = wait_for_change(before, "irl pro: back")
+        if screen_signature(nodes) == before:
+            print("irl pro: 'Navigate up' did nothing, pressing back", flush=True)
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+            nodes = wait_for_change(before, "irl pro: back key")
+    return nodes
+
+
 def irl_pro(nodes):
     """IRL Pro: Settings > Connections > New connection, then broadcast.
 
@@ -272,25 +336,22 @@ def irl_pro(nodes):
         tap(box)
         nodes = dump("irl pro: activated")
 
-    # Back to the main screen. "Navigate up" sometimes does not react on the
-    # settings screen; when the screen stays the same, use the system back key.
-    for _ in range(5):
-        up = next((n for n in nodes if n["desc"].strip().lower() == "navigate up"), None)
-        if up is None:
+    # Back to the main screen, then look for the start button a few times: the
+    # camera preview can keep the main screen busy for a moment.
+    start = None
+    for attempt in range(3):
+        nodes = irl_pro_main_screen(nodes)
+        start = broadcast_button(nodes) if in_app(nodes) else None
+        if start is not None:
             break
-        before = screen_signature(nodes)
-        tap(up)
-        time.sleep(1)
-        nodes = dump("irl pro: back")
-        if screen_signature(nodes) == before:
-            print("irl pro: 'Navigate up' did nothing, pressing back", flush=True)
-            adb("shell", "input", "keyevent", "KEYCODE_BACK")
-            time.sleep(1)
-            nodes = dump("irl pro: back key")
-
-    start = broadcast_button(nodes)
+        print(f"irl pro: no broadcast button yet (attempt {attempt + 1}/3)", flush=True)
+        time.sleep(2)
+        nodes = dump("irl pro: main screen")
     if start is None:
-        raise SystemExit("irl pro: no broadcast button on the main screen")
+        raise SystemExit(
+            f"irl pro: no broadcast button on the main screen "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
     print(f"irl pro: tapping {start['id'] or start['class']} at {start['center']}", flush=True)
     tap(start)
     time.sleep(2)
@@ -303,6 +364,12 @@ def irl_pro(nodes):
         tap(confirm)
         time.sleep(3)
         nodes = dump("irl pro: after confirming")
+    if not in_app(nodes):
+        raise SystemExit(
+            f"irl pro: the app is gone after starting the broadcast "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
+    print("irl pro: broadcast started, the server decides whether it arrived", flush=True)
 
 
 def main():

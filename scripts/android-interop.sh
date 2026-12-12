@@ -45,7 +45,11 @@ for perm in android.permission.CAMERA android.permission.RECORD_AUDIO; do
   adb shell pm grant "$PKG" "$perm" 2>/dev/null
 done
 
-TRANSPORT=$TRANSPORT python3 "$ROOT/scripts/android-app-stream.py" "$PKG" "$KEY" "$PUBLISH_PORT" || true
+# The UI script is best effort: the server's assertion below decides. A failure
+# here is still annotated, so a red job names the UI step that went wrong.
+if ! TRANSPORT=$TRANSPORT python3 "$ROOT/scripts/android-app-stream.py" "$PKG" "$KEY" "$PUBLISH_PORT"; then
+  echo "::warning::the app UI script for $PKG failed; see its last step above"
+fi
 
 bash "$ROOT/scripts/interop-server.sh" assert "$WORK" 60
 rc=$?
