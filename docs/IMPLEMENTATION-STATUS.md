@@ -35,7 +35,7 @@ projects.
 | Key hashing | changed | API and stats keys as HMAC-SHA-256 under `streams.hashkey`; imported SLS API keys verified once against SHA-256, then rehashed; tests for the secret file, a lost secret, restart and the rehash |
 | `POST /api/v1/api-keys` id | fixed | answered `"id": 0`; now the row id, tested against the list and `DELETE` |
 | Webhook events `srtla.link.up` / `srtla.link.down` | not implemented | accepted in a subscription, never emitted |
-| Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) and `openapi.json` checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
+| Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
 | SRTLA link metrics | partial | jitter, relative delay, throughput and RTT estimates exist; unique bitrate and share are not populated |
