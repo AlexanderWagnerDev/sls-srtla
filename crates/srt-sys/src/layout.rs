@@ -1,39 +1,53 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Alexander Wagner
-//! Compile-time layout assertions.
+//! Architecture-independent layout assertions.
 //!
-//! `build.rs` compiles `abi/probe.c` against the headers actually in use and
-//! refuses to build when `SRT_TRACEBSTATS` or `SRT_MSGCTRL` change size. These
-//! assertions repeat the same claim at the Rust level so that a mismatch is a
-//! compile error even if the probe step is skipped (`cargo check` of a
-//! dependent crate, for example).
+//! The ABI equivalence with the C header is proven in `build.rs`: the same
+//! field lists that define these types also generate C mirror structs, and the
+//! C compiler asserts every mirror field against the real `srt.h` declaration.
+//! That check contains no size, offset or architecture and needs no target
+//! binary, so it holds for 32- and 64-bit targets, either endianness, glibc and
+//! musl alike.
 //!
-//! Numbers measured on 2026-12-07 with the vendored v1.5.7 headers on
-//! x86_64-linux-gnu (see `abi/expected/1.5.7-x86_64.toml`).
+//! This file checks the part that can be expressed in Rust without knowing the
+//! target: each `repr(C)` struct follows the canonical C layout algorithm over
+//! its field list, and the fixed-width SRT types keep their representation.
 
-use crate::*;
+use core::ffi::{c_int, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
-const _: () = assert!(size_of::<CBytePerfMon>() == 496);
-const _: () = assert!(align_of::<CBytePerfMon>() == 8);
-const _: () = assert!(size_of::<SRT_MSGCTRL>() == 48);
-const _: () = assert!(size_of::<SRT_EPOLL_EVENT>() == 8);
-const _: () = assert!(size_of::<SRTSOCKET>() == 4);
-const _: () = assert!(size_of::<SRT_SOCKSTATUS>() == 4);
-const _: () = assert!(size_of::<SRT_SOCKOPT>() == 4);
-const _: () = assert!(size_of::<sockaddr>() == 16);
+use crate::*;
 
-// Field offsets that the Rust code writes or reads. A change here means the
-// struct layout moved and every offset in `stats` would be wrong.
-const _: () = assert!(offset_of!(CBytePerfMon, msTimeStamp) == 0);
-const _: () = assert!(offset_of!(CBytePerfMon, pktRecvTotal) == 16);
-const _: () = assert!(offset_of!(CBytePerfMon, pktRcvLossTotal) == 28);
-const _: () = assert!(offset_of!(CBytePerfMon, pktRcvDropTotal) == 68);
-const _: () = assert!(offset_of!(CBytePerfMon, byteRecvTotal) == 88);
-const _: () = assert!(offset_of!(CBytePerfMon, pktRcvRetrans) == 164);
-const _: () = assert!(offset_of!(CBytePerfMon, mbpsRecvRate) == 192);
-const _: () = assert!(offset_of!(CBytePerfMon, pktReorderDistance) == 208);
-const _: () = assert!(offset_of!(CBytePerfMon, msRTT) == 328);
-const _: () = assert!(offset_of!(CBytePerfMon, mbpsBandwidth) == 336);
-const _: () = assert!(offset_of!(CBytePerfMon, msRcvBuf) == 388);
-const _: () = assert!(offset_of!(CBytePerfMon, byteRecvUniqueTotal) == 456);
+/// Assert the canonical C layout of one struct: every field starts at the next
+/// multiple of its own alignment and the size is the end rounded up to the
+/// struct alignment. A `#[repr(packed)]`, a reordered field or a wrong Rust type
+/// in the shared field list fails here on every target.
+macro_rules! check_canonical_layout {
+    ($(#[$meta:meta])* $kind:ident $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        const _: () = {
+            let mut end = 0usize;
+            $(
+                let align = align_of::<$ty>();
+                let offset = end.div_ceil(align) * align;
+                assert!(offset_of!($name, $field) == offset);
+                end = offset + size_of::<$ty>();
+            )*
+            let align = align_of::<$name>();
+            assert!(size_of::<$name>() == end.div_ceil(align) * align);
+        };
+    };
+}
+
+cbyteperfmon_fields!(check_canonical_layout);
+srt_msgctrl_fields!(check_canonical_layout);
+srt_epoll_event_fields!(check_canonical_layout);
+
+// SRT's public handle and enum types are 32-bit integers on every platform.
+const _: () = assert!(size_of::<SRTSOCKET>() == size_of::<c_int>());
+const _: () = assert!(size_of::<SRT_SOCKSTATUS>() == size_of::<c_int>());
+const _: () = assert!(size_of::<SRT_SOCKOPT>() == size_of::<c_int>());
+
+// Opaque address storage: `struct sockaddr` is 16 bytes on Linux, the BSDs,
+// macOS and Windows.
+const _: () = assert!(size_of::<sockaddr>() == 16);
+const _: () = assert!(align_of::<sockaddr>() == align_of::<u16>());

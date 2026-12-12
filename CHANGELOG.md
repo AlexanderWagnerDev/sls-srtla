@@ -89,6 +89,9 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`
   and BELABOX `srtla_send`, protocol conformance, loss resilience, Miri,
   fuzzing, SBOM, REUSE and `cargo-deny`.
+- `abi-matrix` workflow: builds `srt-sys` in an Alpine container for all eight
+  shipped platforms (amd64, arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6,
+  ppc64le) whenever the SRT layer changes.
 - `VERSIONING.md`: the version scheme, what counts as a breaking change, and
   the release procedure.
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag, or a manual
@@ -98,6 +101,15 @@ First working implementation, planned as 0.1.0. Pre-release: see
   Nothing is published to crates.io.
 - `scripts/release-check.py`: checks that a tag matches `Cargo.toml`,
   `Cargo.lock` and `CHANGELOG.md`, and extracts the release notes.
+
+### Fixed
+
+- `srt-sys`: the ABI check no longer compares against x86_64 constants. The
+  Rust field lists now generate C mirror structs and the C compiler asserts
+  every field's offset and size against `srt.h`, so 32-bit x86 (where `i64` is
+  4-byte aligned) and every other shipped architecture build again. The check is
+  compile-time only and needs no runnable target binary, so native, QEMU and
+  cross builds validate the same way.
 
 ### Known gaps
 

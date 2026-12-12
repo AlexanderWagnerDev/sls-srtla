@@ -5,7 +5,8 @@
 //!
 //! Hand-written on purpose: `bindgen` at build time would add a dependency and
 //! make the ABI depend on the header the machine happens to have. Here the ABI
-//! is a compile-time claim, checked by `abi/probe.c` in `build.rs`.
+//! is a compile-time claim: the field lists in `abi/ffi_fields.rs` define these
+//! types and `build.rs` asserts the same fields against the real `srt.h`.
 //!
 //! Nothing in this crate is safe. Use `srt` instead.
 #![no_std]
@@ -13,7 +14,25 @@
 
 use core::ffi::{c_char, c_int, c_void};
 
+// The field lists live in `abi/ffi_fields.rs` because `build.rs` expands the
+// same lists into C mirror structs and static assertions against `srt.h`.
+// Included before `mod layout` so the layout module can expand them too.
+include!("../abi/ffi_fields.rs");
+
 mod layout;
+
+/// Expand a field list into the Rust FFI type. Attributes in the list
+/// (`derive`, ...) are passed through; `repr(C)` is added here, never in the
+/// list, so every ABI type is a C layout by construction.
+macro_rules! define_ffi_struct {
+    ($(#[$meta:meta])* $kind:ident $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[repr(C)]
+        pub struct $name {
+            $(pub $field: $ty,)*
+        }
+    };
+}
 
 pub type SRTSOCKET = i32;
 pub type SYSSOCKET = i32;
@@ -122,13 +141,7 @@ pub const SRT_EPOLL_UPDATE: SRT_EPOLL_T = 0x10;
 pub const SRT_EPOLL_ET: SRT_EPOLL_T = 1u32 as i32;
 pub const SRT_EPOLL_ENABLE_EMPTY: i32 = 1;
 
-/// `struct SRT_EPOLL_EVENT` — two 32-bit fields, no padding.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SRT_EPOLL_EVENT {
-    pub fd: SRTSOCKET,
-    pub events: c_int,
-}
+srt_epoll_event_fields!(define_ffi_struct);
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -228,113 +241,9 @@ pub const SRT_VERSION_VALUE: u32 = 0x0105_07;
 // Structures flagged `repr(C)`. Layout is asserted in `layout.rs`.
 // ---------------------------------------------------------------------------
 
-/// `struct CBytePerfMon` / `SRT_TRACEBSTATS` from srt.h v1.5.7.
-///
-/// All fields are copied verbatim so that `size_of` matches the C struct. Only
-/// the fields the server uses are marked with a `// used` comment; the rest is
-/// kept for one reason: a partial struct would make `srt_bistats` write past
-/// its end.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CBytePerfMon {
-    pub msTimeStamp: i64,
-    pub pktSentTotal: i64,
-    pub pktRecvTotal: i64,
-    pub pktSndLossTotal: c_int,
-    pub pktRcvLossTotal: c_int,
-    pub pktRetransTotal: c_int,
-    pub pktSentACKTotal: c_int,
-    pub pktRecvACKTotal: c_int,
-    pub pktSentNAKTotal: c_int,
-    pub pktRecvNAKTotal: c_int,
-    pub usSndDurationTotal: i64,
-    pub pktSndDropTotal: c_int,
-    pub pktRcvDropTotal: c_int,
-    pub pktRcvUndecryptTotal: c_int,
-    pub byteSentTotal: u64,
-    pub byteRecvTotal: u64,
-    pub byteRcvLossTotal: u64,
-    pub byteRetransTotal: u64,
-    pub byteSndDropTotal: u64,
-    pub byteRcvDropTotal: u64,
-    pub byteRcvUndecryptTotal: u64,
-    pub pktSent: i64,
-    pub pktRecv: i64,
-    pub pktSndLoss: c_int,
-    pub pktRcvLoss: c_int,
-    pub pktRetrans: c_int,
-    pub pktRcvRetrans: c_int,
-    pub pktSentACK: c_int,
-    pub pktRecvACK: c_int,
-    pub pktSentNAK: c_int,
-    pub pktRecvNAK: c_int,
-    pub mbpsSendRate: f64,
-    pub mbpsRecvRate: f64,
-    pub usSndDuration: i64,
-    pub pktReorderDistance: c_int,
-    pub pktRcvAvgBelatedTime: f64,
-    pub pktRcvBelated: i64,
-    pub pktSndDrop: c_int,
-    pub pktRcvDrop: c_int,
-    pub pktRcvUndecrypt: c_int,
-    pub byteSent: u64,
-    pub byteRecv: u64,
-    pub byteRcvLoss: u64,
-    pub byteRetrans: u64,
-    pub byteSndDrop: u64,
-    pub byteRcvDrop: u64,
-    pub byteRcvUndecrypt: u64,
-    pub usPktSndPeriod: f64,
-    pub pktFlowWindow: c_int,
-    pub pktCongestionWindow: c_int,
-    pub pktFlightSize: c_int,
-    pub msRTT: f64,
-    pub mbpsBandwidth: f64,
-    pub byteAvailSndBuf: c_int,
-    pub byteAvailRcvBuf: c_int,
-    pub mbpsMaxBW: f64,
-    pub byteMSS: c_int,
-    pub pktSndBuf: c_int,
-    pub byteSndBuf: c_int,
-    pub msSndBuf: c_int,
-    pub msSndTsbPdDelay: c_int,
-    pub pktRcvBuf: c_int,
-    pub byteRcvBuf: c_int,
-    pub msRcvBuf: c_int,
-    pub msRcvTsbPdDelay: c_int,
-    pub pktSndFilterExtraTotal: c_int,
-    pub pktRcvFilterExtraTotal: c_int,
-    pub pktRcvFilterSupplyTotal: c_int,
-    pub pktRcvFilterLossTotal: c_int,
-    pub pktSndFilterExtra: c_int,
-    pub pktRcvFilterExtra: c_int,
-    pub pktRcvFilterSupply: c_int,
-    pub pktRcvFilterLoss: c_int,
-    pub pktReorderTolerance: c_int,
-    pub pktSentUniqueTotal: i64,
-    pub pktRecvUniqueTotal: i64,
-    pub byteSentUniqueTotal: u64,
-    pub byteRecvUniqueTotal: u64,
-    pub pktSentUnique: i64,
-    pub pktRecvUnique: i64,
-    pub byteSentUnique: u64,
-    pub byteRecvUnique: u64,
-}
+cbyteperfmon_fields!(define_ffi_struct);
 
-/// `struct SRT_MSGCTRL`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct SRT_MSGCTRL {
-    pub flags: c_int,
-    pub msgttl: c_int,
-    pub inorder: c_int,
-    pub boundary: c_int,
-    pub srctime: i64,
-    pub pktseq: i32,
-    pub msgno: i32,
-    pub grpdata: *mut c_void,
-    pub grpdata_size: usize,
-}
+srt_msgctrl_fields!(define_ffi_struct);
 
 impl Default for SRT_MSGCTRL {
     fn default() -> Self {

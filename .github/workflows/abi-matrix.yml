@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Alexander Wagner
+#
+# The SRT C ABI on every architecture the server ships for. The srt-sys build
+# script generates C mirror structs from the Rust field list and has the C
+# compiler assert them against the real srt.h; running that per platform
+# catches a layout difference here, not in a downstream Docker build.
+#
+# Alpine (see crates/srt-sys/abi/Dockerfile) is used because it publishes a
+# current Rust toolchain and a manifest for all eight platforms.
+name: ABI matrix (8 architectures)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/srt-sys/**'
+      - 'third_party/srt/**'
+      - 'srt-patches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/abi-matrix.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/srt-sys/**'
+      - 'third_party/srt/**'
+      - 'srt-patches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/abi-matrix.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  abi:
+    name: srt-sys ABI (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64/v8
+          - linux/riscv64
+          - linux/386
+          - linux/s390x
+          - linux/arm/v7
+          - linux/arm/v6
+          - linux/ppc64le
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build srt-sys for the target ABI
+        run: |
+          docker buildx build \
+            --platform ${{ matrix.platform }} \
+            -f crates/srt-sys/abi/Dockerfile \
+            --output type=cacheonly \
+            .
