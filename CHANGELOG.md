@@ -66,8 +66,7 @@ First working implementation, planned as 0.1.0. Pre-release: see
   (before, any string, including a path, was stored), answers 404 for an unknown
   stream and 409 for a key another stream owns. A taken player key on
   `POST /api/v1/streams` no longer leaves a stream behind without its players.
-- REST API v1 with RFC 9457 errors, ordered permissions, rate limiting and an
-  OpenAPI document.
+- REST API v1 with RFC 9457 errors, ordered permissions and rate limiting.
 - Webhook signing, retry and delivery.
 - Hand-written Prometheus text.
 - Graceful shutdown with a documented order, and `SIGHUP` reload.

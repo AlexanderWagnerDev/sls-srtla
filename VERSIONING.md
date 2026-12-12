@@ -34,7 +34,7 @@ script depends on, not the Rust API of the internal crates:
 |---|---|
 | Configuration keys, defaults and validation | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) |
 | Command-line flags and exit codes | `sls-srtla --help`, [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
-| HTTP API `/api/v1`, `/stats`, `/healthz`, `/readyz`, `/metrics` | [`docs/API.md`](docs/API.md), [`docs/openapi.json`](docs/openapi.json) |
+| HTTP API `/api/v1`, `/stats`, `/healthz`, `/readyz`, `/metrics` | [`docs/API.md`](docs/API.md) |
 | Webhook events and their signature | [`docs/API.md`](docs/API.md) |
 | Ports and wire behaviour (SRT, SRTLA) | [`docs/SRTLA.md`](docs/SRTLA.md), [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Database schema and the SLS `streams.db` import | [`docs/MIGRATION.md`](docs/MIGRATION.md) |

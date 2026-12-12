@@ -228,13 +228,6 @@ configuration is kept — a bad `SIGHUP` cannot take the server down. Verified b
 sending a real `SIGHUP` to a running process and checking the `429` arrives after
 lowering the limit.
 
-## OpenAPI
-
-`GET /api/v1/openapi.json` serves the API contract. The document is
-`docs/openapi.json`, embedded at build time, so a release cannot serve a spec that
-differs from the one in the repository. `scripts/docs-check.sh` fails when the router
-has a route the document does not describe.
-
 ## `[database]`
 
 | Key | Default | Meaning |
