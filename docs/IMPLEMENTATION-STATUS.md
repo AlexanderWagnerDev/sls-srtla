@@ -19,7 +19,7 @@ projects.
 
 | Component | State | Evidence |
 |---|---|---|
-| `srt-sys` and `srt` | done | vendored libsrt 1.5.7, ABI probe, RAII wrapper |
+| `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
 | `srtla` receiver | done | 106 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
@@ -41,6 +41,11 @@ projects.
 
 ## Verified by running
 
+- The `srt-sys` ABI check runs on all eight shipped Docker architectures
+  (`.github/workflows/abi-matrix.yml`, Alpine container per platform): amd64,
+  arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6 and ppc64le. It is a set of C
+  static assertions against `srt.h`, so it needs no runnable target binary and
+  gives the same verdict for native, QEMU-emulated and cross builds.
 - A real encoder publishes through `srtla_send` into the server and a real
   player receives the media.
 - The SRTLA handshake answers REG2/REG3/REG_NGP/REG_ERR as specified and the

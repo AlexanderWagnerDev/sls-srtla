@@ -11,6 +11,7 @@ path = [
   "README.md",
   ".gitignore",
   ".gitattributes",
+  ".dockerignore",
   "Cargo.lock",
   "deny.toml",
   "REUSE.toml",
