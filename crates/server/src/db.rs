@@ -983,10 +983,6 @@ impl Store {
         Ok(removed)
     }
 
-    /// Mark an API key as used, at most once per minute per key.
-    ///
-    /// # Errors
-    /// Propagates SQLite failures.
     /// The hasher for API and stats keys, so a caller can hash a key it
     /// generates or receives the way this database stores it.
     #[must_use]
@@ -1009,6 +1005,10 @@ impl Store {
         self.reload()
     }
 
+    /// Mark an API key as used, at most once per minute per key.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
     pub fn touch_api_key(&self, id: i64) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
