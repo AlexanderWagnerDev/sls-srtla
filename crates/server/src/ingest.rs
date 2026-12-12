@@ -313,6 +313,7 @@ pub fn publisher_session(
         worker,
         bytes_received: AtomicU64::new(0),
         packets_received: AtomicU64::new(0),
+        rtt_ms: AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: crate::stats::BitrateWindow::default(),
     })

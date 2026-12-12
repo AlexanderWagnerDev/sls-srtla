@@ -98,6 +98,7 @@ fn a_publisher_transition_reaches_a_real_endpoint() {
         worker: 0,
         bytes_received: std::sync::atomic::AtomicU64::new(0),
         packets_received: std::sync::atomic::AtomicU64::new(0),
+        rtt_ms: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: server::stats::BitrateWindow::default(),
     });
@@ -190,6 +191,7 @@ fn an_offline_transition_is_published_too() {
         worker: 0,
         bytes_received: std::sync::atomic::AtomicU64::new(0),
         packets_received: std::sync::atomic::AtomicU64::new(0),
+        rtt_ms: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: server::stats::BitrateWindow::default(),
     });

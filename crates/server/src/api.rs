@@ -569,7 +569,7 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     let entry = shared.registry.get(stream.id);
     let counters = shared.counters.get(stream.id);
-    let (state, players, uptime, publisher_connected, rates) = match &entry {
+    let (state, players, uptime, publisher_connected, rates, rtt) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
             let state = e.state();
@@ -586,9 +586,12 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
                 );
                 (window, average)
             });
-            (state, e.player_count(), uptime, connected, rates)
+            // libsrt's own RTT estimate, refreshed by the worker with each
+            // bitrate window, so it is present whenever a publisher is.
+            let rtt = publisher.as_ref().and_then(|p| p.rtt_ms());
+            (state, e.player_count(), uptime, connected, rates, rtt)
         }
-        None => (StreamState::Gone, 0, 0, false, None),
+        None => (StreamState::Gone, 0, 0, false, None, None),
     };
     let (bitrate, throughput) = rates.unwrap_or((None, None));
     let dropped = counters.as_ref().map_or(0, |c| {
@@ -613,7 +616,7 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         pkt_dropped_total: dropped,
         pkt_retrans_total: 0,
         pkt_reorder_distance: 0,
-        rtt_ms: None,
+        rtt_ms: rtt,
         latency_ms: shared.config.ingest.latency_ms,
         buffer_ms: None,
         uptime_s: uptime,

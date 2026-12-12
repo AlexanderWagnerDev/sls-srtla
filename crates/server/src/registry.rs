@@ -54,6 +54,9 @@ pub struct PublisherSession {
     pub worker: usize,
     pub bytes_received: AtomicU64,
     pub packets_received: AtomicU64,
+    /// libsrt's round-trip time estimate for the publisher socket, as f64 bits.
+    /// Zero until the worker has refreshed it from `SRT_TRACEBSTATS.msRTT`.
+    pub rtt_ms: AtomicU64,
     /// Requests a kick; the worker closes the socket at the next epoll round.
     pub kick: std::sync::atomic::AtomicBool,
     /// This publisher's last closed bitrate window.
@@ -64,6 +67,13 @@ impl PublisherSession {
     #[must_use]
     pub fn uptime(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// The publisher socket's round-trip time in milliseconds, once measured.
+    #[must_use]
+    pub fn rtt_ms(&self) -> Option<f64> {
+        let rtt = f64::from_bits(self.rtt_ms.load(Ordering::Relaxed));
+        (rtt > 0.0).then_some(rtt)
     }
 }
 
@@ -495,6 +505,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
@@ -522,6 +533,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
@@ -548,6 +560,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
@@ -571,6 +584,7 @@ mod tests {
                 worker: 0,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
+                rtt_ms: AtomicU64::new(0),
                 kick: std::sync::atomic::AtomicBool::new(false),
                 bitrate: crate::stats::BitrateWindow::default(),
             })
@@ -643,6 +657,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
@@ -666,6 +681,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
@@ -691,6 +707,7 @@ mod tests {
             worker: 0,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });

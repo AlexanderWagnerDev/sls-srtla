@@ -480,6 +480,16 @@ impl Worker {
         let Some(kbps) = conn.meter.close(now) else {
             return;
         };
+        // One cheap ioctl per closed window: libsrt always has an RTT estimate
+        // for a connected socket, and the SLS adapter NOALBS uses needs a
+        // number, not null.
+        match conn.socket.stats() {
+            Ok(s) => conn
+                .session
+                .rtt_ms
+                .store(s.ms_rtt.to_bits(), Ordering::Relaxed),
+            Err(e) => tracing::debug!(stream = stream_id, error = %e, "cannot read publisher RTT"),
+        }
         conn.session.bitrate.record(kbps, conn.meter.window(), now);
         if !conn.meter.over_limit(kbps) {
             return;
@@ -748,6 +758,7 @@ mod tests {
             worker: 0,
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
+            rtt_ms: std::sync::atomic::AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
         });
