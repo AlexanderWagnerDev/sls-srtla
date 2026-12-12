@@ -229,12 +229,6 @@ impl KeyHasher {
         Self { key }
     }
 
-    /// Build from raw key material, for tests.
-    #[must_use]
-    pub fn from_bytes(key: &[u8; 32]) -> Self {
-        Self { key: *key }
-    }
-
     /// HMAC-SHA-256 of `key` under the secret, lowercase hex.
     #[must_use]
     pub fn hash(&self, key: &str) -> String {
@@ -451,8 +445,8 @@ mod tests {
 
     #[test]
     fn generated_keys_are_unique_and_long_enough() {
-        let a = generate_key(&hasher(), API_PREFIX).unwrap();
-        let b = generate_key(&hasher(), API_PREFIX).unwrap();
+        let a = generate_key(hasher(), API_PREFIX).unwrap();
+        let b = generate_key(hasher(), API_PREFIX).unwrap();
         assert_ne!(a.plaintext, b.plaintext);
         assert!(a.plaintext.starts_with(API_PREFIX));
         assert!(a.plaintext.len() >= 40, "{}", a.plaintext.len());
@@ -460,25 +454,29 @@ mod tests {
         assert_eq!(a.hint.len(), 4);
     }
 
-    fn hasher() -> KeyHasher {
-        KeyHasher::from_bytes(&[3u8; 32])
+    /// One random secret for the whole test binary: tests that hash and then
+    /// verify need the same one, and no key material is written into the code.
+    fn hasher() -> &'static KeyHasher {
+        static HASHER: std::sync::OnceLock<KeyHasher> = std::sync::OnceLock::new();
+        HASHER.get_or_init(KeyHasher::ephemeral)
     }
 
     #[test]
     fn hashes_are_lowercase_hex_and_stable() {
-        let h = hasher().hash("ak_example");
+        let hasher = hasher();
+        let h = hasher.hash("ak_example");
         assert_eq!(h.len(), 64);
         assert!(
             h.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
-        assert_eq!(h, hasher().hash("ak_example"));
+        assert_eq!(h, hasher.hash("ak_example"));
     }
 
     #[test]
     fn a_key_hash_depends_on_the_server_secret() {
-        let a = KeyHasher::from_bytes(&[1u8; 32]).hash("ak_example");
-        let b = KeyHasher::from_bytes(&[2u8; 32]).hash("ak_example");
+        let a = KeyHasher::ephemeral().hash("ak_example");
+        let b = KeyHasher::ephemeral().hash("ak_example");
         assert_ne!(a, b, "without the secret a copied hash cannot be checked");
         assert_ne!(a, legacy_sls_hash("ak_example"));
     }
@@ -512,7 +510,7 @@ mod tests {
 
     #[test]
     fn verification_accepts_only_the_exact_key() {
-        let k = generate_key(&hasher(), STATS_PREFIX).unwrap();
+        let k = generate_key(hasher(), STATS_PREFIX).unwrap();
         assert!(hasher().verify(&k.plaintext, &k.hash_hex));
         assert!(!hasher().verify("sts_wrong", &k.hash_hex));
         assert!(!hasher().verify(&k.plaintext[..k.plaintext.len() - 1], &k.hash_hex));
@@ -520,7 +518,7 @@ mod tests {
 
     #[test]
     fn a_truncated_stored_hash_never_matches() {
-        let k = generate_key(&hasher(), API_PREFIX).unwrap();
+        let k = generate_key(hasher(), API_PREFIX).unwrap();
         assert!(!hasher().verify(&k.plaintext, &k.hash_hex[..32]));
     }
 
@@ -637,7 +635,7 @@ mod tests {
         assert_eq!(StreamKeyKind::Player.prefix(), "play_");
         assert_eq!(STATS_PREFIX, "sts_");
         assert!(
-            generate_key(&hasher(), STATS_PREFIX)
+            generate_key(hasher(), STATS_PREFIX)
                 .unwrap()
                 .plaintext
                 .starts_with("sts_")
@@ -646,27 +644,27 @@ mod tests {
 
     #[test]
     fn a_supplied_stats_key_needs_no_prefix_but_a_minimum_length() {
-        let k = supplied_stats_key(&hasher(), "sts_myownstats1").unwrap();
+        let k = supplied_stats_key(hasher(), "sts_myownstats1").unwrap();
         assert_eq!(k.hint, "myow");
         assert!(hasher().verify("sts_myownstats1", &k.hash_hex));
-        let k = supplied_stats_key(&hasher(), "myownstats").unwrap();
+        let k = supplied_stats_key(hasher(), "myownstats").unwrap();
         assert_eq!(k.plaintext, "myownstats");
         assert_eq!(k.hint, "myow");
         assert!(
-            supplied_stats_key(&hasher(), "short")
+            supplied_stats_key(hasher(), "short")
                 .unwrap_err()
                 .contains("at least")
         );
-        assert!(supplied_stats_key(&hasher(), "has space1").is_err());
-        assert!(supplied_stats_key(&hasher(), "with&amp1").is_err());
-        assert!(supplied_stats_key(&hasher(), "a/path/key").is_err());
+        assert!(supplied_stats_key(hasher(), "has space1").is_err());
+        assert!(supplied_stats_key(hasher(), "with&amp1").is_err());
+        assert!(supplied_stats_key(hasher(), "a/path/key").is_err());
         assert!(
-            supplied_stats_key(&hasher(), "plus+sign1")
+            supplied_stats_key(hasher(), "plus+sign1")
                 .unwrap_err()
                 .contains("decoded")
         );
         assert!(
-            supplied_stats_key(&hasher(), "percent%201")
+            supplied_stats_key(hasher(), "percent%201")
                 .unwrap_err()
                 .contains("decoded")
         );

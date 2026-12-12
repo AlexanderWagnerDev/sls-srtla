@@ -312,8 +312,10 @@ mod tests {
     use super::*;
     use crate::db::ApiKey;
 
+    /// One random secret for the whole test binary, shared by every test.
     fn hasher() -> Arc<secret::KeyHasher> {
-        Arc::new(secret::KeyHasher::from_bytes(&[5u8; 32]))
+        static HASHER: std::sync::OnceLock<Arc<secret::KeyHasher>> = std::sync::OnceLock::new();
+        Arc::clone(HASHER.get_or_init(|| Arc::new(secret::KeyHasher::ephemeral())))
     }
 
     fn stream(id: i64, publisher: &str, players: &[&str]) -> StreamDef {
