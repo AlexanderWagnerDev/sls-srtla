@@ -41,11 +41,12 @@ projects.
 
 ## Verified by running
 
-- The `srt-sys` ABI check runs on all eight shipped Docker architectures
-  (`.github/workflows/abi-matrix.yml`, Alpine container per platform): amd64,
-  arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6 and ppc64le. It is a set of C
-  static assertions against `srt.h`, so it needs no runnable target binary and
-  gives the same verdict for native, QEMU-emulated and cross builds.
+- The multi-arch CI matrix (`.github/workflows/abi-matrix.yml`, Alpine
+  container per platform) builds and links the server for all eight shipped
+  Docker architectures: amd64, arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6
+  and ppc64le. The `srt-sys` ABI check is a set of C static assertions against
+  `srt.h`, so it needs no runnable target binary and gives the same verdict for
+  native, QEMU-emulated and cross builds.
 - A real encoder publishes through `srtla_send` into the server and a real
   player receives the media.
 - The SRTLA handshake answers REG2/REG3/REG_NGP/REG_ERR as specified and the
