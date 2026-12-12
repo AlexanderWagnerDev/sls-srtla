@@ -345,8 +345,9 @@ def irl_pro(nodes):
         if start is not None:
             break
         print(f"irl pro: no broadcast button yet (attempt {attempt + 1}/3)", flush=True)
-        time.sleep(2)
-        nodes = dump("irl pro: main screen")
+        if attempt < 2:
+            time.sleep(2)
+            nodes = dump("irl pro: main screen")
     if start is None:
         raise SystemExit(
             f"irl pro: no broadcast button on the main screen "
