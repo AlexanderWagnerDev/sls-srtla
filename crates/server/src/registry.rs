@@ -61,6 +61,8 @@ pub struct PublisherSession {
     pub kick: std::sync::atomic::AtomicBool,
     /// This publisher's last closed bitrate window.
     pub bitrate: crate::stats::BitrateWindow,
+    /// libsrt's receive counters, sampled with each closed bitrate window.
+    pub srt: crate::stats::SrtReceive,
 }
 
 impl PublisherSession {
@@ -508,6 +510,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(e.state(), StreamState::Live);
@@ -536,6 +539,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(
@@ -563,6 +567,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(
@@ -587,6 +592,7 @@ mod tests {
                 rtt_ms: AtomicU64::new(0),
                 kick: std::sync::atomic::AtomicBool::new(false),
                 bitrate: crate::stats::BitrateWindow::default(),
+                srt: crate::stats::SrtReceive::default(),
             })
         };
         let first = make();
@@ -660,6 +666,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
         r.clear_publisher(&e);
@@ -684,6 +691,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, Arc::clone(&s));
         let p = r
@@ -710,6 +718,7 @@ mod tests {
             rtt_ms: AtomicU64::new(0),
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
         assert_eq!(r.live_count(), 1);

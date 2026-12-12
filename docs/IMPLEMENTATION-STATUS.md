@@ -31,7 +31,8 @@ projects.
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
-| Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | not implemented | the fields exist; `pkt_loss_total`, `pkt_retrans_total`, `pkt_reorder_distance` are `0`, `pkt_loss_rate`, `buffer_ms` are `null`, `health` is a fixed `1.0`; see [`STATISTICS.md`](STATISTICS.md#not-measured-yet) |
+| Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | fixed | were fixed `0`/`null`/`1.0`; now sampled from libsrt with each closed bitrate window (`SrtSample`), loss rate per window, `health` from loss and too-late drops; unit tests for the window maths and an end-to-end test over a real libsrt socket |
+| `POST /api/v1/api-keys` id | fixed | answered `"id": 0`; now the row id, tested against the list and `DELETE` |
 | Webhook events `srtla.link.up` / `srtla.link.down` | not implemented | accepted in a subscription, never emitted |
 | Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) and `openapi.json` checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |

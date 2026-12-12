@@ -421,22 +421,131 @@ impl CounterMap {
     }
 }
 
-/// Derive a health value from measurable signals.
+/// Loss rate at which the loss term of [`health`] has used up its half.
+pub const HEALTH_LOSS_FULL_PCT: f64 = 20.0;
+/// Too-late drop rate at which the drop term of [`health`] has used up its half.
+pub const HEALTH_DROP_FULL_PCT: f64 = 2.0;
+
+/// Derive a health value from the last window's loss and drop rates.
 ///
-/// The weightings are a policy, not a measurement, so the result is documented as
-/// derived: high packet loss and a large buffer occupancy lower it, and a
-/// disconnected publisher yields `None` rather than a misleading number.
+/// The weightings are a policy, not a measurement, so the result is documented
+/// as derived. Each term costs at most half: loss up to
+/// [`HEALTH_LOSS_FULL_PCT`] (lost packets that ARQ can still recover), and
+/// too-late drops up to [`HEALTH_DROP_FULL_PCT`] (packets that never reached
+/// the player, which a viewer sees). Without a loss rate there is no window to
+/// judge, so the result is `None` rather than a misleading number. The receive
+/// buffer is not an input: with TSBPD it holds about the latency by design.
 #[must_use]
-pub fn health(loss_rate_pct: Option<f64>, buffer_ms: Option<u32>, latency_ms: u32) -> Option<f64> {
+pub fn health(loss_rate_pct: Option<f64>, drop_rate_pct: Option<f64>) -> Option<f64> {
     let loss = loss_rate_pct?;
-    let mut score = 1.0 - (loss / 10.0).clamp(0.0, 1.0);
-    if let Some(buffer) = buffer_ms
-        && latency_ms > 0
-    {
-        let occupancy = f64::from(buffer) / f64::from(latency_ms);
-        score -= occupancy.clamp(0.0, 1.0) * 0.5;
-    }
+    let drop = drop_rate_pct.unwrap_or(0.0);
+    let score = 1.0
+        - (loss / HEALTH_LOSS_FULL_PCT).clamp(0.0, 1.0) * 0.5
+        - (drop / HEALTH_DROP_FULL_PCT).clamp(0.0, 1.0) * 0.5;
     Some(score.clamp(0.0, 1.0))
+}
+
+/// The cumulative libsrt receive counters one window starts from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SrtTotals {
+    pub recv_unique: u64,
+    pub loss: u64,
+    pub drop: u64,
+}
+
+impl SrtTotals {
+    /// The counters of one `srt_bistats` snapshot. Negative values, which
+    /// libsrt never reports for these counters, read as 0.
+    #[must_use]
+    pub fn of(stats: &srt::Stats) -> Self {
+        let n = |v: i64| u64::try_from(v).unwrap_or(0);
+        Self {
+            recv_unique: n(stats.pkt_recv_unique_total),
+            loss: n(stats.pkt_rcv_loss_total),
+            drop: n(stats.pkt_rcv_drop_total),
+        }
+    }
+}
+
+/// What libsrt reports about a publisher socket, sampled when a bitrate window
+/// closes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SrtSample {
+    /// Packets libsrt detected as missing since the publisher connected
+    /// (`pktRcvLossTotal`); retransmission may have recovered them.
+    pub loss_total: u64,
+    /// Retransmitted packets received since the publisher connected
+    /// (`pktRcvRetrans`).
+    pub retrans_total: u64,
+    /// Largest reorder distance libsrt observed, in packets
+    /// (`pktReorderDistance`).
+    pub reorder_distance: u64,
+    /// Timespan of acknowledged data in the receive buffer (`msRcvBuf`).
+    pub buffer_ms: u32,
+    /// Missing packets in this window as a percentage of the packets expected
+    /// in it; `None` when the window expected none.
+    pub loss_rate_pct: Option<f64>,
+    /// Packets dropped as too late in this window, same base; `None` like the
+    /// loss rate.
+    pub drop_rate_pct: Option<f64>,
+    /// The counters the next window starts from.
+    pub totals: SrtTotals,
+}
+
+impl SrtSample {
+    /// A sample from a snapshot and the totals the window started from
+    /// (`None` for the first window: it starts at connect, where libsrt's
+    /// counters start too).
+    #[must_use]
+    pub fn from_window(stats: &srt::Stats, previous: Option<SrtTotals>) -> Self {
+        let now = SrtTotals::of(stats);
+        let prev = previous.unwrap_or_default();
+        let unique = now.recv_unique.saturating_sub(prev.recv_unique);
+        let loss = now.loss.saturating_sub(prev.loss);
+        let drop = now.drop.saturating_sub(prev.drop);
+        let expected = unique.saturating_add(loss);
+        let pct = |part: u64| (expected > 0).then(|| part as f64 * 100.0 / expected as f64);
+        let n = |v: i64| u64::try_from(v).unwrap_or(0);
+        Self {
+            loss_total: now.loss,
+            retrans_total: n(stats.pkt_rcv_retrans),
+            reorder_distance: n(stats.pkt_reorder_distance),
+            buffer_ms: u32::try_from(stats.ms_rcv_buf.max(0)).unwrap_or(u32::MAX),
+            loss_rate_pct: pct(loss),
+            drop_rate_pct: pct(drop),
+            totals: now,
+        }
+    }
+
+    /// The health value of this window, see [`health`].
+    #[must_use]
+    pub fn health(&self) -> Option<f64> {
+        health(self.loss_rate_pct, self.drop_rate_pct)
+    }
+}
+
+/// The latest [`SrtSample`] of one publisher, written by its worker and read by
+/// the API. It lives on the publisher's session, like [`BitrateWindow`], so a
+/// replaced publisher cannot report for its successor.
+#[derive(Debug, Default)]
+pub struct SrtReceive {
+    latest: parking_lot::Mutex<Option<SrtSample>>,
+}
+
+impl SrtReceive {
+    /// Sample a snapshot against the previous one and keep the result.
+    pub fn record(&self, stats: &srt::Stats) -> SrtSample {
+        let mut latest = self.latest.lock();
+        let sample = SrtSample::from_window(stats, latest.map(|s| s.totals));
+        *latest = Some(sample);
+        sample
+    }
+
+    /// The latest sample; `None` before the first window closed.
+    #[must_use]
+    pub fn latest(&self) -> Option<SrtSample> {
+        *self.latest.lock()
+    }
 }
 
 #[cfg(test)]
@@ -679,14 +788,72 @@ mod tests {
     }
 
     #[test]
-    fn health_degrades_with_loss_and_buffer_pressure() {
-        assert_eq!(health(None, None, 2000), None);
-        let clean = health(Some(0.0), Some(0), 2000).unwrap();
-        let lossy = health(Some(8.0), Some(0), 2000).unwrap();
-        let buffered = health(Some(0.0), Some(2000), 2000).unwrap();
-        assert!(clean > lossy);
-        assert!(clean > buffered);
-        assert!((0.0..=1.0).contains(&lossy));
+    fn health_is_unknown_without_a_window_and_falls_with_loss_and_drops() {
+        assert_eq!(health(None, None), None);
+        assert_eq!(
+            health(None, Some(5.0)),
+            None,
+            "a drop rate alone is no window"
+        );
+        assert_eq!(health(Some(0.0), Some(0.0)), Some(1.0));
+        let lossy = health(Some(8.0), Some(0.0)).unwrap();
+        let dropping = health(Some(0.0), Some(1.0)).unwrap();
+        assert!(lossy < 1.0 && dropping < 1.0);
+        assert!(
+            (health(Some(HEALTH_LOSS_FULL_PCT), Some(0.0)).unwrap() - 0.5).abs() < 1e-9,
+            "loss alone costs at most half"
+        );
+        assert_eq!(health(Some(100.0), Some(100.0)), Some(0.0));
+    }
+
+    fn srt_stats(unique: i64, loss: i64, drop: i64) -> srt::Stats {
+        srt::Stats {
+            pkt_recv_unique_total: unique,
+            pkt_rcv_loss_total: loss,
+            pkt_rcv_drop_total: drop,
+            pkt_rcv_retrans: 7,
+            pkt_reorder_distance: 3,
+            ms_rcv_buf: 1980,
+            ..srt::Stats::default()
+        }
+    }
+
+    #[test]
+    fn srt_sample_rates_cover_only_the_last_window() {
+        let rx = SrtReceive::default();
+        assert_eq!(rx.latest(), None, "nothing before the first window");
+        // First window: 990 received, 10 missing, nothing dropped -> 1 % loss.
+        let first = rx.record(&srt_stats(990, 10, 0));
+        assert!((first.loss_rate_pct.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(first.drop_rate_pct, Some(0.0));
+        // Second window: 1000 more received, no new loss, 0 % even though the
+        // totals still carry the first window's loss.
+        let second = rx.record(&srt_stats(1990, 10, 0));
+        assert_eq!(second.loss_rate_pct, Some(0.0));
+        assert_eq!(second.loss_total, 10);
+        assert_eq!(second.retrans_total, 7);
+        assert_eq!(second.reorder_distance, 3);
+        assert_eq!(second.buffer_ms, 1980);
+        assert_eq!(second.health(), Some(1.0));
+        assert_eq!(rx.latest(), Some(second));
+    }
+
+    #[test]
+    fn srt_sample_rate_is_unknown_when_the_window_expected_no_packets() {
+        let prev = SrtTotals::of(&srt_stats(500, 2, 0));
+        let idle = SrtSample::from_window(&srt_stats(500, 2, 0), Some(prev));
+        assert_eq!(idle.loss_rate_pct, None);
+        assert_eq!(idle.drop_rate_pct, None);
+        assert_eq!(idle.health(), None);
+    }
+
+    #[test]
+    fn srt_sample_counts_too_late_drops_against_the_window() {
+        let prev = SrtTotals::of(&srt_stats(1000, 0, 0));
+        let s = SrtSample::from_window(&srt_stats(1990, 10, 5), Some(prev));
+        assert!((s.loss_rate_pct.unwrap() - 1.0).abs() < 1e-9);
+        assert!((s.drop_rate_pct.unwrap() - 0.5).abs() < 1e-9);
+        assert!(s.health().unwrap() < 1.0);
     }
 
     #[test]

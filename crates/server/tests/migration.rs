@@ -432,10 +432,11 @@ fn the_webhook_secret_is_encrypted_at_rest() {
 fn an_api_key_can_be_created_and_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("k.db"), true, false, false, None).unwrap();
-    let key = store.create_api_key("ci", Permissions::Read).unwrap();
+    let (id, key) = store.create_api_key("ci", Permissions::Read).unwrap();
     let hash = server::secret::hash_key(&key.plaintext);
     let record = store.snapshot().api_key(&hash).cloned().unwrap();
     assert_eq!(record.permissions, Permissions::Read);
+    assert_eq!(record.id, id, "the returned id is the row's id");
     store.delete_api_key(record.id).unwrap();
     assert!(store.snapshot().api_key(&hash).is_none());
 }

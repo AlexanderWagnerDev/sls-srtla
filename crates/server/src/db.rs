@@ -825,7 +825,7 @@ impl Store {
         Ok(())
     }
 
-    /// Create an API key.
+    /// Create an API key and return its row id with the key.
     ///
     /// # Errors
     /// Fails for an invalid permission name.
@@ -833,16 +833,17 @@ impl Store {
         &self,
         name: &str,
         permissions: Permissions,
-    ) -> Result<GeneratedKey, DbError> {
+    ) -> Result<(i64, GeneratedKey), DbError> {
         let key = secret::generate_key(API_PREFIX)?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO api_keys(key_hash, name, permissions, active) VALUES (?1, ?2, ?3, 1)",
             params![key.hash_hex, name, permissions.as_str()],
         )?;
+        let id = conn.last_insert_rowid();
         drop(conn);
         self.reload()?;
-        Ok(key)
+        Ok((id, key))
     }
 
     /// Delete an API key.

@@ -21,7 +21,11 @@ routes; this document describes the bodies.
 be present; their value is ignored. With both flags, `slsstats` wins.
 
 Every body is computed when it is requested, from counters the media path
-updates. Nothing is cached between requests, and nothing is stored in the
+updates. The libsrt values (`rtt_ms`, the `pkt_*` counters except
+`pkt_dropped_total`, `buffer_ms`, `health`) are sampled from the publisher's SRT
+socket each time a bitrate window closes (`limits.bitrate_window`, default 5 s),
+so they are at most one window old and `null` or `0` until the first window
+has closed. Nothing is cached between requests, and nothing is stored in the
 database.
 
 ## Rules
@@ -33,19 +37,17 @@ database.
 3. The schema is versioned by the `schema` field. `stats.v1` only ever gains
    fields; a field is never renamed, removed or given another unit.
 
-Two exceptions to rule 1 exist today and are listed under
-[Not measured yet](#not-measured-yet): a few counters are a fixed `0` and
-`health` is a fixed `1.0`.
+Two link fields are not populated yet; see [Not measured yet](#not-measured-yet).
 
 ## `stats.v1`
 
 ```json
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
- "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":0,
- "pkt_loss_rate":null,"pkt_dropped_total":0,"pkt_retrans_total":0,
- "pkt_reorder_distance":0,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":null,
+ "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
+ "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
+ "pkt_reorder_distance":2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
  "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
- "health":1.0}
+ "health":0.99}
 ```
 
 | Field | Type | Unit | Meaning and source |
@@ -55,20 +57,20 @@ Two exceptions to rule 1 exist today and are listed under
 | `stream_id` | integer | | The stream's database id. |
 | `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` until the first window has closed and while no publisher is connected. `0` when the publisher is connected but no window has closed for three window lengths (at least 3 s), because windows only close when media arrives. |
 | `throughput_kbps` | integer or `null` | kbit/s | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket. |
-| `pkt_loss_total` | integer | packets | Not measured yet, always `0`. |
-| `pkt_loss_rate` | number or `null` | percent | Not measured yet, always `null`. |
+| `pkt_loss_total` | integer | packets | Packets libsrt detected as missing since the current publisher connected (`pktRcvLossTotal`). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed. |
+| `pkt_loss_rate` | number or `null` | percent | Missing packets in the **last closed window** as a share of the packets expected in it: lost / (received unique + lost) × 100. `null` before the first window, without a publisher, and when the window expected no packets. |
 | `pkt_dropped_total` | integer | packets | Packets the server itself dropped because a worker's buffer pool was exhausted (the worker was behind). Counted per stream since the process started, across publisher reconnects. It does not count libsrt's too-late drops or packets dropped for a slow player (those are per player in [`/api/v1/sessions`](API.md#sessions)). |
-| `pkt_retrans_total` | integer | packets | Not measured yet, always `0`. Per-link retransmissions are in `links[].retrans_pkts`. |
-| `pkt_reorder_distance` | integer | packets | Not measured yet, always `0`. |
+| `pkt_retrans_total` | integer | packets | Retransmitted packets received since the current publisher connected (`pktRcvRetrans`). Per-link retransmissions are in `links[].retrans_pkts`. `0` until the first window has closed. |
+| `pkt_reorder_distance` | integer | packets | The largest reorder distance libsrt has seen on the publisher socket (`pktReorderDistance`). `0` until the first window has closed. |
 | `rtt_ms` | number or `null` | ms | libsrt's smoothed round-trip time (`SRT_TRACEBSTATS.msRTT`) of the publisher's SRT socket, read each time a bitrate window closes. `null` without a publisher and until the first window has closed. See [RTT](#rtt). |
 | `latency_ms` | integer | ms | The configured receiver latency, `ingest.latency_ms`. It is not the value negotiated with this particular sender. |
-| `buffer_ms` | integer or `null` | ms | Not measured yet, always `null`. |
+| `buffer_ms` | integer or `null` | ms | Timespan of acknowledged data in the receive buffer (`msRcvBuf`). With SRT's timestamp-based delivery this sits near `latency_ms` while the stream is healthy; a value well below it means data arrives late. `null` until the first window has closed and without a publisher. |
 | `uptime_s` | integer | s | Time since the current publisher connected; `0` without a publisher. |
 | `players` | integer | | Players connected right now. |
 | `state` | string | | `reserved` (a publisher passed authentication and is connecting), `live` (a publisher is sending), `draining` (the publisher left, players are kept for `server.publisher_exit_delay` so a reconnect is seamless), `gone` (nothing is connected). |
 | `publisher_connected` | boolean | | `true` only when `state` is `live` and a publisher session exists. The SLS and OpenIRL shapes use it to decide between the online and the offline body. |
 | `links` | array | | One entry per SRTLA link, see [below](#links). The field is **absent** (not `null`) for a plain SRT publisher and while the stream has no SRTLA group. |
-| `health` | number or `null` | 0.0 to 1.0 | Placeholder: `1.0` while a publisher is connected, `null` otherwise. It is not derived from loss or buffer yet. |
+| `health` | number or `null` | 0.0 to 1.0 | Derived from the last closed window, see [Health](#health). `null` whenever `pkt_loss_rate` is `null`. |
 
 ### `links[]`
 
@@ -103,6 +105,22 @@ refreshes the snapshot on every pass of its loop; the API reads the latest one.
 Per-link packet loss is not reported: the sender spreads packets over the links
 however it likes, so a gap on one link is not a loss.
 
+### Health
+
+`health` is a policy, not a measurement. It starts at 1.0 and loses up to half
+for each of two signals of the last closed window:
+
+- **Loss:** `pkt_loss_rate` / 20 %, capped at 0.5. Lost packets can still be
+  recovered by retransmission, so loss alone never drives health below 0.5.
+- **Too-late drops:** the share of packets libsrt dropped because they arrived
+  after their delivery time (`pktRcvDrop` in the window, same base as the loss
+  rate) / 2 %, capped at 0.5. These are the packets a viewer misses.
+
+So 0 % loss gives 1.0, 4 % loss without drops 0.9, 20 % loss and 2 % drops 0.0.
+The receive buffer is not an input, because with timestamp-based delivery it
+holds about the latency by design. The thresholds are
+`HEALTH_LOSS_FULL_PCT` and `HEALTH_DROP_FULL_PCT` in `crates/server/src/stats.rs`.
+
 ### RTT
 
 `rtt_ms` comes from libsrt on the server's receiving socket, which times the SRT
@@ -124,8 +142,8 @@ entry is keyed by the publisher key.
 
 ```json
 {"status":"ok","publishers":{"live_hsgif789":{
-  "bitrate":1699,"pktRcvLoss":0,"pktRcvDrop":0,"bytesRcvLoss":0,
-  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":0,
+  "bitrate":1699,"pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,
+  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,
   "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
   "status":"ok"}}}
 ```
@@ -133,13 +151,13 @@ entry is keyed by the publisher key.
 | SLS field | From `stats.v1` | When unknown |
 |---|---|---|
 | `bitrate` | `bitrate_kbps` | `0` |
-| `pktRcvLoss` | `pkt_loss_total` (currently always `0`) | |
+| `pktRcvLoss` | `pkt_loss_total` | |
 | `pktRcvDrop` | `pkt_dropped_total` | |
 | `bytesRcvLoss` | always `0` | |
 | `bytesRcvDrop` | always `0` | |
 | `mbpsRecvRate` | `bitrate_kbps` / 1000 | `null` |
 | `rtt` | `rtt_ms` | `null` |
-| `msRcvBuf` | `buffer_ms` (currently always `null`) | `0` |
+| `msRcvBuf` | `buffer_ms` | `0` |
 | `mbpsBandwidth` | `throughput_kbps` / 1000 | `null` |
 | `throughput` | `throughput_kbps` | `0` |
 | `uptime` | `uptime_s` | |
@@ -164,7 +182,7 @@ stream at once, merged into one `publishers` object, whatever flag is given.
 OpenIRL's default body, the one NOALBS' `OpenIRL` adapter reads.
 
 ```json
-{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":0,
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":1986,
  "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
  "peers":[{"connection_id":"0a1b2c3d","bitrate":1000,"throughput":1000,
  "jitter":0.4,"uptime":60}]}}
@@ -174,7 +192,7 @@ OpenIRL's default body, the one NOALBS' `OpenIRL` adapter reads.
 |---|---|---|
 | `dropped_pkts` | `pkt_dropped_total` | |
 | `rtt` | `rtt_ms` | field omitted |
-| `buffer` | `buffer_ms` (currently always `null`) | `0` |
+| `buffer` | `buffer_ms` | `0` |
 | `bitrate` | `bitrate_kbps` | `0` |
 | `throughput` | `throughput_kbps` | `0` |
 | `uptime` | `uptime_s` | |
@@ -211,15 +229,9 @@ is 429 with `Retry-After: 1`.
 
 ## Not measured yet
 
-These fields exist in the schema so clients can be written against it, but the
-server does not fill them yet:
-
 | Field | Value today |
 |---|---|
-| `pkt_loss_total`, `pkt_retrans_total`, `pkt_reorder_distance` | always `0` |
-| `pkt_loss_rate`, `buffer_ms` | always `null` |
-| `health` | `1.0` while connected, `null` otherwise |
 | `links[].unique_kbps`, `links[].share_pct` | always `null` |
 
-Do not alert or switch scenes on these values. A client should treat them as
-unknown until a release notes them as measured in [`CHANGELOG.md`](../CHANGELOG.md).
+A client should treat them as unknown until a release notes them as measured in
+[`CHANGELOG.md`](../CHANGELOG.md).

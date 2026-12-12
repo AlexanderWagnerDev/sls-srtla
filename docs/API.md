@@ -253,24 +253,24 @@ stats client would be written against:
 
 ```json
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
- "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":0,
- "pkt_loss_rate":null,"pkt_dropped_total":0,"pkt_retrans_total":0,
- "pkt_reorder_distance":0,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":null,
+ "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
+ "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
+ "pkt_reorder_distance":2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
  "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
- "health":1.0}
+ "health":0.99}
 ```
 
-An SRTLA publisher also has a `links` array, one entry per link. Several fields
-are not measured yet and are a fixed `0`, `null` or `1.0`; see
-[Not measured yet](STATISTICS.md#not-measured-yet).
+An SRTLA publisher also has a `links` array, one entry per link. The libsrt
+values are sampled when a bitrate window closes, so they are `null` or `0` in a
+publisher's first window (5 s by default); see [`STATISTICS.md`](STATISTICS.md).
 
 `&slsstats` returns the classic SLS shape instead, the one NOALBS'
 `SrtLiveServer` adapter reads:
 
 ```json
 {"status":"ok","publishers":{"live_hsgif789":{
-  "bitrate":1699,"pktRcvLoss":0,"pktRcvDrop":0,"bytesRcvLoss":0,
-  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":0,
+  "bitrate":1699,"pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,
+  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,
   "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
   "status":"ok"}}}
 ```
@@ -285,7 +285,7 @@ Offline publisher in the SLS shape:
 adapter reads:
 
 ```json
-{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":0,
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":1986,
  "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
  "peers":[{"connection_id":"0a1b2c3d","bitrate":1000,"throughput":1000,
  "jitter":0.4,"uptime":60}]}}
@@ -342,11 +342,10 @@ Requires `admin`. Answers 201; the key is returned once. `permissions` is
 ```
 
 ```json
-{"id":0,"name":"panel","permissions":"write","key":"ak_…"}
+{"id":3,"name":"panel","permissions":"write","key":"ak_…"}
 ```
 
-The `id` in this response is currently always `0`; `GET /api/v1/api-keys` shows
-the real one.
+`id` is the one `GET /api/v1/api-keys` lists and `DELETE` takes.
 
 ### `DELETE /api/v1/api-keys/{id}`
 

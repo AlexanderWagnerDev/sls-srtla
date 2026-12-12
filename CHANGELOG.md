@@ -108,6 +108,16 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Fixed
 
+- `stats`: `pkt_loss_total`, `pkt_loss_rate`, `pkt_retrans_total`,
+  `pkt_reorder_distance` and `buffer_ms` were fixed placeholders (`0` or
+  `null`) and `health` a constant `1.0`. The worker now samples libsrt's
+  receive counters with each closed bitrate window; the loss rate covers that
+  window, and `health` is derived from its loss and too-late drop rates. The
+  SLS `pktRcvLoss`/`msRcvBuf` and OpenIRL `buffer` fields carry the real
+  values too.
+- `api`: `POST /api/v1/api-keys` answered with `"id": 0`; it now returns the
+  new key's id.
+
 - `db`: importing an SLS database no longer fails on its `access_logs` table.
   SLS ships `access_logs` with a `timestamp` column, so `CREATE TABLE IF NOT
   EXISTS` kept it and the own index on `at` aborted the first start with exit
@@ -127,10 +137,8 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Known gaps
 
-- Not measured yet in `stats.v1`: `pkt_loss_total`, `pkt_retrans_total` and
-  `pkt_reorder_distance` are always `0`, `pkt_loss_rate` and `buffer_ms` always
-  `null`, `health` is `1.0` while connected, and `links[].unique_kbps` and
-  `share_pct` are `null`. See `docs/STATISTICS.md`.
+- Not measured yet in `stats.v1`: `links[].unique_kbps` and `share_pct` are
+  `null`. See `docs/STATISTICS.md`.
 - The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
   emitted yet.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the

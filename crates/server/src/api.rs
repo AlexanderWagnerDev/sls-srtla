@@ -569,7 +569,7 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     let entry = shared.registry.get(stream.id);
     let counters = shared.counters.get(stream.id);
-    let (state, players, uptime, publisher_connected, rates, rtt) = match &entry {
+    let (state, players, uptime, publisher_connected, rates, rtt, srt) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
             let state = e.state();
@@ -589,10 +589,14 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             // libsrt's own RTT estimate, refreshed by the worker with each
             // bitrate window, so it is present whenever a publisher is.
             let rtt = publisher.as_ref().and_then(|p| p.rtt_ms());
-            (state, e.player_count(), uptime, connected, rates, rtt)
+            // libsrt's receive counters, sampled at the same moment.
+            let srt = publisher.as_ref().and_then(|p| p.srt.latest());
+            (state, e.player_count(), uptime, connected, rates, rtt, srt)
         }
-        None => (StreamState::Gone, 0, 0, false, None, None),
+        None => (StreamState::Gone, 0, 0, false, None, None, None),
     };
+    // A sample belongs to the connected publisher only.
+    let srt = srt.filter(|_| publisher_connected);
     let (bitrate, throughput) = rates.unwrap_or((None, None));
     let dropped = counters.as_ref().map_or(0, |c| {
         c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed)
@@ -611,20 +615,20 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         stream_id: stream.id,
         bitrate_kbps: bitrate,
         throughput_kbps: throughput,
-        pkt_loss_total: 0,
-        pkt_loss_rate: None,
+        pkt_loss_total: srt.map_or(0, |s| s.loss_total),
+        pkt_loss_rate: srt.and_then(|s| s.loss_rate_pct),
         pkt_dropped_total: dropped,
-        pkt_retrans_total: 0,
-        pkt_reorder_distance: 0,
+        pkt_retrans_total: srt.map_or(0, |s| s.retrans_total),
+        pkt_reorder_distance: srt.map_or(0, |s| s.reorder_distance),
         rtt_ms: rtt,
         latency_ms: shared.config.ingest.latency_ms,
-        buffer_ms: None,
+        buffer_ms: srt.map(|s| s.buffer_ms),
         uptime_s: uptime,
         players: players as u32,
         state: state.as_str().to_string(),
         publisher_connected,
         links,
-        health: if publisher_connected { Some(1.0) } else { None },
+        health: srt.and_then(|s| s.health()),
     }
 }
 
@@ -1346,7 +1350,7 @@ async fn create_api_key(
     if body.name.trim().is_empty() {
         return Err(Problem::bad_request("name must not be empty"));
     }
-    let key = state
+    let (id, key) = state
         .shared
         .store
         .create_api_key(&body.name, permissions)
@@ -1355,7 +1359,7 @@ async fn create_api_key(
     Ok((
         StatusCode::CREATED,
         Json(CreatedApiKey {
-            id: 0,
+            id,
             name: body.name,
             permissions: permissions.as_str().to_string(),
             key: key.plaintext,
@@ -1649,7 +1653,7 @@ mod tests {
     #[tokio::test]
     async fn a_read_only_key_cannot_create_a_stream() {
         let (app, shared, admin, _dir) = app();
-        let readonly = shared
+        let (_, readonly) = shared
             .store
             .create_api_key("ro", Permissions::Read)
             .unwrap();
@@ -1694,6 +1698,48 @@ mod tests {
             !list.contains("ak_"),
             "the key itself must never be listed: {list}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_api_key_answers_with_the_id_it_is_listed_and_deleted_by() {
+        let (app, _, admin, _dir) = app();
+        let mut req = with_conn(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/api-keys")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json"),
+        );
+        *req.body_mut() = Body::from(r#"{"name":"panel","permissions":"write"}"#);
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        assert!(id > 0, "the response carries the real row id: {body}");
+
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/api-keys")
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (_, list) = call(&app, req).await;
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let listed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == "panel")
+            .unwrap();
+        assert_eq!(listed["id"].as_i64(), Some(id));
+
+        let req = with_conn(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/api-keys/{id}"))
+                .header("authorization", format!("Bearer {admin}")),
+        );
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
     #[tokio::test]

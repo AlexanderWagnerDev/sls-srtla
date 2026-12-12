@@ -101,6 +101,7 @@ fn a_publisher_transition_reaches_a_real_endpoint() {
         rtt_ms: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: server::stats::BitrateWindow::default(),
+        srt: server::stats::SrtReceive::default(),
     });
     registry.set_publisher(&entry, session);
 
@@ -194,6 +195,7 @@ fn an_offline_transition_is_published_too() {
         rtt_ms: std::sync::atomic::AtomicU64::new(0),
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: server::stats::BitrateWindow::default(),
+        srt: server::stats::SrtReceive::default(),
     });
     shared.registry.set_publisher(&entry, session);
     shared.registry.clear_publisher(&entry);

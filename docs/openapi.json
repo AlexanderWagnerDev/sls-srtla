@@ -129,14 +129,14 @@
           },
           "pkt_loss_total": {
             "type": "integer",
-            "description": "Not measured yet; always 0."
+            "description": "Packets libsrt detected as missing since the publisher connected (pktRcvLossTotal). 0 before the first window."
           },
           "pkt_loss_rate": {
             "type": [
               "number",
               "null"
             ],
-            "description": "Not measured yet; always null."
+            "description": "Percent of the packets expected in the last closed window that were missing. Null before the first window or when none were expected."
           },
           "pkt_dropped_total": {
             "type": "integer",
@@ -144,11 +144,11 @@
           },
           "pkt_retrans_total": {
             "type": "integer",
-            "description": "Not measured yet; always 0."
+            "description": "Retransmitted packets received since the publisher connected (pktRcvRetrans). 0 before the first window."
           },
           "pkt_reorder_distance": {
             "type": "integer",
-            "description": "Not measured yet; always 0."
+            "description": "Largest reorder distance libsrt observed (pktReorderDistance). 0 before the first window."
           },
           "rtt_ms": {
             "type": [
@@ -166,7 +166,7 @@
               "integer",
               "null"
             ],
-            "description": "Not measured yet; always null."
+            "description": "msRcvBuf: timespan of acknowledged data in the receive buffer, near latency_ms when healthy. Null before the first window."
           },
           "uptime_s": {
             "type": "integer",
@@ -201,7 +201,7 @@
               "number",
               "null"
             ],
-            "description": "Placeholder: 1.0 while a publisher is connected, null otherwise."
+            "description": "Derived from the last window: up to 0.5 off for loss (full at 20 %) and up to 0.5 for too-late drops (full at 2 %). Null when pkt_loss_rate is null."
           }
         }
       },
