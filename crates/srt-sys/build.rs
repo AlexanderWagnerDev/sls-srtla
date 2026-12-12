@@ -250,6 +250,15 @@ fn link_cxx_runtime() {
         // glibc, musl, android and the BSDs all ship libstdc++ with g++.
         _ => println!("cargo:rustc-link-lib=stdc++"),
     }
+    // 32-bit ARM without the ldrexd instruction (armv6 and older) cannot do
+    // 64-bit atomics inline: g++ lowers libsrt's `std::atomic<int64_t>` to
+    // libatomic calls (`__atomic_load_8`, `__atomic_store_8`) that the final
+    // link must resolve. armv7 links without it, but -latomic is harmless.
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
+    if target_arch == "arm" && target_pointer_width == "32" && target_os == "linux" {
+        println!("cargo:rustc-link-lib=atomic");
+    }
 }
 
 #[cfg(feature = "vendored")]

@@ -89,9 +89,9 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - CI: fmt, clippy, tests on two runners, interop against `irlserver/srtla_send`
   and BELABOX `srtla_send`, protocol conformance, loss resilience, Miri,
   fuzzing, SBOM, REUSE and `cargo-deny`.
-- `abi-matrix` workflow: builds `srt-sys` in an Alpine container for all eight
-  shipped platforms (amd64, arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6,
-  ppc64le) whenever the SRT layer changes.
+- `abi-matrix` workflow: builds and links `sls-srtla` in an Alpine container
+  for all eight shipped platforms (amd64, arm64/v8, riscv64, 386, s390x,
+  arm/v7, arm/v6, ppc64le) whenever the SRT layer or the lockfile changes.
 - `VERSIONING.md`: the version scheme, what counts as a breaking change, and
   the release procedure.
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag, or a manual
@@ -110,6 +110,9 @@ First working implementation, planned as 0.1.0. Pre-release: see
   4-byte aligned) and every other shipped architecture build again. The check is
   compile-time only and needs no runnable target binary, so native, QEMU and
   cross builds validate the same way.
+- `srt-sys`: 32-bit ARM links `libatomic`. On armv6, g++ lowers libsrt's 64-bit
+  atomics to `__atomic_load_8`/`__atomic_store_8`, which the final link did not
+  resolve (the arm/v6 Docker build failed with `undefined reference`).
 
 ### Known gaps
 

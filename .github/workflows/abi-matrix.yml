@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Alexander Wagner
 #
-# The SRT C ABI on every architecture the server ships for. The srt-sys build
+# The server on every architecture it ships for. The srt-sys build
 # script generates C mirror structs from the Rust field list and has the C
-# compiler assert them against the real srt.h; running that per platform
-# catches a layout difference here, not in a downstream Docker build.
+# compiler assert them against the real srt.h; building and linking the full
+# binary per platform catches a layout or link difference here, not downstream.
 #
 # Alpine (see crates/srt-sys/abi/Dockerfile) is used because it publishes a
 # current Rust toolchain and a manifest for all eight platforms.
-name: ABI matrix (8 architectures)
+name: Multi-arch build (8 architectures)
 
 on:
   push:
@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   abi:
-    name: srt-sys ABI (${{ matrix.platform }})
+    name: build (${{ matrix.platform }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

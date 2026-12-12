@@ -8,6 +8,10 @@
 # manifest for all eight platforms (386, arm/v6, arm/v7, arm64/v8, ppc64le,
 # riscv64, s390x, amd64). The ABI check itself executes no target binary: it is
 # a set of C static assertions compiled for the container's ABI.
+#
+# The whole server binary is built, not only srt-sys: linking libsrt is where
+# a target can be missing a runtime helper (libatomic on armv6), and that must
+# fail here, not in a downstream Docker repository.
 FROM alpine:3.25
 
 RUN apk add --no-cache \
@@ -23,4 +27,4 @@ WORKDIR /src
 COPY . .
 
 ENV CARGO_TARGET_DIR=/target
-RUN cargo build --locked -p srt-sys
+RUN cargo build --locked --bin sls-srtla
