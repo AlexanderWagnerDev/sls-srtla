@@ -101,6 +101,10 @@ First working implementation, planned as 0.1.0. Pre-release: see
   Nothing is published to crates.io.
 - `scripts/release-check.py`: checks that a tag matches `Cargo.toml`,
   `Cargo.lock` and `CHANGELOG.md`, and extracts the release notes.
+- `docs/STATISTICS.md`: how `stats.v1`, the SLS and the OpenIRL bodies are
+  built, field by field, with units, sources, `null` rules and the values that
+  are not measured yet. `docs/openapi.json` now describes the real `stats.v1`,
+  link, SLS, OpenIRL, session and server bodies.
 
 ### Fixed
 
@@ -123,6 +127,12 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Known gaps
 
+- Not measured yet in `stats.v1`: `pkt_loss_total`, `pkt_retrans_total` and
+  `pkt_reorder_distance` are always `0`, `pkt_loss_rate` and `buffer_ms` always
+  `null`, `health` is `1.0` while connected, and `links[].unique_kbps` and
+  `share_pct` are `null`. See `docs/STATISTICS.md`.
+- The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
+  emitted yet.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 

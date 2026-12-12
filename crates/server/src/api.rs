@@ -631,8 +631,8 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
 /// Convert one SRTLA link snapshot into the API shape.
 ///
 /// The link id is already a stable hash, never the address. `stale` is set from the
-/// state so a consumer cannot mistake a frozen value for a current one, and the
-/// timing fields are `null` for a stale link because they are no longer current.
+/// state so a consumer cannot mistake a frozen value for a current one; the
+/// receiver already reports the timing fields of a stale link as `None`.
 fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
     let stale = matches!(l.state, srtla::receiver::LinkState::Stale);
     stats::LinkStats {

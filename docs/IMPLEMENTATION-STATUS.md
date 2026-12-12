@@ -31,6 +31,9 @@ projects.
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
+| Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | not implemented | the fields exist; `pkt_loss_total`, `pkt_retrans_total`, `pkt_reorder_distance` are `0`, `pkt_loss_rate`, `buffer_ms` are `null`, `health` is a fixed `1.0`; see [`STATISTICS.md`](STATISTICS.md#not-measured-yet) |
+| Webhook events `srtla.link.up` / `srtla.link.down` | not implemented | accepted in a subscription, never emitted |
+| Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) and `openapi.json` checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
 | SRTLA link metrics | partial | jitter, relative delay, throughput and RTT estimates exist; unique bitrate and share are not populated |

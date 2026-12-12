@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Alexander Wagner
 //! `stats.v1`: honest, versioned statistics.
 //!
-//! Rules from `STATISTICS.md` that the code enforces:
+//! Rules from `docs/STATISTICS.md` that the code enforces:
 //!
 //! 1. Only measured values are reported as measurements. Estimates carry an
 //!    `_est` suffix and the method that produced them.
@@ -29,7 +29,7 @@ pub struct StreamStats {
     pub stream_id: i64,
     /// Payload bitrate over the last window, in kbit/s.
     pub bitrate_kbps: Option<u64>,
-    /// Total received throughput including duplicates, in kbit/s.
+    /// Average payload bitrate since the publisher connected, in kbit/s.
     pub throughput_kbps: Option<u64>,
     pub pkt_loss_total: u64,
     /// Loss rate over the last five seconds, in percent.
@@ -71,7 +71,7 @@ pub struct LinkStats {
     pub jitter_ms: Option<f64>,
     /// Relative one-way delay against the fastest link. Never a RTT.
     pub owd_rel_ms: Option<f64>,
-    /// Round-trip estimate from ACK/ACKACK pairing, if samples exist.
+    /// Round-trip time the sender reported in an extended KEEPALIVE.
     pub rtt_est_ms: Option<f64>,
     pub rtt_est_method: Option<String>,
     /// Data packets per SRTLA ACK; above 10 means the ACK throttle demoted
@@ -79,7 +79,7 @@ pub struct LinkStats {
     pub ack_stride: u32,
 }
 
-/// The SLS-compatible subset that NOALBS reads (`DATABASE-AUTH-API.md` §3.1).
+/// The SLS-compatible subset that NOALBS reads (`docs/STATISTICS.md`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SlsStats {
     pub status: String,

@@ -88,6 +88,14 @@ check "the sls.conf importer exists" test -f crates/server/src/sls_conf.rs
 check "--sls-config is a flag" grep -qF "sls_config" crates/server/src/main.rs
 
 echo
+echo "== every documented stats.v1 field is in the struct"
+# STATISTICS.md tables start each row with the field name in backticks.
+for field in $(sed -n '/^## `stats.v1`/,/^## SLS shape/p' docs/STATISTICS.md \
+                 | grep -oE '^\| `[a-z_]+`' | sed 's/^| `//; s/`$//' | sort -u); do
+  check "stats field $field" grep -qE "pub $field:" crates/server/src/stats.rs
+done
+
+echo
 echo "== the OpenAPI document describes every route"
 for route in $(grep -oE '\.route\("[^"]+"' crates/server/src/api.rs \
                  | sed 's/^\.route("//; s/"$//' | sort -u); do

@@ -100,7 +100,7 @@ and `net.core.wmem_max`. Raise both host limits as above. Verify with
 ### File descriptors
 
 Each publisher, each player and each SRTLA group uses descriptors. With the
-defaults (256 publishers, 1024 players, 4096 groups) the theoretical maximum is
+defaults (256 publishers, 1024 players, 1024 SRTLA groups) the theoretical maximum is
 about 5400. Set the service limit to at least twice your expected load:
 
 ```ini
@@ -120,23 +120,54 @@ sls-srtla  →  http://127.0.0.1:9000/hook  →  relay (TLS)  →  https endpoin
 
 Delivery carries `X-Timestamp` and `X-Signature: sha256=<hex>` over
 `"<timestamp>.<body>"`. Verify the signature and reject a timestamp older than a
-minute; the timestamp is covered by the HMAC precisely so a replay fails.
+minute; the timestamp is covered by the HMAC precisely so a replay fails. The
+timestamp is the time of the event, so a retry carries the original one. The
+body is described in [`API.md`](API.md#webhooks).
 
-Retry schedule: 1, 2, 4, 8 seconds, five attempts. The queue is bounded, and events
+Each attempt has a 10 s timeout. Retry schedule: 2, 4, 8 and 16 seconds after a
+failed attempt, five attempts in all; then the event is given up and counted in
+`srt_webhook_events_failed_total`. The queue is bounded, and events
 are dropped and counted (`srt_webhook_events_dropped_total`) rather than growing
 the process. Delivery is best effort by design: a notification must never block a
 handshake or an API response.
 
 ## Monitoring
-`GET /metrics` exposes:
+`GET /metrics` exposes Prometheus text. The `stream` label is the numeric
+stream id, never a key. Per-stream values for one stream as JSON are in
+[`STATISTICS.md`](STATISTICS.md).
 
-- `srt_server_up`, `srt_server_uptime_seconds`, `srt_server_draining`
-- `srt_streams`, `srt_streams_live`, `srt_streams_configured`, `srt_players`
-- `srt_stream_bytes_received_total{stream}`, `srt_stream_packets_dropped_total{stream}`
-- `srtla_groups`, `srtla_links`
-- `srtla_datagrams_total`, `srtla_bad_length_total`, `srtla_too_large_total`,
-  `srtla_rate_limited_total`, `srtla_unregistered_total`,
-  `srtla_data_forwarded_total`, `srtla_acks_sent_total`, `srtla_keepalives_total`
+| Metric | Type | Meaning |
+|---|---|---|
+| `srt_server_up` | gauge | 1 while the process serves. |
+| `srt_server_uptime_seconds` | counter | Seconds since start. |
+| `srt_server_draining` | gauge | 1 once shutdown has started. |
+| `srt_streams` | gauge | Streams known to the runtime registry. |
+| `srt_streams_live` | gauge | Streams with a connected publisher. |
+| `srt_streams_configured` | gauge | Stream definitions in the database. |
+| `srt_players` | gauge | Connected players, all streams. |
+| `srt_stream_bytes_received_total{stream}` | counter | Payload bytes received per stream since the process started. |
+| `srt_stream_packets_dropped_total{stream}` | counter | Packets dropped per stream because a worker was behind. |
+| `srt_webhook_events_queued_total` | counter | Webhook events queued. |
+| `srt_webhook_events_delivered_total` | counter | Webhook events delivered. |
+| `srt_webhook_events_failed_total` | counter | Webhook events that exhausted their retries. |
+| `srt_webhook_events_dropped_total` | counter | Webhook events dropped because the queue was full. |
+| `srtla_groups` | gauge | SRTLA groups, pending and established. |
+| `srtla_links` | gauge | SRTLA links. |
+| `srtla_links_throttled` | gauge | Links whose ACK rate the throttle reduced. |
+| `srtla_datagrams_total` | counter | Datagrams received on the SRTLA port. |
+| `srtla_bad_length_total` | counter | Malformed datagrams. |
+| `srtla_unregistered_total` | counter | Datagrams from addresses that are not a registered link. |
+| `srtla_rate_limited_total` | counter | Registrations refused by the rate limiter. |
+| `srtla_groups_created_total`, `srtla_groups_removed_total` | counter | Group churn. |
+| `srtla_links_added_total`, `srtla_links_removed_total` | counter | Link churn. |
+| `srtla_data_forwarded_total` | counter | Data packets forwarded to the SRT listener. |
+| `srtla_acks_sent_total` | counter | SRTLA ACKs sent. |
+| `srtla_acks_throttled_total` | counter | ACK batches held back by the link throttle. |
+| `srtla_keepalives_total` | counter | Keepalives echoed. |
+
+The `srt_webhook_*` lines appear only when webhook delivery started, the
+`srtla_*` lines only when SRTLA is enabled. Per-stream lines appear once a
+publisher of that stream has connected.
 
 Suggested alerts:
 
@@ -147,6 +178,8 @@ Suggested alerts:
 | `rate(srtla_unregistered_total[5m]) > 10` | Something is sending to the SRTLA port without registering. Usually a misconfigured sender, sometimes a scan. |
 | `rate(srtla_bad_length_total[5m]) > 0` | A peer disagrees about the protocol, or something is probing. |
 | `srt_stream_packets_dropped_total` rising | A worker is behind; check CPU. |
+| `srt_webhook_events_failed_total` or `_dropped_total` rising | The webhook receiver is down or too slow. |
+| `rate(srtla_links_removed_total[5m])` high while streams stay live | Links flap; check the sender's uplinks. |
 
 `GET /healthz` is for liveness, `GET /readyz` for readiness. Readiness requires
 the database to answer, so a degraded database takes the instance out of rotation
@@ -208,7 +241,8 @@ stderr names the file and the problem. Common causes:
 - `database.path` points at a directory that is not mounted.
 - `database.create_if_missing` is off and the file is absent.
 - Two listeners share an address.
-- A duration is written `10` instead of `"10s"`, or with an unknown unit.
+- A duration has an unknown unit (`"10sec"`); use `ms`, `s`, `m` or `h`. A
+  bare number is read as seconds, so `10` is valid.
 
 ## Backup and restore
 

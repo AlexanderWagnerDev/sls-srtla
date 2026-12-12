@@ -1,0 +1,225 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Statistics
+
+How the stats are built: where each value comes from, its unit, when it is
+`null`, and which values are not measured yet. [`API.md`](API.md) lists the
+routes; this document describes the bodies.
+
+## Where statistics are served
+
+| Route | Auth | Body |
+|---|---|---|
+| `GET /stats?key=<stats_key>` | the stream's stats key | `stats.v1` |
+| `GET /stats?key=<stats_key>&slsstats` | the stream's stats key | [SLS shape](#sls-shape-slsstats) |
+| `GET /stats?key=<stats_key>&openirlstats` | the stream's stats key | [OpenIRL shape](#openirl-shape-openirlstats) |
+| `GET /stats/{publisher}?key=<stats_key>` | as above, and `{publisher}` must be the key's own publisher | as above |
+| `GET /api/v1/stats/{publisher}` | bearer, `read` | `stats.v1` |
+| `GET /api/v1/stats` | bearer, `admin` | array of `stats.v1`, one per active stream |
+| `GET /metrics` | none | Prometheus text, see [`OPERATIONS.md`](OPERATIONS.md#monitoring) |
+
+`{publisher}` is always the stream's publisher key. The format flags only need to
+be present; their value is ignored. With both flags, `slsstats` wins.
+
+Every body is computed when it is requested, from counters the media path
+updates. Nothing is cached between requests, and nothing is stored in the
+database.
+
+## Rules
+
+1. Only measured values are reported as measurements. A value that cannot be
+   determined is `null`, never an invented number.
+2. A link that stopped delivering is marked `stale`; its timing values become
+   `null` instead of repeating the last sample.
+3. The schema is versioned by the `schema` field. `stats.v1` only ever gains
+   fields; a field is never renamed, removed or given another unit.
+
+Two exceptions to rule 1 exist today and are listed under
+[Not measured yet](#not-measured-yet): a few counters are a fixed `0` and
+`health` is a fixed `1.0`.
+
+## `stats.v1`
+
+```json
+{"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
+ "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":0,
+ "pkt_loss_rate":null,"pkt_dropped_total":0,"pkt_retrans_total":0,
+ "pkt_reorder_distance":0,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":null,
+ "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
+ "health":1.0}
+```
+
+| Field | Type | Unit | Meaning and source |
+|---|---|---|---|
+| `schema` | string | | Always `"stats.v1"`. |
+| `publisher` | string | | The stream's publisher key. |
+| `stream_id` | integer | | The stream's database id. |
+| `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` until the first window has closed and while no publisher is connected. `0` when the publisher is connected but no window has closed for three window lengths (at least 3 s), because windows only close when media arrives. |
+| `throughput_kbps` | integer or `null` | kbit/s | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket. |
+| `pkt_loss_total` | integer | packets | Not measured yet, always `0`. |
+| `pkt_loss_rate` | number or `null` | percent | Not measured yet, always `null`. |
+| `pkt_dropped_total` | integer | packets | Packets the server itself dropped because a worker's buffer pool was exhausted (the worker was behind). Counted per stream since the process started, across publisher reconnects. It does not count libsrt's too-late drops or packets dropped for a slow player (those are per player in [`/api/v1/sessions`](API.md#sessions)). |
+| `pkt_retrans_total` | integer | packets | Not measured yet, always `0`. Per-link retransmissions are in `links[].retrans_pkts`. |
+| `pkt_reorder_distance` | integer | packets | Not measured yet, always `0`. |
+| `rtt_ms` | number or `null` | ms | libsrt's smoothed round-trip time (`SRT_TRACEBSTATS.msRTT`) of the publisher's SRT socket, read each time a bitrate window closes. `null` without a publisher and until the first window has closed. See [RTT](#rtt). |
+| `latency_ms` | integer | ms | The configured receiver latency, `ingest.latency_ms`. It is not the value negotiated with this particular sender. |
+| `buffer_ms` | integer or `null` | ms | Not measured yet, always `null`. |
+| `uptime_s` | integer | s | Time since the current publisher connected; `0` without a publisher. |
+| `players` | integer | | Players connected right now. |
+| `state` | string | | `reserved` (a publisher passed authentication and is connecting), `live` (a publisher is sending), `draining` (the publisher left, players are kept for `server.publisher_exit_delay` so a reconnect is seamless), `gone` (nothing is connected). |
+| `publisher_connected` | boolean | | `true` only when `state` is `live` and a publisher session exists. The SLS and OpenIRL shapes use it to decide between the online and the offline body. |
+| `links` | array | | One entry per SRTLA link, see [below](#links). The field is **absent** (not `null`) for a plain SRT publisher and while the stream has no SRTLA group. |
+| `health` | number or `null` | 0.0 to 1.0 | Placeholder: `1.0` while a publisher is connected, `null` otherwise. It is not derived from loss or buffer yet. |
+
+### `links[]`
+
+One entry per link of the SRTLA group the stream is bound to. The SRTLA thread
+refreshes the snapshot on every pass of its loop; the API reads the latest one.
+
+```json
+{"link_id":"0a1b2c3d","state":"active","stale":false,"age_ms":12,
+ "uptime_s":60,"throughput_kbps":1000,"unique_kbps":null,"share_pct":null,
+ "dup_pkts":0,"retrans_pkts":3,"jitter_ms":0.4,"owd_rel_ms":0.0,
+ "rtt_est_ms":42.0,"rtt_est_method":"keepalive","ack_stride":10}
+```
+
+| Field | Type | Unit | Meaning and source |
+|---|---|---|---|
+| `link_id` | string | | 8 hex characters, a stable hash of the link's address. The address itself is never exposed. |
+| `state` | string | | `active`, or `stale` when no datagram arrived for half of `srtla.receiver.link_timeout` (5 s by default). A link silent for the full `link_timeout` is removed. |
+| `stale` | boolean | | `true` when `state` is `stale`. |
+| `age_ms` | integer | ms | Time since the last datagram on this link. |
+| `uptime_s` | integer | s | Time since the link joined the group. |
+| `throughput_kbps` | integer or `null` | kbit/s | SRT data rate of this link over its last completed window of at least one second, duplicates included. Only updates when data arrives. `null` while stale. |
+| `unique_kbps` | `null` | kbit/s | Not populated yet. |
+| `share_pct` | `null` | percent | Not populated yet. |
+| `dup_pkts` | integer | packets | SRT data packets whose 31-bit sequence number was already seen among the last 1024 on this link. |
+| `retrans_pkts` | integer | packets | Packets the sender marked as retransmissions. |
+| `jitter_ms` | number or `null` | ms | Inter-arrival jitter of SRT data packets (RFC 3550 EWMA, gain 1/16). It measures arrival-spacing variation, not network delay. `null` while stale. |
+| `owd_rel_ms` | number or `null` | ms | One-way delay relative to the fastest link of the group, from the timestamp in the sender's KEEPALIVE. It is not an absolute delay. `null` while stale or without a timestamped KEEPALIVE. |
+| `rtt_est_ms` | number or `null` | ms | The RTT **the sender reported** in an extended KEEPALIVE. The receiver cannot measure a per-link RTT itself. `null` while stale or when the sender sends only plain KEEPALIVEs. |
+| `rtt_est_method` | string or `null` | | `"keepalive"` when `rtt_est_ms` is set, otherwise `null`. |
+| `ack_stride` | integer | packets | Data packets per SRTLA ACK. `10` normally; above 10 means the ACK throttle demoted the link (see [`SRTLA.md`](SRTLA.md#ack-throttle)). |
+
+Per-link packet loss is not reported: the sender spreads packets over the links
+however it likes, so a gap on one link is not a loss.
+
+### RTT
+
+`rtt_ms` comes from libsrt on the server's receiving socket, which times the SRT
+ACK/ACKACK exchange with the sender.
+
+- **Plain SRT:** the round trip between sender and server.
+- **SRTLA:** the publisher socket sits on the loopback listener behind the SRTLA
+  receiver, but the SRT ACKs it sends are fanned out to every link and the
+  sender's ACKACK comes back over one of them. The value therefore covers the
+  mobile path, roughly the round trip of the fastest link, not only loopback.
+
+`links[].rtt_est_ms` is a different value: what the sender itself reports per
+link.
+
+## SLS shape (`&slsstats`)
+
+The classic SLS body, the one NOALBS' `SrtLiveServer` adapter reads. The publisher
+entry is keyed by the publisher key.
+
+```json
+{"status":"ok","publishers":{"live_hsgif789":{
+  "bitrate":1699,"pktRcvLoss":0,"pktRcvDrop":0,"bytesRcvLoss":0,
+  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":0,
+  "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
+  "status":"ok"}}}
+```
+
+| SLS field | From `stats.v1` | When unknown |
+|---|---|---|
+| `bitrate` | `bitrate_kbps` | `0` |
+| `pktRcvLoss` | `pkt_loss_total` (currently always `0`) | |
+| `pktRcvDrop` | `pkt_dropped_total` | |
+| `bytesRcvLoss` | always `0` | |
+| `bytesRcvDrop` | always `0` | |
+| `mbpsRecvRate` | `bitrate_kbps` / 1000 | `null` |
+| `rtt` | `rtt_ms` | `null` |
+| `msRcvBuf` | `buffer_ms` (currently always `null`) | `0` |
+| `mbpsBandwidth` | `throughput_kbps` / 1000 | `null` |
+| `throughput` | `throughput_kbps` | `0` |
+| `uptime` | `uptime_s` | |
+| `latency` | `latency_ms` | |
+| `status` | always `"ok"` | |
+
+When `publisher_connected` is `false`:
+
+```json
+{"status":"ok","message":"Publisher is currently not streaming","publishers":{}}
+```
+
+NOALBS' `SrtLiveServer` adapter needs `rtt` to be a number. It is `null` in the
+first bitrate window after a publisher connects (5 s by default), so the adapter
+can treat a freshly connected stream as offline for that long.
+
+With `api.require_stats_key = false`, `/stats` answers with this shape for every
+stream at once, merged into one `publishers` object, whatever flag is given.
+
+## OpenIRL shape (`&openirlstats`)
+
+OpenIRL's default body, the one NOALBS' `OpenIRL` adapter reads.
+
+```json
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":0,
+ "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
+ "peers":[{"connection_id":"0a1b2c3d","bitrate":1000,"throughput":1000,
+ "jitter":0.4,"uptime":60}]}}
+```
+
+| OpenIRL field | From `stats.v1` | When unknown |
+|---|---|---|
+| `dropped_pkts` | `pkt_dropped_total` | |
+| `rtt` | `rtt_ms` | field omitted |
+| `buffer` | `buffer_ms` (currently always `null`) | `0` |
+| `bitrate` | `bitrate_kbps` | `0` |
+| `throughput` | `throughput_kbps` | `0` |
+| `uptime` | `uptime_s` | |
+| `latency` | `latency_ms`, capped at 65535 | |
+| `peers[].connection_id` | `links[].link_id` | |
+| `peers[].bitrate` | `links[].unique_kbps`, else `links[].throughput_kbps` (today always the latter) | `0` |
+| `peers[].throughput` | `links[].throughput_kbps` | `0` |
+| `peers[].jitter` | `links[].jitter_ms` | `0` |
+| `peers[].uptime` | `links[].uptime_s` | |
+
+`peers` is omitted for a plain SRT publisher. When `publisher_connected` is
+`false` the `publisher` object is absent, which is how the adapter detects
+offline:
+
+```json
+{"status":"ok","message":"Publisher is currently not streaming"}
+```
+
+## Errors on `/stats`
+
+A missing key, a wrong key, an unknown stream and, on `/stats/{publisher}`, a
+key that belongs to another publisher all answer the same:
+
+```
+HTTP/1.1 404 Not Found
+{"status":"error"}
+```
+
+A 401 would confirm that a publisher exists, so the route never sends one. Ten
+failed stats keys from one address within a minute block that address for a
+minute; while blocked, it gets the same 404 even with the right key. Over
+`api.rate_limit_stats` (120 requests per minute per IP by default) the answer
+is 429 with `Retry-After: 1`.
+
+## Not measured yet
+
+These fields exist in the schema so clients can be written against it, but the
+server does not fill them yet:
+
+| Field | Value today |
+|---|---|
+| `pkt_loss_total`, `pkt_retrans_total`, `pkt_reorder_distance` | always `0` |
+| `pkt_loss_rate`, `buffer_ms` | always `null` |
+| `health` | `1.0` while connected, `null` otherwise |
+| `links[].unique_kbps`, `links[].share_pct` | always `null` |
+
+Do not alert or switch scenes on these values. A client should treat them as
+unknown until a release notes them as measured in [`CHANGELOG.md`](../CHANGELOG.md).

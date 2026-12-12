@@ -79,40 +79,487 @@
       },
       "Stats": {
         "type": "object",
-        "required": ["schema", "publisher_key", "state", "players"],
+        "description": "`stats.v1`. Field meanings and sources: docs/STATISTICS.md.",
+        "required": [
+          "schema",
+          "publisher",
+          "stream_id",
+          "bitrate_kbps",
+          "throughput_kbps",
+          "pkt_loss_total",
+          "pkt_loss_rate",
+          "pkt_dropped_total",
+          "pkt_retrans_total",
+          "pkt_reorder_distance",
+          "rtt_ms",
+          "latency_ms",
+          "buffer_ms",
+          "uptime_s",
+          "players",
+          "state",
+          "publisher_connected",
+          "health"
+        ],
         "properties": {
-          "schema": { "type": "string", "const": "stats.v1" },
-          "publisher_key": { "type": "string" },
-          "state": { "type": "string" },
-          "players": { "type": "integer" },
-          "uptime_s": { "type": "integer" },
+          "schema": {
+            "type": "string",
+            "const": "stats.v1"
+          },
+          "publisher": {
+            "type": "string",
+            "description": "The stream's publisher key."
+          },
+          "stream_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bitrate_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Payload kbit/s of the last closed bitrate window (`limits.bitrate_window`). Null before the first window; 0 when no window closed for three window lengths."
+          },
+          "throughput_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Average payload kbit/s since the current publisher connected. Null in its first second."
+          },
+          "pkt_loss_total": {
+            "type": "integer",
+            "description": "Not measured yet; always 0."
+          },
+          "pkt_loss_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Not measured yet; always null."
+          },
+          "pkt_dropped_total": {
+            "type": "integer",
+            "description": "Packets the server dropped because a worker was behind, per stream since process start."
+          },
+          "pkt_retrans_total": {
+            "type": "integer",
+            "description": "Not measured yet; always 0."
+          },
+          "pkt_reorder_distance": {
+            "type": "integer",
+            "description": "Not measured yet; always 0."
+          },
+          "rtt_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "libsrt msRTT of the publisher socket, refreshed with each bitrate window. Null until the first window closed."
+          },
+          "latency_ms": {
+            "type": "integer",
+            "description": "The configured `ingest.latency_ms`."
+          },
+          "buffer_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Not measured yet; always null."
+          },
+          "uptime_s": {
+            "type": "integer",
+            "description": "Seconds since the current publisher connected; 0 without one."
+          },
+          "players": {
+            "type": "integer",
+            "description": "Players connected now."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "reserved",
+              "live",
+              "draining",
+              "gone"
+            ]
+          },
+          "publisher_connected": {
+            "type": "boolean",
+            "description": "True when `state` is `live` and a publisher session exists."
+          },
           "links": {
-            "type": ["array", "null"],
-            "description": "Per-link SRTLA statistics; `null` for a plain SRT publisher.",
+            "type": "array",
+            "description": "Per-link SRTLA statistics. Absent for a plain SRT publisher.",
             "items": {
-              "type": "object",
-              "properties": {
-                "address": { "type": "string" },
-                "rtt_ms": { "type": ["number", "null"] },
-                "jitter_ms": { "type": ["number", "null"] },
-                "owd_rel_ms": { "type": ["number", "null"] },
-                "bandwidth_kbps": { "type": ["number", "null"] },
-                "packets_received": { "type": "integer" },
-                "reordered": { "type": "integer" },
-                "ack_stride": { "type": "integer", "description": "Data packets per SRTLA ACK; above 10 means the ACK throttle demoted the link." },
-                "stale": { "type": "boolean" }
-              }
+              "$ref": "#/components/schemas/LinkStats"
             }
+          },
+          "health": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Placeholder: 1.0 while a publisher is connected, null otherwise."
+          }
+        }
+      },
+      "LinkStats": {
+        "type": "object",
+        "required": [
+          "link_id",
+          "state",
+          "stale",
+          "age_ms",
+          "uptime_s",
+          "dup_pkts",
+          "retrans_pkts",
+          "ack_stride"
+        ],
+        "properties": {
+          "link_id": {
+            "type": "string",
+            "description": "8 hex characters, a stable hash of the link address. The address is never exposed."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "stale"
+            ],
+            "description": "`stale` after half of `srtla.receiver.link_timeout` without a datagram."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "True when `state` is `stale`."
+          },
+          "age_ms": {
+            "type": "integer",
+            "description": "Milliseconds since the last datagram on this link."
+          },
+          "uptime_s": {
+            "type": "integer",
+            "description": "Seconds since the link joined the group."
+          },
+          "throughput_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "SRT data rate of this link over its last completed window of at least 1 s, duplicates included. Null while stale."
+          },
+          "unique_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Not populated yet; always null."
+          },
+          "share_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Not populated yet; always null."
+          },
+          "dup_pkts": {
+            "type": "integer",
+            "description": "Repeated SRT sequence numbers within the last 1024 on this link."
+          },
+          "retrans_pkts": {
+            "type": "integer",
+            "description": "Packets the sender marked as retransmissions."
+          },
+          "jitter_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "RFC 3550 inter-arrival jitter. Null while stale."
+          },
+          "owd_rel_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "One-way delay relative to the fastest link, from the sender's KEEPALIVE timestamp. Null while stale."
+          },
+          "rtt_est_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "RTT the sender reported in an extended KEEPALIVE. Null while stale or not reported."
+          },
+          "rtt_est_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "keepalive",
+              null
+            ],
+            "description": "`keepalive` when `rtt_est_ms` is set."
+          },
+          "ack_stride": {
+            "type": "integer",
+            "description": "Data packets per SRTLA ACK; above 10 means the ACK throttle demoted the link."
           }
         }
       },
       "SlsStats": {
         "type": "object",
-        "required": ["status", "publishers"],
+        "required": [
+          "status",
+          "publishers"
+        ],
+        "description": "The classic SLS shape (`&slsstats`). Offline: `publishers` is empty and `message` is set.",
         "properties": {
-          "status": { "type": "string", "const": "ok" },
-          "message": { "type": "string" },
-          "publishers": { "type": "object", "additionalProperties": { "type": "object" } }
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "message": {
+            "type": "string"
+          },
+          "publishers": {
+            "type": "object",
+            "description": "Keyed by publisher key.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SlsPublisher"
+            }
+          }
+        }
+      },
+      "SlsPublisher": {
+        "type": "object",
+        "properties": {
+          "bitrate": {
+            "type": "integer",
+            "description": "kbit/s, `bitrate_kbps` or 0."
+          },
+          "pktRcvLoss": {
+            "type": "integer",
+            "description": "`pkt_loss_total`."
+          },
+          "pktRcvDrop": {
+            "type": "integer",
+            "description": "`pkt_dropped_total`."
+          },
+          "bytesRcvLoss": {
+            "type": "integer",
+            "description": "Always 0."
+          },
+          "bytesRcvDrop": {
+            "type": "integer",
+            "description": "Always 0."
+          },
+          "mbpsRecvRate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "`bitrate_kbps` / 1000."
+          },
+          "rtt": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "`rtt_ms`."
+          },
+          "msRcvBuf": {
+            "type": "integer",
+            "description": "`buffer_ms` or 0."
+          },
+          "mbpsBandwidth": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "`throughput_kbps` / 1000."
+          },
+          "throughput": {
+            "type": "integer",
+            "description": "`throughput_kbps` or 0."
+          },
+          "uptime": {
+            "type": "integer",
+            "description": "`uptime_s`."
+          },
+          "latency": {
+            "type": "integer",
+            "description": "`latency_ms`."
+          },
+          "status": {
+            "type": "string",
+            "const": "ok"
+          }
+        }
+      },
+      "OpenIrlStats": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "description": "OpenIRL's default shape (`&openirlstats`). Offline: `publisher` is absent and `message` is set.",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "message": {
+            "type": "string"
+          },
+          "publisher": {
+            "type": "object",
+            "properties": {
+              "dropped_pkts": {
+                "type": "integer",
+                "description": "`pkt_dropped_total`."
+              },
+              "rtt": {
+                "type": "number",
+                "description": "`rtt_ms`; omitted when unknown."
+              },
+              "buffer": {
+                "type": "integer",
+                "description": "`buffer_ms` or 0."
+              },
+              "bitrate": {
+                "type": "integer",
+                "description": "`bitrate_kbps` or 0."
+              },
+              "throughput": {
+                "type": "integer",
+                "description": "`throughput_kbps` or 0."
+              },
+              "uptime": {
+                "type": "integer",
+                "description": "`uptime_s`."
+              },
+              "latency": {
+                "type": "integer",
+                "description": "`latency_ms`, capped at 65535."
+              },
+              "peers": {
+                "type": "array",
+                "description": "One per SRTLA link; omitted for plain SRT.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "connection_id": {
+                      "type": "string",
+                      "description": "`links[].link_id`."
+                    },
+                    "bitrate": {
+                      "type": "integer",
+                      "description": "`unique_kbps`, else `throughput_kbps`, else 0."
+                    },
+                    "throughput": {
+                      "type": "integer",
+                      "description": "`throughput_kbps` or 0."
+                    },
+                    "jitter": {
+                      "type": "number",
+                      "description": "`jitter_ms` or 0."
+                    },
+                    "uptime": {
+                      "type": "integer",
+                      "description": "`uptime_s`."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": [
+          "stream_id",
+          "publisher_key",
+          "state",
+          "publisher",
+          "players"
+        ],
+        "properties": {
+          "stream_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "publisher_key": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "reserved",
+              "live",
+              "draining",
+              "gone"
+            ]
+          },
+          "publisher": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "stream_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "publisher_key": {
+                "type": "string"
+              },
+              "peer_ip": {
+                "type": "string"
+              },
+              "uptime_s": {
+                "type": "integer"
+              },
+              "worker": {
+                "type": "integer"
+              },
+              "bytes_received": {
+                "type": "integer"
+              }
+            }
+          },
+          "players": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "stream_id": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "player_key": {
+                  "type": "string"
+                },
+                "peer_ip": {
+                  "type": "string"
+                },
+                "uptime_s": {
+                  "type": "integer"
+                },
+                "latency_ms": {
+                  "type": "integer"
+                },
+                "bytes_sent": {
+                  "type": "integer"
+                },
+                "packets_dropped": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
         }
       },
       "ApiKeyView": {
@@ -136,7 +583,82 @@
           "active": { "type": "boolean" }
         }
       },
-      "ServerInfo": { "type": "object", "additionalProperties": true }
+      "ServerInfo": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "libsrt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": "string",
+            "const": "stats.v1"
+          },
+          "uptime_s": {
+            "type": "integer"
+          },
+          "draining": {
+            "type": "boolean"
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "max_streams": {
+                "type": "integer"
+              },
+              "max_players_per_stream": {
+                "type": "integer"
+              },
+              "max_players_total": {
+                "type": "integer"
+              },
+              "max_bitrate_kbps": {
+                "type": "integer"
+              }
+            }
+          },
+          "srt": {
+            "type": "object",
+            "properties": {
+              "ingest": {
+                "type": "string"
+              },
+              "egress": {
+                "type": "string"
+              },
+              "latency_ms": {
+                "type": "integer"
+              }
+            }
+          },
+          "srtla": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Null when SRTLA is disabled.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "groups": {
+                "type": "integer"
+              },
+              "links": {
+                "type": "integer"
+              },
+              "listen": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
     },
     "responses": {
       "Problem": {
@@ -176,9 +698,9 @@
         "responses": {
           "200": {
             "description": "stats.v1 by default; the SLS classic shape with slsstats; the OpenIRL shape with openirlstats.",
-            "content": { "application/json": { "schema": { "oneOf": [ { "$ref": "#/components/schemas/Stats" }, { "$ref": "#/components/schemas/SlsStats" } ] } } }
+            "content": { "application/json": { "schema": { "oneOf": [ { "$ref": "#/components/schemas/Stats" }, { "$ref": "#/components/schemas/SlsStats" }, { "$ref": "#/components/schemas/OpenIrlStats" } ] } } }
           },
-          "404": { "description": "Unknown key. 404, never 401: a 401 would confirm a publisher." }
+          "404": { "description": "Missing, wrong or blocked key. Body `{\"status\":\"error\"}`. 404, never 401: a 401 would confirm a publisher." }
         }
       }
     },
@@ -297,7 +819,7 @@
       "get": {
         "summary": "Connected publishers and players.",
         "security": [{ "bearer": [] }],
-        "responses": { "200": { "description": "Sessions." }, "401": { "$ref": "#/components/responses/Problem" } }
+        "responses": { "200": { "description": "Sessions.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } } } } }, "401": { "$ref": "#/components/responses/Problem" } }
       }
     },
     "/api/v1/sessions/{id}": {
@@ -305,15 +827,15 @@
         "summary": "One session.",
         "security": [{ "bearer": [] }],
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
-        "responses": { "200": { "description": "Session." }, "404": { "$ref": "#/components/responses/Problem" } }
+        "responses": { "200": { "description": "Session.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } } }, "404": { "$ref": "#/components/responses/Problem" } }
       }
     },
     "/api/v1/sessions/{id}/kick": {
       "post": {
-        "summary": "Disconnect a publisher.",
+        "summary": "Disconnect the publisher and every player of the stream.",
         "security": [{ "bearer": [] }],
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
-        "responses": { "200": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
+        "responses": { "204": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
       }
     },
     "/api/v1/sessions/{id}/players/{player}/kick": {
@@ -324,7 +846,7 @@
           { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } },
           { "name": "player", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
+        "responses": { "204": { "description": "Kicked." }, "404": { "$ref": "#/components/responses/Problem" } }
       }
     },
     "/api/v1/stats": {
