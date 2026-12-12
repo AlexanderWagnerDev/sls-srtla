@@ -88,14 +88,6 @@ check "the sls.conf importer exists" test -f crates/server/src/sls_conf.rs
 check "--sls-config is a flag" grep -qF "sls_config" crates/server/src/main.rs
 
 echo
-echo "== the OpenAPI document describes every route"
-for route in $(grep -oE '\.route\("[^"]+"' crates/server/src/api.rs \
-                 | sed 's/^\.route("//; s/"$//' | sort -u); do
-  # The document uses the same `{name}` placeholder syntax as axum.
-  check "openapi $route" grep -qF "\"$route\":" docs/openapi.json
-done
-
-echo
 if [ "$fail" -ne 0 ]; then
   echo "docs-check: $fail claim(s) do not match the code"
   exit 1

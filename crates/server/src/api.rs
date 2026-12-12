@@ -176,7 +176,6 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/v1/api-keys/{id}", delete(delete_api_key))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/v1/webhooks/{id}", delete(delete_webhook))
-        .route("/api/v1/openapi.json", get(openapi))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit,
@@ -1238,22 +1237,6 @@ fn all_publishers_sls(shared: &Shared) -> stats::SlsStats {
         merged.message = Some("Publisher is currently not streaming".into());
     }
     merged
-}
-
-/// `GET /api/v1/openapi.json`: the API contract.
-///
-/// The document lives in `docs/openapi.json` and is embedded, so a release cannot
-/// serve a spec that differs from the one in the repository. `docs-check.sh` fails
-/// when the router has a route the document does not describe, which is the drift
-/// this endpoint would otherwise invite.
-async fn openapi() -> Response {
-    const SPEC: &str = include_str!("../../../docs/openapi.json");
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        SPEC,
-    )
-        .into_response()
 }
 
 async fn all_stats(

@@ -24,8 +24,7 @@ real hardware; see
   loopback-only internal SRT listener that only accepts known groups.
 - **HTTP API** on `0.0.0.0:8080`: `/api/v1` for streams, sessions, keys,
   webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
-  SLS/OpenIRL shapes on request; `/healthz`, `/readyz`, `/metrics`, and an
-  OpenAPI document.
+  SLS/OpenIRL shapes on request; `/healthz`, `/readyz` and `/metrics`.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
 
