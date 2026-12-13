@@ -36,7 +36,7 @@ in `docs/IMPLEMENTATION-STATUS.md` before proposing new functionality.
    // SPDX-FileCopyrightText: 2026 Alexander Wagner
    ```
 6. Test what you build. A new branch, loop or parser needs a test whose name
-   states the rule (`reg_07_accepted_reg2_gets_reg3`).
+   states the rule (`reg_07_reg2_with_known_id_adds_link_and_answers_reg3`).
 7. Ask when the specification does not cover a situation. Do not guess.
 8. Update `docs/IMPLEMENTATION-STATUS.md` in the same pull request.
 

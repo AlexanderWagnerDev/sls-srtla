@@ -138,6 +138,10 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - `srt-sys`: 32-bit ARM links `libatomic`. On armv6, g++ lowers libsrt's 64-bit
   atomics to `__atomic_load_8`/`__atomic_store_8`, which the final link did not
   resolve (the arm/v6 Docker build failed with `undefined reference`).
+- `docs`: stale references removed: `SRTLA.md` listed test files that no longer
+  exist (now the real test layout and counts), `ARCHITECTURE.md` linked a
+  planning directory that is not in the repository, and `REUSE.toml` still
+  called the vendored libsrt a submodule.
 
 ### Known gaps
 

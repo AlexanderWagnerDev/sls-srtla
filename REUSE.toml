@@ -38,10 +38,10 @@ precedence = "override"
 SPDX-FileCopyrightText = "Haivision Systems Inc. and contributors"
 SPDX-License-Identifier = "MPL-2.0"
 
-# Vendored Haivision SRT is a git submodule; its own REUSE data governs it.
+# Vendored Haivision SRT is a plain tree; its own REUSE data governs it.
 [[annotations]]
 path = ["third_party/srt/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "Haivision Systems Inc. and contributors"
 SPDX-License-Identifier = "MPL-2.0"
-SPDX-FileComment = "Unmodified submodule; see third_party/srt/LICENSE"
+SPDX-FileComment = "Unmodified vendored tree; see third_party/srt/LICENSE"

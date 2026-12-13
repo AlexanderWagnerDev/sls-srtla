@@ -1,8 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Architecture
 
-The binding plan lives in [`planning/`](planning/README.md); this document describes
-what the code actually does. Where they differ, the difference is named.
+This document describes what the code actually does.
 
 ## 1. Process model
 
@@ -24,7 +23,7 @@ One process, one binary. Two planes with no shared runtime:
 
 Why not async on the media path: libsrt already runs its own threads and its own
 epoll. Adding Tokio there buys wakers and cross-thread wakeups on the hot path and
-nothing else (`ADR-0005`).
+nothing else.
 
 ## 2. Modules
 

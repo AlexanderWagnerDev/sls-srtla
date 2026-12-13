@@ -1,11 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # SRTLA: what this receiver implements
 
-The protocol specification is
-[`architecture/SRTLA-PROTOCOL-SPEC.md`](architecture/SRTLA-PROTOCOL-SPEC.md); the
-source ranking is [`architecture/SRTLA-SOURCES.md`](architecture/SRTLA-SOURCES.md).
-This page describes the implementation: which rules are enforced, where, and what
-is measured.
+This page describes the protocol as implemented: which rules are enforced,
+where, and what is measured. The wire format below is the reference.
 
 ## Wire format
 
@@ -151,11 +148,10 @@ Relative one-way delay is not an absolute end-to-end delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/tests/receiver_rules.rs` | 37 behavioural rules, one per spec clause |
-| `crates/srtla/tests/properties.rs` | 12 properties: no panic on random input, no reply longer than its request |
-| `crates/srtla/tests/driver_e2e.rs` | 3 tests over real UDP sockets |
+| `crates/srtla/src` (97 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
-| `crates/server/tests/srtla_e2e.rs` | 2 tests: a two-link sender through the server, and a local process refused |
+| `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |
 
 The interop test against `irlserver/srtla_send` runs in CI
 (`scripts/interop-srtla-send.sh`), and BELABOX `srtla_send` runs through the

@@ -102,7 +102,7 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 |---|---|---|
 | ERR-01 | No answer to anything from an unknown address | `reg_01_packets_from_unknown_addresses_are_ignored` |
 | ERR-02 | Datagram < 16 bytes is dropped | `reg_02_short_datagrams_are_dropped`, `reg_data_02_short_srt_data_is_not_forwarded` |
-| FMT-01 | REG1 of another length creates no group | `reg_fmt_01_reg1_wrong_length_creates_no_group`, `reg_fmt_01_reg1_roundtrip`, `reg_fmt_01_reg1_wrong_length_is_rejected` |
+| FMT-01 | REG1 of another length creates no group | `reg_fmt_01_reg1_with_wrong_length_creates_no_group`, `reg_fmt_01_reg1_roundtrip`, `reg_fmt_01_reg1_wrong_length_is_rejected` |
 | FMT-02/08 | REG2 of another length: no link, no REG3 | `reg_fmt_02_reg2_with_wrong_length_is_ignored`, `reg_fmt_02_reg2_roundtrip`, `reg_fmt_02_reg2_wrong_length_is_rejected` |
 | FMT-03 | KEEPALIVE echoed, never normalised | `reg_fmt_03_keepalive_forms_roundtrip`, `reg_fmt_03_keepalive_wrong_length_is_rejected`, `reg_ka_03_keepalive_echo_is_byte_identical` |
 | FMT-04 | A receiver never sends REG_NAK | `reg_fmt_04_reg_nak_is_never_sent`, `reg_fmt_04_reg_nak_is_recognised` |
@@ -110,7 +110,7 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | FMT-06 | ACK is exactly `4 + 4·N`, N = 1..10 | `reg_fmt_06_ack_length_is_4_plus_4n`, `reg_fmt_06_ack_with_misaligned_length_is_rejected`, `reg_fmt_06_ack_with_zero_or_eleven_sequences_is_rejected` |
 | FMT-07 | KEEPALIVE timestamp never changes behaviour | `reg_fmt_07_keepalive_timestamp_does_not_change_behaviour`, `reg_fmt_07_keepalive_timestamp_is_opaque` |
 | EXT-01 | Extended stats only after length/magic/version | `reg_ext_01_stats_require_magic_and_version` |
-| REG-05 | Unknown receiver ID gets REG_NGP | `reg_05_reg2_before_reg1_gets_reg_ngp`, `reg_05_unknown_id_from_registered_address_gets_no_answer` |
+| REG-05 | Unknown receiver ID gets REG_NGP | `reg_05_reg2_before_reg1_gets_reg_ngp`, `reg_05_unknown_id_from_registered_address_gets_reg_ngp` |
 | REG-07 | Known ID from unknown address: add link, REG3 | `reg_07_reg2_with_known_id_adds_link_and_answers_reg3` |
 | REG-08 | Already in group: REG3 again, no duplicate | `reg_08_repeated_reg2_answers_reg3_without_duplicate_link` |
 | REG-09 | REG1 from registered address gets REG_ERR | `reg_09_reg1_from_registered_address_gets_reg_err` |
