@@ -169,11 +169,12 @@ for kind in sls openirl; do
     url="http://127.0.0.1:$PORT_API/stats?key=$STATS&openirlstats"
   fi
   mkdir -p "$WORK/$kind"
-  python3 - "$WORK/config.template.json" "$WORK/$kind/config.json" "$kind" "$url" "$PUBLISHER" "$PORT_MOCK" <<'PY'
+  python3 - "$WORK/config.template.json" "$WORK/$kind/config.json" "$kind" "$url" live "$PORT_MOCK" <<'PY'
 import json, sys
 src, dst, kind, url, publisher, mock = sys.argv[1:7]
 cfg = json.load(open(src))
 if kind == "sls":
+    # The SLS body is keyed under the fixed publisher name "live".
     server = {"type": "SrtLiveServer", "statsUrl": url, "publisher": publisher}
     name = "SLS (slsstats)"
 else:

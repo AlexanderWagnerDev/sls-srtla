@@ -172,7 +172,8 @@ else:
     assert default.get("links") is None, "a plain SRT publisher has no links"
 
 # SLS: the SrtLiveServer adapter deserializes every field as a plain number.
-p = sls["publishers"]["live_noalbs_test"]
+# The body is keyed under the fixed publisher name "live", not the stream key.
+p = sls["publishers"]["live"]
 for field in ("bitrate", "pktRcvLoss", "pktRcvDrop", "bytesRcvLoss", "bytesRcvDrop", "msRcvBuf", "uptime"):
     num(p[field], f"sls.{field}")
 for field in ("mbpsBandwidth", "mbpsRecvRate", "rtt"):

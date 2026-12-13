@@ -94,10 +94,9 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - `VERSIONING.md`: the version scheme, what counts as a breaking change, and
   the release procedure.
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag, or a manual
-  run that creates the tag, verifies the tree, builds `sls-srtla` for Linux
-  x86_64 and aarch64, and publishes a GitHub Release with binary and source
-  tarballs, SHA-256 checksums, an SBOM and the CHANGELOG section as notes.
-  Nothing is published to crates.io.
+  run that creates the tag, verifies the tree and publishes a GitHub Release
+  with the source tarball, SHA-256 checksums, an SBOM and the CHANGELOG section
+  as notes. No binaries or container images; nothing is published to crates.io.
 - `scripts/release-check.py`: checks that a tag matches `Cargo.toml`,
   `Cargo.lock` and `CHANGELOG.md`, and extracts the release notes.
 - `docs/STATISTICS.md`: how `stats.v1`, the SLS and the OpenIRL bodies are
@@ -112,8 +111,17 @@ First working implementation, planned as 0.1.0. Pre-release: see
   API routes.
 - `api`: `require_stats_key` was removed. `/stats` always requires the
   per-stream stats key; the unauthenticated aggregate mode is gone.
+- Release workflow: a release no longer builds or publishes Linux binaries,
+  and there are no container images. A GitHub Release carries the source
+  tarball, the SBOM, SHA-256 checksums and the CHANGELOG section; operators
+  build `sls-srtla` from source.
 
 ### Fixed
+
+- CI: the NOALBS checks (`noalbs-stats`, `noalbs-live`) read the SLS body under
+  the publisher name `live`. After the switch to `live` they still used the
+  stream's publisher key, so the stats check failed and NOALBS read the stream
+  as offline.
 
 - `stats`: `pkt_loss_total`, `pkt_loss_rate`, `pkt_retrans_total`,
   `pkt_reorder_distance` and `buffer_ms` were fixed placeholders (`0` or

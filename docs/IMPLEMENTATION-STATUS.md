@@ -155,16 +155,17 @@ projects.
   manual run that creates it): tag, `Cargo.toml`, `Cargo.lock` and
   `CHANGELOG.md` are checked by `scripts/release-check.py` (self-test in the CI
   `docs` job), then fmt, clippy, tests, the live smoke test and the license
-  gate run on the tagged commit; Linux x86_64 and aarch64 binaries, the source
-  archive, an SBOM and checksums go into a draft that is published only when
-  every asset is there. Not yet run end to end: no version has been tagged.
+  gate run on the tagged commit; the source archive, an SBOM and checksums go
+  into a draft that is published only when every file is there. No binaries
+  or container images are built. Not yet run end to end: no version has been
+  tagged.
 
 ## Open work
 
 | ID | Priority | Item | Acceptance evidence |
 |---|---|---|---|
 | D-4 | P0 | Native NOALBS support and end-to-end verification | [Implementation plan](NOALBS-INTEGRATION.md); upstream adapter, actual consumer, direct SRT and SRTLA, LIVE/LOW/OFFLINE transitions, and regression tests for existing formats |
-| D-13 | P0 | Release pipeline validation | successful real tagged pre-release with all expected assets, checksums and SBOM |
+| D-13 | P0 | Release pipeline validation | successful real tagged release with the source archive, checksums and SBOM |
 | D-12 | P1 | Unique link bitrate and link share | bounded deduplication across links, sequence wrap/reorder/retransmission tests; relative delay and jitter already exist; do not claim absolute one-way delay |
 | D-1 | P1 | Reordering measurement | controlled baseline and impairment runs; change libsrt only if evidence requires it |
 | D-2 | P1 | Loopback CPU share at 500 SRTLA groups | reproducible CPU/RSS and delivery measurements with active traffic |

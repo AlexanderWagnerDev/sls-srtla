@@ -120,9 +120,11 @@ published to crates.io.
    2. runs `cargo fmt --check`, `clippy -D warnings`, the test suite and the
       live smoke test on the tagged commit;
    3. runs the license gate (`reuse lint`, `cargo deny`);
-   4. builds `sls-srtla` for Linux x86_64 and aarch64;
-   5. creates a draft GitHub Release, uploads the archives, and publishes it
-      once every archive and checksum is there.
+   4. creates a draft GitHub Release, uploads the source archive and the
+      SBOM, and publishes it once every file and checksum is there.
+
+No binaries and no container images are built or published; operators build
+`sls-srtla` from the source (see the README).
 
 A pre-release tag (`-alpha.N`, `-beta.N`, `-rc.N`) is published as a GitHub
 pre-release and never becomes "latest".
@@ -131,14 +133,11 @@ pre-release and never becomes "latest".
 
 | File | Content |
 |---|---|
-| `sls-srtla-X.Y.Z-linux-x86_64.tar.gz` | the binary, `README.md`, `CHANGELOG.md`, `VERSIONING.md`, `LICENSE`, `LICENSES/`, `LICENSING.md`, `docs/`, `examples/` |
-| `sls-srtla-X.Y.Z-linux-aarch64.tar.gz` | the same for 64-bit ARM |
 | `sls-srtla-X.Y.Z-src.tar.gz` | the complete source of the tag, including the vendored libsrt (MPL-2.0) |
 | `sls-srtla-X.Y.Z.cdx.json` | CycloneDX SBOM of the server and its dependencies |
 | `*.sha256`, `SHA256SUMS` | SHA-256 checksums |
 
-The binaries link libsrt statically. libsrt is MPL-2.0; its source, unmodified,
-is in the source archive of the same release (see
+libsrt is MPL-2.0; its source, unmodified, is in the source archive (see
 [`LICENSING.md`](LICENSING.md)).
 
 Verify a download:
