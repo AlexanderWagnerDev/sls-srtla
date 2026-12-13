@@ -63,9 +63,6 @@ listen = "0.0.0.0:8080"
 rate_limit = 600
 rate_limit_stats = 120
 trust_forwarded_for = false
-# A stats key is required. Turning this off lets anyone with the URL enumerate
-# every stream, which is why it is on by default.
-require_stats_key = true
 max_body_bytes = 65536
 
 [database]

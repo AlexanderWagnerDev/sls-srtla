@@ -55,7 +55,6 @@ impl Default for Config {
 pub struct ApiRuntime {
     pub rate_limit: u32,
     pub rate_limit_stats: u32,
-    pub require_stats_key: bool,
     pub trust_forwarded_for: bool,
 }
 
@@ -65,7 +64,6 @@ impl ApiRuntime {
         Self {
             rate_limit: config.api.rate_limit,
             rate_limit_stats: config.api.rate_limit_stats,
-            require_stats_key: config.api.require_stats_key,
             trust_forwarded_for: config.api.trust_forwarded_for,
         }
     }
@@ -277,9 +275,6 @@ pub struct ApiConfig {
     /// Trust `X-Forwarded-For` from a reverse proxy. Off by default: a client can
     /// set the header otherwise.
     pub trust_forwarded_for: bool,
-    /// Require the per-stream stats key. Default on; unauthenticated `/stats`
-    /// would enumerate every stream.
-    pub require_stats_key: bool,
     /// Maximum request body.
     pub max_body_bytes: usize,
 }
@@ -291,7 +286,6 @@ impl Default for ApiConfig {
             rate_limit: 600,
             rate_limit_stats: 120,
             trust_forwarded_for: false,
-            require_stats_key: true,
             max_body_bytes: 64 * 1024,
         }
     }

@@ -34,7 +34,7 @@ server_keys="listen backlog latency_ms peer_latency_ms loss_max_ttl payload_size
   max_bitrate_kbps allow_unencrypted passphrase peer_idle_timeout_ms max_streams \
   min_latency_ms max_latency_ms max_players_per_stream max_players_total \
   slow_player_drop_ratio slow_player_window internal_port log_links \
-  rate_limit rate_limit_stats trust_forwarded_for require_stats_key \
+  rate_limit rate_limit_stats trust_forwarded_for \
   max_body_bytes create_if_missing import_sls backup_before_import \
   access_log_retention_days admin_key_file shutdown_grace worker_threads \
   control_threads publisher_exit_delay idle_streams_timeout webhook_queue \
@@ -80,8 +80,6 @@ echo "== a documented feature is wired, not only declared"
 # described it, and no code consulted it.
 check "rate_limit is enforced" grep -qF "RateLimiter::new(" crates/server/src/api.rs
 check "rate_limit answers 429" grep -qF "TOO_MANY_REQUESTS" crates/server/src/api.rs
-check "require_stats_key is read" \
-  grep -qF "require_stats_key" crates/server/src/api.rs
 check "ingest passphrase reaches the listener" \
   grep -qF "passphrase: self.ingest.effective_passphrase()" crates/server/src/config.rs
 check "the sls.conf importer exists" test -f crates/server/src/sls_conf.rs

@@ -48,7 +48,7 @@ server reads and writes its own schema.
 - **Ports** 4000 (players), 4001 (publishers), 5000/udp (SRTLA).
 - **Player keys.** The stream ids are the same strings.
 - **Existing API keys and their permissions.**
-- **The `/stats` shape NOALBS reads**, keyed by the publisher's current key.
+- **The `/stats` shape NOALBS reads**, with the publisher entry under the fixed key `live`.
 
 ## What changes
 
@@ -57,7 +57,7 @@ server reads and writes its own schema.
 | Publisher stream ids | Kept when they are already a valid token; paths are reissued as `live_…` tokens, and the old string becomes the stream name |
 | `/stats/{player}` | `/stats?key=<stats_key>` — the stats key, not the player key |
 | `/stats` without auth | 404 without a valid key by default; explicit insecure opt-out exists |
-| `publishers["live"]` | `publishers["<publisher key>"]` |
+| `publishers["<streamid>"]` | `publishers["live"]` (fixed key) |
 | `sls.conf` | a TOML file; `sls-srtla --sls-config sls.conf` translates the settings. Streams are not in `sls.conf` and stay an explicit API step. |
 | Panel endpoints (`/api/stream-ids`, `/api/keys`) | `/api/v1/streams`, `/api/v1/api-keys` |
 | Falls back to `/tmp/streams.db` on a database error | exits 78 |
@@ -75,29 +75,25 @@ separate and per stream.
 ## NOALBS
 Until native NOALBS support is implemented and verified (see the
 [NOALBS integration plan](NOALBS-INTEGRATION.md)), configure the existing
-SLS adapter with its explicit format flag and the current publisher key:
+SLS adapter with its explicit format flag:
 
 ```json
 {"type":"SrtLiveServer",
  "statsUrl":"http://host:8080/stats?key=sts_…&slsstats",
- "publisher":"live_hsgif789"}
+ "publisher":"live"}
 ```
 
-`publisher` is the stream's current publisher key. After an import, read it from
-`GET /api/v1/streams`: the old SLS string is the stream `name` and `publisher_key`
-is the new token. Get the stats key from `POST /api/v1/streams` when you create the
-stream, or from `POST /api/v1/streams/{id}/rotate-stats-key` if it was imported.
+The SLS shape always uses the fixed publisher key `live`. Get the stats key from
+`POST /api/v1/streams` when you create the stream, or from
+`POST /api/v1/streams/{id}/rotate-stats-key` if it was imported.
 
-The adapter reads `publishers[publisher]`, so the value must match the key in
-this server's response, not an assumed literal `"live"`. Several streams are
-distinguishable. The OpenIRL adapter is another fallback: use
+The OpenIRL adapter is another fallback: use
 `/stats?key=<stats_key>&openirlstats` without a publisher field. These formats
 are implemented, but actual NOALBS end-to-end behavior remains to be verified.
 
-With the default `api.require_stats_key = true`, `/stats` answers 404 without a
-valid key. The existing NOALBS adapters can treat this as offline and may log
-the entire URL on errors, so keep logs private and rotate a leaked key. Do not
-disable authentication for convenience.
+`/stats` always requires a valid stats key and answers 404 without one. The
+existing NOALBS adapters can treat this as offline and may log the entire URL on
+errors, so keep logs private and rotate a leaked key.
 
 ## Rolling back
 
@@ -132,6 +128,6 @@ operation.
       string and `publisher_key` is the new token.
 - [ ] One sender reconfigured with its `live_…` key connects; one player plays with
       its carried-over key.
-- [ ] NOALBS switched to the new `statsUrl` and the `publisher` token, and shows the
-      stream.
+- [ ] NOALBS switched to the new `statsUrl` with `"publisher": "live"`, and shows
+      the stream.
 - [ ] API keys still authenticate against `/api/v1`.

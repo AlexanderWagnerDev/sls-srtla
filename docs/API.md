@@ -271,7 +271,7 @@ publisher's first window (5 s by default); see [`STATISTICS.md`](STATISTICS.md).
 `SrtLiveServer` adapter reads:
 
 ```json
-{"status":"ok","publishers":{"live_hsgif789":{
+{"status":"ok","publishers":{"live":{
   "bitrate":1699,"pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,
   "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,
   "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
@@ -299,29 +299,27 @@ absent: `{"status":"ok","message":"Publisher is currently not streaming"}`. If
 both flags are given, `slsstats` wins. The flags need no value, and both work on
 `/stats/{publisher}` too.
 
-For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` plus the
-`publisher` key, `OpenIRL` needs `&openirlstats` and no publisher field.
+For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` and
+`"publisher": "live"`, `OpenIRL` needs `&openirlstats` and no publisher field.
 These are compatibility formats, not native NOALBS support or proof of
 end-to-end compatibility. See [NOALBS integration plan](NOALBS-INTEGRATION.md).
 Existing NOALBS adapters may log the full stats URL on errors; treat their logs
 as sensitive.
 
-**With the default `api.require_stats_key = true`, without a valid key the answer
-is 404 with the body `{"status":"error"}`, not 401.** A 401 would confirm that a
-publisher exists. A wrong key and an unknown stream are indistinguishable. Ten
-wrong keys from one address within a minute block it for a minute; a blocked
-address gets the same 404 even with the right key.
+**Without a valid key the answer is 404 with the body `{"status":"error"}`,
+not 401.** A 401 would confirm that a publisher exists. A wrong key and an
+unknown stream are indistinguishable. Ten wrong keys from one address within a
+minute block it for a minute; a blocked address gets the same 404 even with the
+right key.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
-and returns the connected publisher for a player key. Setting
-`api.require_stats_key = false` explicitly exposes the aggregate SLS response on
-`/stats` regardless of the requested format; it is not appropriate for a
-public endpoint or native NOALBS integration.
+and returns the connected publisher for a player key. There is no
+unauthenticated mode.
 
 ### `GET /stats/{publisher}?key=<stats_key>`
 
 The same body when `{publisher}` is the one that owns the key; 404 otherwise.
-This route always needs the key, even with `api.require_stats_key = false`.
+This route always needs the key.
 
 ## API keys
 
