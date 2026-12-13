@@ -111,8 +111,17 @@ First working implementation, planned as 0.1.0. Pre-release: see
   API routes.
 - `api`: `require_stats_key` was removed. `/stats` always requires the
   per-stream stats key; the unauthenticated aggregate mode is gone.
+- Release workflow: a release no longer builds or publishes Linux binaries,
+  and there are no container images. A GitHub Release carries the source
+  tarball, the SBOM, SHA-256 checksums and the CHANGELOG section; operators
+  build `sls-srtla` from source.
 
 ### Fixed
+
+- CI: the NOALBS checks (`noalbs-stats`, `noalbs-live`) read the SLS body under
+  the publisher name `live`. After the switch to `live` they still used the
+  stream's publisher key, so the stats check failed and NOALBS read the stream
+  as offline.
 
 - `stats`: `pkt_loss_total`, `pkt_loss_rate`, `pkt_retrans_total`,
   `pkt_reorder_distance` and `buffer_ms` were fixed placeholders (`0` or
