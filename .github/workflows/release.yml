@@ -132,9 +132,11 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     steps:
+      # `check` has already proven that the tag commit is `github.sha` and lies
+      # on the default branch, so checkout the trusted ref, not a workflow output.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.check.outputs.sha }}
+          ref: ${{ github.sha }}
 
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
