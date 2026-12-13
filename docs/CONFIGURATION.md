@@ -199,8 +199,10 @@ to parse, so nothing is silently ignored.
 | `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
 | `rate_limit_stats` | `120` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
 | `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
-| `require_stats_key` | `true` | Require the per-stream stats key. Off makes `/stats` answer for every stream without a key — anyone with the URL can then enumerate them. |
 | `max_body_bytes` | `65536` | Maximum request body. |
+
+`/stats` always requires the per-stream stats key. The old
+`api.require_stats_key` opt-out was removed.
 
 A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/readyz`
 and `/metrics` are never throttled, so a monitoring scrape cannot be starved by user
@@ -210,8 +212,7 @@ traffic.
 
 `SIGHUP` re-reads the configuration file. These settings take effect immediately:
 
-- `api.rate_limit`, `api.rate_limit_stats`, `api.require_stats_key`,
-  `api.trust_forwarded_for`
+- `api.rate_limit`, `api.rate_limit_stats`, `api.trust_forwarded_for`
 - the auth snapshot, so a stream or key added by another process becomes visible
 - `server.publisher_exit_delay`, `server.idle_streams_timeout` on the next transition
 

@@ -504,12 +504,6 @@ async fn sls_stats(
     Query(query): Query<StatsQuery>,
 ) -> Response {
     let ip = state.client_ip(&conn, &headers);
-    // With `require_stats_key` off an operator can expose `/stats` without a key.
-    // `publishers` is then every stream, which is exactly the enumeration the
-    // default protects against, so the documentation says so plainly.
-    if !state.shared.api_runtime.load().require_stats_key {
-        return (StatusCode::OK, Json(all_publishers_sls(&state.shared))).into_response();
-    }
     let Some(key) = &query.key else {
         // No key is indistinguishable from a wrong key: 404, never 401.
         return (
@@ -1241,25 +1235,6 @@ async fn kick_player(
 // ---------------------------------------------------------------------------
 // Statistics
 // ---------------------------------------------------------------------------
-
-/// Every stream as one SLS body, for `/stats` when `require_stats_key` is off.
-fn all_publishers_sls(shared: &Shared) -> stats::SlsStats {
-    let mut merged = stats::SlsStats {
-        status: "ok".into(),
-        message: None,
-        publishers: serde_json::Map::new(),
-    };
-    for stream in shared.auth.snapshot().streams() {
-        let one = stats::to_sls(&stream_stats(shared, stream));
-        for (k, v) in one.publishers {
-            merged.publishers.insert(k, v);
-        }
-    }
-    if merged.publishers.is_empty() {
-        merged.message = Some("Publisher is currently not streaming".into());
-    }
-    merged
-}
 
 async fn all_stats(
     State(state): State<ApiState>,
@@ -2007,19 +1982,6 @@ mod tests {
             statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
             "a request past the limit must be throttled: {statuses:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn stats_without_a_key_is_open_when_require_stats_key_is_off() {
-        let (_app, shared, admin, _dir) = app();
-        let mut runtime = *shared.api_runtime.load().as_ref();
-        runtime.require_stats_key = false;
-        shared.api_runtime.store(Arc::new(runtime));
-        let app = router(shared);
-        let (status, body) = call(&app, with_conn(Request::builder().uri("/stats"))).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body.contains("\"status\":\"ok\""), "{body}");
-        let _ = admin;
     }
 
     #[tokio::test]

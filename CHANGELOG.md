@@ -103,6 +103,15 @@ First working implementation, planned as 0.1.0. Pre-release: see
   built, field by field, with units, sources, `null` rules and the values that
   are not measured yet.
 
+### Changed
+
+- `stats`: the SLS-compatible body (`&slsstats`) keys its publisher entry by the
+  fixed name `live`, the string NOALBS is configured with, instead of the
+  stream's publisher key. The publisher key stays in `stats.v1` and in the
+  API routes.
+- `api`: `require_stats_key` was removed. `/stats` always requires the
+  per-stream stats key; the unauthenticated aggregate mode is gone.
+
 ### Fixed
 
 - `stats`: `pkt_loss_total`, `pkt_loss_rate`, `pkt_retrans_total`,

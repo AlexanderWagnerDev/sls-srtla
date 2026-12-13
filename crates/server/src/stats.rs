@@ -102,8 +102,9 @@ impl SlsStats {
 
 /// Convert a stream snapshot into the SLS shape NOALBS expects.
 ///
-/// The publisher name is the stream id NOALBS has in its `publisher` field, and
-/// the values are camelCase because that is what the adapter deserialises.
+/// The publisher entry uses the fixed key `live`, which is what NOALBS is
+/// configured with, and the values are camelCase because that is what the
+/// adapter deserialises.
 #[must_use]
 pub fn to_sls(stats: &StreamStats) -> SlsStats {
     if !stats.publisher_connected {
@@ -151,10 +152,7 @@ pub fn to_sls(stats: &StreamStats) -> SlsStats {
     publisher.insert("latency".into(), serde_json::json!(stats.latency_ms));
     publisher.insert("status".into(), serde_json::json!("ok"));
     let mut publishers = serde_json::Map::new();
-    publishers.insert(
-        stats.publisher.clone(),
-        serde_json::Value::Object(publisher),
-    );
+    publishers.insert("live".into(), serde_json::Value::Object(publisher));
     SlsStats {
         status: "ok".into(),
         message: None,
@@ -722,7 +720,7 @@ mod tests {
         };
         let v = serde_json::to_value(to_sls(&stats)).unwrap();
         assert_eq!(v["status"], "ok");
-        let p = &v["publishers"]["live_feed1"];
+        let p = &v["publishers"]["live"];
         assert_eq!(p["bitrate"], 1700);
         assert_eq!(p["pktRcvLoss"], 2);
         assert_eq!(p["msRcvBuf"], 120);

@@ -141,10 +141,10 @@ link.
 ## SLS shape (`&slsstats`)
 
 The classic SLS body, the one NOALBS' `SrtLiveServer` adapter reads. The publisher
-entry is keyed by the publisher key.
+entry uses the fixed key `live`, which is what NOALBS is configured with.
 
 ```json
-{"status":"ok","publishers":{"live_hsgif789":{
+{"status":"ok","publishers":{"live":{
   "bitrate":1699,"pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,
   "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,
   "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
@@ -176,9 +176,6 @@ When `publisher_connected` is `false`:
 NOALBS' `SrtLiveServer` adapter needs `rtt` to be a number. It is `null` in the
 first bitrate window after a publisher connects (5 s by default), so the adapter
 can treat a freshly connected stream as offline for that long.
-
-With `api.require_stats_key = false`, `/stats` answers with this shape for every
-stream at once, merged into one `publishers` object, whatever flag is given.
 
 ## OpenIRL shape (`&openirlstats`)
 
