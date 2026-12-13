@@ -653,8 +653,8 @@ fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
         // Fields the receiver measures, mapped one to one. Nothing is invented:
         // a value it does not measure stays null.
         throughput_kbps: l.throughput_kbit_s.map(|v| v as u64),
-        unique_kbps: None,
-        share_pct: None,
+        unique_kbps: l.unique_kbit_s.map(|v| v as u64),
+        share_pct: l.share_pct,
         dup_pkts: l.duplicate_pkts,
         retrans_pkts: l.retrans_pkts,
         jitter_ms: l.jitter_ms,
@@ -1819,6 +1819,8 @@ mod tests {
             rtt_ms: Some(41.0),
             duplicate_pkts: 3,
             throughput_kbit_s: Some(1200.0),
+            unique_kbit_s: Some(900.0),
+            share_pct: Some(75.0),
             jitter_ms: Some(0.25),
             owd_rel_ms: Some(7),
             ack_stride: ACK_EVERY,
@@ -1833,6 +1835,8 @@ mod tests {
         assert_eq!(active.retrans_pkts, 2);
         assert_eq!(active.dup_pkts, 3);
         assert_eq!(active.throughput_kbps, Some(1200));
+        assert_eq!(active.unique_kbps, Some(900));
+        assert_eq!(active.share_pct, Some(75.0));
         assert_eq!(active.jitter_ms, Some(0.25));
         assert_eq!(active.owd_rel_ms, Some(7.0));
         assert_eq!(active.rtt_est_ms, Some(41.0));
@@ -1849,6 +1853,8 @@ mod tests {
             rtt_ms: None,
             duplicate_pkts: 0,
             throughput_kbit_s: None,
+            unique_kbit_s: None,
+            share_pct: None,
             jitter_ms: None,
             owd_rel_ms: None,
             ack_stride: ACK_EVERY,
@@ -1856,6 +1862,8 @@ mod tests {
         assert_eq!(stale.state, "stale");
         assert!(stale.stale);
         assert_eq!(stale.jitter_ms, None);
+        assert_eq!(stale.unique_kbps, None);
+        assert_eq!(stale.share_pct, None);
         assert_eq!(stale.age_ms, 12_000, "age is still meaningful");
     }
 

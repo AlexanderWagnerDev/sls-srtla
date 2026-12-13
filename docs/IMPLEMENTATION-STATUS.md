@@ -20,7 +20,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 106 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 110 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
@@ -40,7 +40,7 @@ projects.
 | Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
-| SRTLA link metrics | partial | jitter, relative delay, throughput and RTT estimates exist; unique bitrate and share are not populated |
+| SRTLA link metrics | done | jitter, relative delay, throughput, RTT, unique bitrate and share; unique bitrate from a group-wide bounded sequence window (first arrival owns the bytes), tested for duplicates across links, retransmissions, late arrivals, sequence wrap and the window bound |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
@@ -166,7 +166,6 @@ projects.
 |---|---|---|---|
 | D-4 | P0 | Native NOALBS support and end-to-end verification | [Implementation plan](NOALBS-INTEGRATION.md); upstream adapter, actual consumer, direct SRT and SRTLA, LIVE/LOW/OFFLINE transitions, and regression tests for existing formats |
 | D-13 | P0 | Release pipeline validation | successful real tagged release with the source archive, checksums and SBOM |
-| D-12 | P1 | Unique link bitrate and link share | bounded deduplication across links, sequence wrap/reorder/retransmission tests; relative delay and jitter already exist; do not claim absolute one-way delay |
 | D-1 | P1 | Reordering measurement | controlled baseline and impairment runs; change libsrt only if evidence requires it |
 | D-2 | P1 | Loopback CPU share at 500 SRTLA groups | reproducible CPU/RSS and delivery measurements with active traffic |
 | D-8 | P1 | Dedicated-hardware throughput and scaling | loss, jitter and delay via `tc netem`; include 50 publishers + 100 players, per-stream fairness and delivery |

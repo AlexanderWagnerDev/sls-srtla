@@ -43,6 +43,12 @@ First working implementation. Pre-release: see
 - `srtla_links_throttled` gauge, and `ack_stride` in the per-link statistics.
 - Per-link statistics: state, age, uptime, retransmissions, RTT, throughput,
   inter-arrival jitter, relative one-way delay and duplicates.
+- Unique link bitrate and link share: a group-wide, bounded sequence window
+  attributes each SRT packet to the link that delivered it first, so
+  `links[].unique_kbps` is not inflated by copies on other links and
+  `share_pct` shows how the group's payload splits. A sequence number older
+  than the window is not attributed. The OpenIRL `peers[].bitrate` uses the
+  unique rate.
 - A fuzz target that drives the classifier and the receiver.
 
 **Server**
@@ -164,8 +170,6 @@ First working implementation. Pre-release: see
 
 ### Known gaps
 
-- Not measured yet in `stats.v1`: `links[].unique_kbps` and `share_pct` are
-  `null`. See `docs/STATISTICS.md`.
 - The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
   emitted yet.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the

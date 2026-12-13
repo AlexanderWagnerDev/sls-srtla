@@ -118,12 +118,12 @@ reports must not steer the receiver.
 ## Statistics
 
 Per link, the native API (`stats.v1` → `links[]`) reports: `link_id` (a stable
-hash, never the address), state and `stale`, age, uptime, throughput,
-duplicates, sender-marked retransmissions, inter-arrival jitter, relative
-one-way delay, the sender-reported RTT when present, and the ACK stride. The
-field list with units is in [`STATISTICS.md`](STATISTICS.md#links). Totals over
-all links (datagrams, ACKs sent, keepalives, group and link churn) are in
-`/metrics`.
+hash, never the address), state and `stale`, age, uptime, throughput, unique
+bitrate and percentage share of the group, duplicates, sender-marked
+retransmissions, inter-arrival jitter, relative one-way delay, the
+sender-reported RTT when present, and the ACK stride. The field list with units
+is in [`STATISTICS.md`](STATISTICS.md#links). Totals over all links (datagrams,
+ACKs sent, keepalives, group and link churn) are in `/metrics`.
 
 Two things the receiver cannot measure and does not pretend to:
 
@@ -133,8 +133,11 @@ Two things the receiver cannot measure and does not pretend to:
   per-link RTT is the one the sender puts into an extended KEEPALIVE; it is
   reported as `rtt_est_ms` with `rtt_est_method: "keepalive"`, or left `null`.
 
-Unique bitrate and percentage share are currently unpopulated in the native API.
-Relative one-way delay is not an absolute end-to-end delay.
+Unique bitrate is attributed by first arrival: a sequence number counts on the
+link that delivered it first, not on a copy. The window is bounded, so a number
+that left it is not attributed at all. Percentage share compares the links'
+last completed windows and is therefore an estimate. Relative one-way delay is
+not an absolute end-to-end delay.
 
 ## Out of scope
 
@@ -148,7 +151,7 @@ Relative one-way delay is not an absolute end-to-end delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (97 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/src` (101 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
 | `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |

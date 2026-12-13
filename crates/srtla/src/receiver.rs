@@ -220,13 +220,7 @@ impl SequenceWindow {
         if distance < 0 {
             return Arrival::Reordered;
         }
-        let mut position = usize::try_from(distance).unwrap_or(usize::MAX);
-        if position >= DUPLICATE_WINDOW_BITS {
-            let shift = position - (DUPLICATE_WINDOW_BITS - 1);
-            self.shift_right(shift);
-            self.base = self.base.wrapping_add(shift as u32) & SRT_SEQUENCE_MASK;
-            position -= shift;
-        }
+        let position = self.advance_to(usize::try_from(distance).unwrap_or(usize::MAX));
         let seen = self.get_bit(position);
         self.set_bit(position);
         if seen {
@@ -236,6 +230,45 @@ impl SequenceWindow {
         } else {
             Arrival::New
         }
+    }
+
+    /// Record one sequence number for cross-link deduplication.
+    ///
+    /// Returns `true` only for the first arrival of a number inside the
+    /// window, whether it was in order or late. A number that already left the
+    /// window is unknown: a bounded window never claims what it cannot prove.
+    fn observe_unique(&mut self, sequence: u32) -> bool {
+        let sequence = sequence & SRT_SEQUENCE_MASK;
+        if !self.initialized {
+            self.initialized = true;
+            self.base = sequence;
+            self.highest = sequence;
+            self.set_bit(0);
+            return true;
+        }
+        if sequence_distance(sequence, self.highest) > 0 {
+            self.highest = sequence;
+        }
+        let distance = sequence_distance(sequence, self.base);
+        if distance < 0 {
+            return false;
+        }
+        let position = self.advance_to(usize::try_from(distance).unwrap_or(usize::MAX));
+        let seen = self.get_bit(position);
+        self.set_bit(position);
+        !seen
+    }
+
+    /// Move the window forward until `position` is inside it; returns the
+    /// adjusted position.
+    fn advance_to(&mut self, mut position: usize) -> usize {
+        if position >= DUPLICATE_WINDOW_BITS {
+            let shift = position - (DUPLICATE_WINDOW_BITS - 1);
+            self.shift_right(shift);
+            self.base = self.base.wrapping_add(shift as u32) & SRT_SEQUENCE_MASK;
+            position -= shift;
+        }
+        position
     }
 
     fn get_bit(&self, position: usize) -> bool {
@@ -312,10 +345,14 @@ struct Link {
     last_interval: Option<Duration>,
     /// SRT data bytes received since `throughput_start`.
     throughput_bytes: u64,
+    /// Bytes of packets no other link delivered first, since `throughput_start`.
+    unique_bytes: u64,
     /// Start of the current throughput window.
     throughput_start: Instant,
     /// The last completed throughput estimate, in kbit/s.
     throughput_kbit_s: Option<f64>,
+    /// The last completed estimate of first-delivered traffic, in kbit/s.
+    unique_kbit_s: Option<f64>,
     /// Last raw one-way delay: local monotonic ms minus the sender's timestamp.
     owd_raw_ms: Option<i64>,
     /// Start of the current quality window.
@@ -351,8 +388,10 @@ impl Link {
             last_data: None,
             last_interval: None,
             throughput_bytes: 0,
+            unique_bytes: 0,
             throughput_start: now,
             throughput_kbit_s: None,
+            unique_kbit_s: None,
             owd_raw_ms: None,
             eval_at: now,
             eval_quality_packets: 0,
@@ -370,7 +409,16 @@ impl Link {
     /// A retransmission still enters the sequence window (later duplicates must
     /// be recognised) but not the quality counters: it is expected to arrive
     /// late or repeated, and counting it would demote a healthy path.
-    fn observe_data(&mut self, bytes: usize, sequence: u32, now: Instant, retransmission: bool) {
+    /// `unique` is true when this link was the first in its group to deliver
+    /// the sequence number; only then do the bytes count as unique traffic.
+    fn observe_data(
+        &mut self,
+        bytes: usize,
+        sequence: u32,
+        now: Instant,
+        retransmission: bool,
+        unique: bool,
+    ) {
         if let Some(previous) = self.last_data
             && now.saturating_duration_since(previous) >= RECOVERY_GAP
         {
@@ -409,11 +457,16 @@ impl Link {
         }
         self.last_data = Some(now);
         self.throughput_bytes = self.throughput_bytes.saturating_add(bytes as u64);
+        if unique {
+            self.unique_bytes = self.unique_bytes.saturating_add(bytes as u64);
+        }
         let elapsed = now.saturating_duration_since(self.throughput_start);
         if elapsed >= THROUGHPUT_WINDOW {
             let seconds = elapsed.as_secs_f64();
             self.throughput_kbit_s = Some(self.throughput_bytes as f64 * 8.0 / seconds / 1000.0);
+            self.unique_kbit_s = Some(self.unique_bytes as f64 * 8.0 / seconds / 1000.0);
             self.throughput_bytes = 0;
+            self.unique_bytes = 0;
             self.throughput_start = now;
         }
     }
@@ -470,6 +523,9 @@ struct Group {
     receiver_id: ReceiverId,
     state: GroupState,
     links: HashMap<SocketAddr, Link>,
+    /// SRT sequence numbers any link of this group already delivered, for
+    /// unique bitrate attribution.
+    unique_window: SequenceWindow,
 }
 
 /// The 128-byte group identifier.
@@ -704,6 +760,12 @@ pub struct LinkStats {
     /// SRT data rate over the last completed window of at least one second,
     /// in kbit/s. It is an estimate that only updates when data arrives.
     pub throughput_kbit_s: Option<f64>,
+    /// The part of that rate this link delivered first, in kbit/s: a sequence
+    /// number counts only on the link where it arrived first, not on a copy.
+    pub unique_kbit_s: Option<f64>,
+    /// This link's share of the group's unique rate over the last completed
+    /// windows, in percent.
+    pub share_pct: Option<f64>,
     /// Inter-arrival jitter of SRT data packets, RFC 3550 EWMA with 1/16 gain,
     /// in milliseconds. It measures arrival-spacing variation, not network
     /// delay.
@@ -809,6 +871,13 @@ impl Receiver {
             .filter(|link| is_active(link))
             .filter_map(|link| link.owd_raw_ms)
             .min();
+        // Share compares the links' last completed windows with each other.
+        let total_unique: f64 = group
+            .links
+            .values()
+            .filter(|link| is_active(link))
+            .filter_map(|link| link.unique_kbit_s)
+            .sum();
         group
             .links
             .iter()
@@ -843,6 +912,14 @@ impl Receiver {
                     rtt_ms: if active { link.rtt_ms } else { None },
                     duplicate_pkts: link.duplicates,
                     throughput_kbit_s: if active { link.throughput_kbit_s } else { None },
+                    unique_kbit_s: if active { link.unique_kbit_s } else { None },
+                    share_pct: if active {
+                        link.unique_kbit_s
+                            .filter(|_| total_unique > 0.0)
+                            .map(|unique| unique / total_unique * 100.0)
+                    } else {
+                        None
+                    },
                     jitter_ms: if active { link.jitter_ms } else { None },
                     owd_rel_ms,
                     ack_stride: link.ack_stride,
@@ -1090,6 +1167,12 @@ impl Receiver {
         let Some(group) = self.groups.get_mut(&group_key) else {
             return;
         };
+        if !group.links.contains_key(&from) {
+            return;
+        }
+        // Cross-link deduplication comes before the link is borrowed: the
+        // first link to deliver a sequence number owns its bytes.
+        let unique = is_data && group.unique_window.observe_unique(srt_sequence(bytes));
         let Some(link) = group.links.get_mut(&from) else {
             return;
         };
@@ -1102,7 +1185,7 @@ impl Receiver {
                 link.retrans += 1;
             }
             let sequence = srt_sequence(bytes);
-            link.observe_data(bytes.len(), sequence, now, retransmission);
+            link.observe_data(bytes.len(), sequence, now, retransmission, unique);
             if let Some(ack) = link.ack.push(sequence) {
                 if link.ack_due() {
                     self.counters.acks_sent += 1;
@@ -1271,6 +1354,7 @@ impl Receiver {
                 receiver_id,
                 state: GroupState::Pending { deadline, from },
                 links: HashMap::new(),
+                unique_window: SequenceWindow::new(),
             },
         );
         self.pending_sources.insert(from, key);
@@ -1688,6 +1772,97 @@ mod tests {
             window.observe(0x7FFF_FFFD),
             Arrival::Reordered,
             "older than the window"
+        );
+    }
+
+    #[test]
+    fn unique_window_counts_each_number_once() {
+        let mut window = SequenceWindow::new();
+        assert!(window.observe_unique(100));
+        assert!(!window.observe_unique(100), "a repeat is not unique");
+        assert!(window.observe_unique(105));
+        assert!(
+            window.observe_unique(102),
+            "a late but unseen number is still the first delivery"
+        );
+        assert!(!window.observe_unique(102));
+    }
+
+    #[test]
+    fn unique_window_handles_sequence_wraparound() {
+        let mut window = SequenceWindow::new();
+        for sequence in [0x7FFF_FFFE, 0x7FFF_FFFF, 0, 1] {
+            assert!(window.observe_unique(sequence), "{sequence} is new");
+        }
+        assert!(!window.observe_unique(0), "0 was delivered before the wrap");
+        assert!(!window.observe_unique(0x7FFF_FFFF));
+        assert!(window.observe_unique(2));
+    }
+
+    #[test]
+    fn unique_window_is_bounded_and_claims_nothing_it_cannot_prove() {
+        let mut window = SequenceWindow::new();
+        assert!(window.observe_unique(10));
+        let ahead = 10 + DUPLICATE_WINDOW_BITS as u32 + 5;
+        assert!(window.observe_unique(ahead));
+        assert!(
+            !window.observe_unique(11),
+            "a number that left the window is unknown, not claimed"
+        );
+        assert!(!window.observe_unique(ahead), "the window still remembers");
+    }
+
+    #[test]
+    fn link_stats_report_unique_bitrate_and_share() {
+        let (mut receiver, start) = harness();
+        let first = addr(1);
+        let second = addr(2);
+        let id = register_link(&mut receiver, first, start);
+        let _ = join_link(&mut receiver, first, &id, start);
+        let _ = join_link(&mut receiver, second, &id, start);
+        let group = only_group(&receiver);
+
+        // 1250-byte packets. `first` delivers 10 first and gets a copy of 11 as
+        // a retransmission; `second` gets the copy of 10 and delivers 11 first.
+        let _ = handle(&mut receiver, first, &data_packet_of_len(10, 1250), start);
+        let _ = handle(&mut receiver, second, &data_packet_of_len(10, 1250), start);
+        let _ = handle(&mut receiver, second, &data_packet_of_len(11, 1250), start);
+        let mut rexmit = data_packet_of_len(11, 1250);
+        rexmit[4] |= 0x04;
+        let _ = handle(&mut receiver, first, &rexmit, start);
+
+        // Two seconds later one packet per link closes both windows.
+        let later = start + Duration::from_secs(2);
+        let _ = handle(&mut receiver, first, &data_packet_of_len(12, 1250), later);
+        let _ = handle(&mut receiver, second, &data_packet_of_len(12, 1250), later);
+
+        let stats = receiver.link_stats(group, later);
+        let by_link = |address: SocketAddr| {
+            stats
+                .iter()
+                .find(|stat| stat.link_id == address_hash(address))
+                .cloned()
+                .expect("the link is in the snapshot")
+        };
+        let first_stats = by_link(first);
+        let second_stats = by_link(second);
+
+        // first: 3 packets in 2 s = 15 kbit/s, 2 of them unique = 10 kbit/s.
+        // second: 3 packets = 15 kbit/s, 1 unique = 5 kbit/s.
+        assert_eq!(first_stats.throughput_kbit_s.map(f64::round), Some(15.0));
+        assert_eq!(second_stats.throughput_kbit_s.map(f64::round), Some(15.0));
+        assert_eq!(first_stats.unique_kbit_s.map(f64::round), Some(10.0));
+        assert_eq!(second_stats.unique_kbit_s.map(f64::round), Some(5.0));
+        assert_eq!(first_stats.share_pct.map(f64::round), Some(67.0));
+        assert_eq!(second_stats.share_pct.map(f64::round), Some(33.0));
+
+        // A stale link presents neither value as current.
+        let stale = later + DEFAULT_LINK_TIMEOUT;
+        assert!(
+            receiver
+                .link_stats(group, stale)
+                .iter()
+                .all(|stat| stat.unique_kbit_s.is_none() && stat.share_pct.is_none())
         );
     }
 
