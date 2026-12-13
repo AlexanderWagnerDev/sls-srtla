@@ -353,6 +353,11 @@ struct Link {
     throughput_kbit_s: Option<f64>,
     /// The last completed estimate of first-delivered traffic, in kbit/s.
     unique_kbit_s: Option<f64>,
+    /// First-delivered bytes since the group's share window opened.
+    share_bytes: u64,
+    /// Share of the group's first-delivered bytes in the last completed
+    /// window, in percent.
+    share_pct: Option<f64>,
     /// Last raw one-way delay: local monotonic ms minus the sender's timestamp.
     owd_raw_ms: Option<i64>,
     /// Start of the current quality window.
@@ -392,6 +397,8 @@ impl Link {
             throughput_start: now,
             throughput_kbit_s: None,
             unique_kbit_s: None,
+            share_bytes: 0,
+            share_pct: None,
             owd_raw_ms: None,
             eval_at: now,
             eval_quality_packets: 0,
@@ -526,6 +533,38 @@ struct Group {
     /// SRT sequence numbers any link of this group already delivered, for
     /// unique bitrate attribution.
     unique_window: SequenceWindow,
+    /// Start of the share window, common to every link of the group.
+    share_start: Instant,
+}
+
+impl Group {
+    /// Close the common share window when it is at least one second old.
+    ///
+    /// All links are divided by the same window, so the shares are ratios of
+    /// one interval, not of separately timed estimates. A link that joined
+    /// after the window opened gets no share for it: its bytes cover only part
+    /// of the interval and would look artificially small.
+    fn close_share_window(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.share_start) < THROUGHPUT_WINDOW {
+            return;
+        }
+        let start = self.share_start;
+        let total: u64 = self
+            .links
+            .values()
+            .filter(|link| link.first_seen <= start)
+            .map(|link| link.share_bytes)
+            .sum();
+        for link in self.links.values_mut() {
+            link.share_pct = if total > 0 && link.first_seen <= start {
+                Some(link.share_bytes as f64 * 100.0 / total as f64)
+            } else {
+                None
+            };
+            link.share_bytes = 0;
+        }
+        self.share_start = now;
+    }
 }
 
 /// The 128-byte group identifier.
@@ -763,8 +802,8 @@ pub struct LinkStats {
     /// The part of that rate this link delivered first, in kbit/s: a sequence
     /// number counts only on the link where it arrived first, not on a copy.
     pub unique_kbit_s: Option<f64>,
-    /// This link's share of the group's unique rate over the last completed
-    /// windows, in percent.
+    /// This link's share of the group's first-delivered bytes in the last
+    /// completed window, in percent.
     pub share_pct: Option<f64>,
     /// Inter-arrival jitter of SRT data packets, RFC 3550 EWMA with 1/16 gain,
     /// in milliseconds. It measures arrival-spacing variation, not network
@@ -871,13 +910,6 @@ impl Receiver {
             .filter(|link| is_active(link))
             .filter_map(|link| link.owd_raw_ms)
             .min();
-        // Share compares the links' last completed windows with each other.
-        let total_unique: f64 = group
-            .links
-            .values()
-            .filter(|link| is_active(link))
-            .filter_map(|link| link.unique_kbit_s)
-            .sum();
         group
             .links
             .iter()
@@ -913,13 +945,7 @@ impl Receiver {
                     duplicate_pkts: link.duplicates,
                     throughput_kbit_s: if active { link.throughput_kbit_s } else { None },
                     unique_kbit_s: if active { link.unique_kbit_s } else { None },
-                    share_pct: if active {
-                        link.unique_kbit_s
-                            .filter(|_| total_unique > 0.0)
-                            .map(|unique| unique / total_unique * 100.0)
-                    } else {
-                        None
-                    },
+                    share_pct: if active { link.share_pct } else { None },
                     jitter_ms: if active { link.jitter_ms } else { None },
                     owd_rel_ms,
                     ack_stride: link.ack_stride,
@@ -1186,6 +1212,9 @@ impl Receiver {
             }
             let sequence = srt_sequence(bytes);
             link.observe_data(bytes.len(), sequence, now, retransmission, unique);
+            if unique {
+                link.share_bytes = link.share_bytes.saturating_add(bytes.len() as u64);
+            }
             if let Some(ack) = link.ack.push(sequence) {
                 if link.ack_due() {
                     self.counters.acks_sent += 1;
@@ -1197,6 +1226,7 @@ impl Receiver {
                     self.counters.acks_throttled += 1;
                 }
             }
+            group.close_share_window(now);
             self.counters.data_forwarded += 1;
         } else {
             self.counters.control_forwarded += 1;
@@ -1355,6 +1385,7 @@ impl Receiver {
                 state: GroupState::Pending { deadline, from },
                 links: HashMap::new(),
                 unique_window: SequenceWindow::new(),
+                share_start: now,
             },
         );
         self.pending_sources.insert(from, key);
@@ -1864,6 +1895,35 @@ mod tests {
                 .iter()
                 .all(|stat| stat.unique_kbit_s.is_none() && stat.share_pct.is_none())
         );
+    }
+
+    #[test]
+    fn a_link_that_joined_mid_window_gets_no_share_for_it() {
+        let (mut receiver, start) = harness();
+        let first = addr(1);
+        let second = addr(2);
+        let id = register_link(&mut receiver, first, start);
+        let _ = join_link(&mut receiver, first, &id, start);
+        let _ = handle(&mut receiver, first, &data_packet_of_len(1, 1000), start);
+
+        // The second link joins half a second into the share window.
+        let joined = start + Duration::from_millis(500);
+        let _ = join_link(&mut receiver, second, &id, joined);
+        let _ = handle(&mut receiver, second, &data_packet_of_len(2, 1000), joined);
+
+        // One second after the window opened, the next packet closes it.
+        let close = start + Duration::from_secs(1);
+        let _ = handle(&mut receiver, first, &data_packet_of_len(3, 1000), close);
+
+        let stats = receiver.link_stats(only_group(&receiver), close);
+        let share = |address: SocketAddr| {
+            stats
+                .iter()
+                .find(|stat| stat.link_id == address_hash(address))
+                .and_then(|stat| stat.share_pct)
+        };
+        assert_eq!(share(first), Some(100.0), "the only full-window link");
+        assert_eq!(share(second), None, "it covered half of the window");
     }
 
     #[test]

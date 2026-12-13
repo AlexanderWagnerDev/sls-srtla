@@ -20,7 +20,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 110 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 111 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
@@ -40,7 +40,7 @@ projects.
 | Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
-| SRTLA link metrics | done | jitter, relative delay, throughput, RTT, unique bitrate and share; unique bitrate from a group-wide bounded sequence window (first arrival owns the bytes), tested for duplicates across links, retransmissions, late arrivals, sequence wrap and the window bound |
+| SRTLA link metrics | done | jitter, relative delay, throughput, RTT, unique bitrate and share; unique bitrate from a group-wide bounded sequence window (first arrival owns the bytes), share over one window common to the group; tested for duplicates across links, retransmissions, late arrivals, mid-window joins, sequence wrap and the window bound |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |

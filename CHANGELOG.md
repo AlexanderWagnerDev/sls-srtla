@@ -46,9 +46,9 @@ First working implementation. Pre-release: see
 - Unique link bitrate and link share: a group-wide, bounded sequence window
   attributes each SRT packet to the link that delivered it first, so
   `links[].unique_kbps` is not inflated by copies on other links and
-  `share_pct` shows how the group's payload splits. A sequence number older
-  than the window is not attributed. The OpenIRL `peers[].bitrate` uses the
-  unique rate.
+  `share_pct` shows how the group's payload splits over one window common to
+  all links. A sequence number older than the window is not attributed. The
+  OpenIRL `peers[].bitrate` uses the unique rate.
 - A fuzz target that drives the classifier and the receiver.
 
 **Server**

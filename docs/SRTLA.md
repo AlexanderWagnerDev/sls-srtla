@@ -135,9 +135,10 @@ Two things the receiver cannot measure and does not pretend to:
 
 Unique bitrate is attributed by first arrival: a sequence number counts on the
 link that delivered it first, not on a copy. The window is bounded, so a number
-that left it is not attributed at all. Percentage share compares the links'
-last completed windows and is therefore an estimate. Relative one-way delay is
-not an absolute end-to-end delay.
+that left it is not attributed at all. Percentage share is measured over one
+window common to all links of the group; a link that joined inside it gets no
+share for that window. Relative one-way delay is not an absolute end-to-end
+delay.
 
 ## Out of scope
 
@@ -151,7 +152,7 @@ not an absolute end-to-end delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (101 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/src` (102 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
 | `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |
