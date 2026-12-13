@@ -11,7 +11,9 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-First working implementation, planned as 0.1.0. Pre-release: see
+## [0.1.0] - 2026-12-13
+
+First working implementation. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 
 ### Added
@@ -169,4 +171,5 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/commits/main
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0
