@@ -110,7 +110,11 @@ done
 echo "== start the OBS mock"
 node "$ROOT/scripts/obs-mock.js" "$PORT_MOCK" > "$WORK/obs-mock.log" 2>&1 &
 MOCK_PID=$!
-sleep 0.5
+# Wait for the listener, not a fixed sleep: node needs a moment to bind.
+for _ in $(seq 1 50); do
+  grep -q 'obs-mock listening' "$WORK/obs-mock.log" 2>/dev/null && break
+  sleep 0.1
+done
 
 # NOALBS reads config.json from its working directory.
 cat > "$WORK/config.template.json" <<'JSON'
