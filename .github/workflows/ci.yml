@@ -250,7 +250,7 @@ jobs:
         run: |
           mkdir -p /tmp/musl
           docker run -d --name noalbs-libs alpine:3.22 \
-            sh -c 'mkdir /out && cp -L /lib/ld-musl-x86_64.so.1 /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3 /usr/lib/libgcc_s.so.1 /out/ && sleep 120'
+            sh -c 'apk add --no-cache libgcc && mkdir /out && cp -L /lib/ld-musl-x86_64.so.1 /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3 /usr/lib/libgcc_s.so.1 /out/ && sleep 120'
           docker cp noalbs-libs:/out/. /tmp/musl/
           docker rm -f noalbs-libs
       - name: Install the OBS mock dependency
@@ -261,7 +261,9 @@ jobs:
         env:
           NODE_PATH: /tmp/obs-mock/node_modules
           MUSL_LIB_DIR: /tmp/musl
-        run: bash scripts/noalbs-live-check.sh /tmp/noalbs-release/noalbs target/release/sls-srtla
+        run: |
+          ls -la /tmp/musl /tmp/noalbs-release
+          bash scripts/noalbs-live-check.sh /tmp/noalbs-release/noalbs target/release/sls-srtla
 
   sbom:
     name: SBOM (CycloneDX)

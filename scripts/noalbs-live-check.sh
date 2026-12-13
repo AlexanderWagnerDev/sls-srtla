@@ -189,7 +189,8 @@ PY
   log="$WORK/$kind/noalbs.log"
   if ! grep -q 'type: Normal' "$log"; then
     echo "FAIL ($kind): NOALBS never read the stats as normal"
-    grep -E 'Stats page|Error parsing stats|type:' "$log" | tail -5 || true
+    echo "--- NOALBS log (tail) ---"
+    tail -30 "$log" || true
     fail=1
     continue
   fi
