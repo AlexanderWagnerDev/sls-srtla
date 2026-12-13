@@ -12,7 +12,8 @@ answer within seven days.
 
 ## Supported versions
 
-Pre-release: only the tip of `main` is supported. Once a 1.0 is tagged, the latest
+Before 1.0, only the latest 0.x release and the tip of `main` receive fixes; a
+fix ships as a new patch or minor release. Once a 1.0 is tagged, the latest
 minor version receives fixes.
 
 ## Threat model
