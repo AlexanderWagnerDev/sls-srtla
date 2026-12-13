@@ -11,10 +11,22 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-13
+## [0.1.0] - 2026-12-14
 
 First working implementation. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
+
+### Breaking changes
+
+- `/stats` always requires the stream's stats key. The unauthenticated
+  aggregate mode and the `api.require_stats_key` setting are gone, and a
+  config file that still contains the key stops the start (unknown fields are
+  rejected). Create the streams with a stats key and query
+  `/stats?key=<stats_key>`.
+- The SLS-compatible body (`&slsstats`) keys its publisher entry by the fixed
+  name `live`, not by the stream's publisher key. A NOALBS instance must use
+  `live` as its publisher name; the publisher key stays in `stats.v1` and in
+  the API routes.
 
 ### Added
 
@@ -113,12 +125,6 @@ First working implementation. Pre-release: see
 
 ### Changed
 
-- `stats`: the SLS-compatible body (`&slsstats`) keys its publisher entry by the
-  fixed name `live`, the string NOALBS is configured with, instead of the
-  stream's publisher key. The publisher key stays in `stats.v1` and in the
-  API routes.
-- `api`: `require_stats_key` was removed. `/stats` always requires the
-  per-stream stats key; the unauthenticated aggregate mode is gone.
 - Release workflow: a release no longer builds or publishes Linux binaries,
   and there are no container images. A GitHub Release carries the source
   tarball, the SBOM, SHA-256 checksums and the CHANGELOG section; operators
