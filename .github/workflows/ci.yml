@@ -250,7 +250,9 @@ jobs:
         run: |
           mkdir -p /tmp/musl
           docker run -d --name noalbs-libs alpine:3.22 \
-            sh -c 'apk add --no-cache libgcc && mkdir /out && cp -L /lib/ld-musl-x86_64.so.1 /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3 /usr/lib/libgcc_s.so.1 /out/ && sleep 120'
+            sh -c 'apk add --no-cache libgcc && mkdir -p /out && cp -L /lib/ld-musl-x86_64.so.1 /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3 /usr/lib/libgcc_s.so.1 /out/ && touch /out/.ready && sleep 120'
+          for _ in $(seq 1 60); do docker exec noalbs-libs test -f /out/.ready && break; sleep 1; done
+          docker exec noalbs-libs test -f /out/.ready
           docker cp noalbs-libs:/out/. /tmp/musl/
           docker rm -f noalbs-libs
       - name: Install the OBS mock dependency
