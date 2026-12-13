@@ -31,6 +31,11 @@ projects.
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
+| Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | fixed | were fixed `0`/`null`/`1.0`; now sampled from libsrt with each closed bitrate window (`SrtSample`), loss rate per window, `health` from loss and too-late drops; unit tests for the window maths and an end-to-end test over a real libsrt socket |
+| Key hashing | changed | API and stats keys as HMAC-SHA-256 under `streams.hashkey`; imported SLS API keys verified once against SHA-256, then rehashed; tests for the secret file, a lost secret, restart and the rehash |
+| `POST /api/v1/api-keys` id | fixed | answered `"id": 0`; now the row id, tested against the list and `DELETE` |
+| Webhook events `srtla.link.up` / `srtla.link.down` | not implemented | accepted in a subscription, never emitted |
+| Statistics documentation | done | [`STATISTICS.md`](STATISTICS.md) checked against `stats.rs` and `api.rs`; `docs-check.sh` fails when a documented `stats.v1` field is missing from the struct |
 | Native NOALBS `SlsSrtla` adapter | not implemented | see [NOALBS integration plan](NOALBS-INTEGRATION.md) |
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
 | SRTLA link metrics | partial | jitter, relative delay, throughput and RTT estimates exist; unique bitrate and share are not populated |

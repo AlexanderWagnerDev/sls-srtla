@@ -100,8 +100,27 @@ First working implementation, planned as 0.1.0. Pre-release: see
   Nothing is published to crates.io.
 - `scripts/release-check.py`: checks that a tag matches `Cargo.toml`,
   `Cargo.lock` and `CHANGELOG.md`, and extracts the release notes.
+- `docs/STATISTICS.md`: how `stats.v1`, the SLS and the OpenIRL bodies are
+  built, field by field, with units, sources, `null` rules and the values that
+  are not measured yet.
 
 ### Fixed
+
+- `stats`: `pkt_loss_total`, `pkt_loss_rate`, `pkt_retrans_total`,
+  `pkt_reorder_distance` and `buffer_ms` were fixed placeholders (`0` or
+  `null`) and `health` a constant `1.0`. The worker now samples libsrt's
+  receive counters with each closed bitrate window; the loss rate covers that
+  window, and `health` is derived from its loss and too-late drop rates. The
+  SLS `pktRcvLoss`/`msRcvBuf` and OpenIRL `buffer` fields carry the real
+  values too.
+- `api`: `POST /api/v1/api-keys` answered with `"id": 0`; it now returns the
+  new key's id.
+- `secret`: API and stats keys are stored as HMAC-SHA-256 under a server secret
+  (`streams.hashkey`, created with the database) instead of plain SHA-256, so
+  a copy of the database alone cannot test a key. API keys imported from SLS
+  keep their SHA-256 hash, marked as legacy, until their first use rehashes
+  them. A missing secret next to a database that holds keys stops the start
+  with exit 78.
 
 - `db`: importing an SLS database no longer fails on its `access_logs` table.
   SLS ships `access_logs` with a `timestamp` column, so `CREATE TABLE IF NOT
@@ -122,6 +141,10 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Known gaps
 
+- Not measured yet in `stats.v1`: `links[].unique_kbps` and `share_pct` are
+  `null`. See `docs/STATISTICS.md`.
+- The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
+  emitted yet.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 

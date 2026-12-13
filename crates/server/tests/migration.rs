@@ -53,7 +53,10 @@ fn sls_fixture(path: &std::path::Path) {
     // SLS stores the SHA-256 hex of the key.
     conn.execute(
         "INSERT INTO api_keys (key_hash, name, permissions, active) VALUES (?1, 'panel', 'admin', 1)",
-        [server::secret::hash_key("ak_sls_existing")],
+        [server::secret::legacy_sls_hash("ak_sls_existing")
+            .strip_prefix(server::secret::LEGACY_SLS_PREFIX)
+            .unwrap()
+            .to_string()],
     )
     .unwrap();
     // A real SLS database always has access_logs rows; the import must cope
@@ -120,14 +123,24 @@ fn an_sls_database_is_imported_once_and_only_read() {
         .expect("the token publisher");
     assert_eq!(token.publisher_key, "live_existing_token");
 
-    // The imported API key keeps working: the hash was carried over verbatim.
+    // The imported API key keeps working: its SHA-256 hash is kept, marked as
+    // legacy, and matches the presented key until it is rehashed.
     assert_eq!(report.api_keys, 1);
-    let hash = server::secret::hash_key("ak_sls_existing");
+    let legacy = snapshot
+        .legacy_api_key("ak_sls_existing")
+        .expect("the SLS key must survive the import");
+    assert_eq!(legacy.permissions, Permissions::Admin);
     assert!(
-        snapshot.api_key(&hash).is_some(),
-        "the SLS key must survive the import"
+        report.admin_key.is_none(),
+        "an imported admin key means no new one is minted"
     );
-    assert!(snapshot.api_key(&hash).unwrap().permissions == Permissions::Admin);
+    // After its first use the key carries this server's keyed hash, and the
+    // SHA-256 form no longer matches.
+    let keyed = snapshot.hash_key("ak_sls_existing");
+    store.rehash_api_key(legacy.id, &keyed).unwrap();
+    let snapshot = store.snapshot();
+    assert!(snapshot.api_key(&keyed).is_some());
+    assert!(snapshot.legacy_api_key("ak_sls_existing").is_none());
 
     // The SLS tables are still present and untouched: the import only reads.
     let conn = Connection::open(&path).unwrap();
@@ -227,7 +240,7 @@ fn a_first_start_generates_exactly_one_admin_key() {
         .expect("a fresh database must produce an admin key");
     assert!(key.plaintext.starts_with("ak_"));
     // The key works immediately, without a restart.
-    let hash = server::secret::hash_key(&key.plaintext);
+    let hash = store.snapshot().hash_key(&key.plaintext);
     assert!(store.snapshot().api_key(&hash).is_some());
 
     // Reopening must not mint another one.
@@ -248,7 +261,7 @@ fn an_admin_key_file_is_used_verbatim() {
         key.plaintext, "ak_from_a_docker_secret_1234567890",
         "the file wins"
     );
-    let hash = server::secret::hash_key(&key.plaintext);
+    let hash = store.snapshot().hash_key(&key.plaintext);
     assert!(store.snapshot().api_key(&hash).is_some());
 }
 
@@ -296,7 +309,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
     assert_eq!(snapshot.stats_stream_id(&stats.hash_hex), Some(id));
     // A different key does not.
     assert_eq!(
-        snapshot.stats_stream_id(&server::secret::hash_key("sts_other")),
+        snapshot.stats_stream_id(&snapshot.hash_key("sts_other")),
         None
     );
 
@@ -432,10 +445,11 @@ fn the_webhook_secret_is_encrypted_at_rest() {
 fn an_api_key_can_be_created_and_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("k.db"), true, false, false, None).unwrap();
-    let key = store.create_api_key("ci", Permissions::Read).unwrap();
-    let hash = server::secret::hash_key(&key.plaintext);
+    let (id, key) = store.create_api_key("ci", Permissions::Read).unwrap();
+    let hash = store.snapshot().hash_key(&key.plaintext);
     let record = store.snapshot().api_key(&hash).cloned().unwrap();
     assert_eq!(record.permissions, Permissions::Read);
+    assert_eq!(record.id, id, "the returned id is the row's id");
     store.delete_api_key(record.id).unwrap();
     assert!(store.snapshot().api_key(&hash).is_none());
 }
@@ -495,7 +509,8 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("atomic.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
-    let stats = || server::secret::generate_key(server::secret::STATS_PREFIX).unwrap();
+    let stats =
+        || server::secret::generate_key(store.hasher(), server::secret::STATS_PREFIX).unwrap();
     store
         .create_stream_with_stats_key(
             "live_first",
@@ -548,4 +563,30 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
             &["own".into()],
         )
         .unwrap();
+}
+
+#[test]
+fn a_lost_hashing_secret_refuses_to_start_instead_of_invalidating_every_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    drop(store);
+    let secret = dir.path().join("streams.hashkey");
+    assert!(secret.exists(), "the secret is created with the database");
+    std::fs::remove_file(&secret).unwrap();
+    let err = Store::open(&path, true, false, false, None).unwrap_err();
+    assert!(err.to_string().contains("streams.hashkey"), "{err}");
+    assert!(!secret.exists(), "no new secret is left behind");
+}
+
+#[test]
+fn keys_still_verify_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    let (store, report) = Store::open(&path, true, false, false, None).unwrap();
+    let admin = report.admin_key.unwrap().plaintext;
+    drop(store);
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let snapshot = store.snapshot();
+    assert!(snapshot.api_key(&snapshot.hash_key(&admin)).is_some());
 }

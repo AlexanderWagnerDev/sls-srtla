@@ -140,8 +140,8 @@ from the environment instead of the configuration file.
 
 ### Passphrase scope
 
-`streams.passphrase` is stored per stream, encrypted, and can be read back through
-the API, but it is not applied to the listener: libsrt performs the key exchange on
+`streams.passphrase` is stored per stream, encrypted. The API accepts and changes
+it but never returns it, and it is not applied to the listener: libsrt performs the key exchange on
 the listening socket, before a stream is known. Enforcing a different passphrase per
 stream would need one listener per stream, which is not how this server binds ports.
 The SLS 1.5.2 schema has no passphrase column, so an import carries none.
@@ -239,8 +239,17 @@ lowering the limit.
 | `access_log_retention_days` | `30` | `0` keeps logs forever. |
 | `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. |
 
-The passphrase encryption key lives next to the database: `streams.db` →
-`streams.key`, created with mode `0600` on first use. Back it up with the database.
+Two secrets live next to the database, both 32 random bytes with mode `0600`:
+
+| File | Created | Used for |
+|---|---|---|
+| `streams.key` | when the first passphrase is stored | encrypting stream passphrases |
+| `streams.hashkey` | with the database | HMAC-SHA-256 of API and stats keys |
+
+Back both up with the database. Without `streams.hashkey` no stored API or stats
+key can be checked, so the server refuses to start (exit 78) when the file is
+missing but the database already holds keys, instead of creating a new secret
+that would invalidate them all.
 
 ## `[server]`
 
@@ -266,12 +275,17 @@ The passphrase encryption key lives next to the database: `streams.db` →
 
 Startup fails when any of these is violated. They are not warnings:
 
-- `ingest.listen`, `egress.listen` and `srtla.listen` must differ.
+- `ingest.listen` and `egress.listen` must differ, and `srtla.listen` must
+  differ from `ingest.listen` while SRTLA is enabled. Any other port clash,
+  such as `egress.listen` and `srtla.listen`, fails when binding, also with exit
+  78.
 - `ingest.max_streams` and `egress.max_players_per_stream` must be above zero.
+- `ingest.passphrase` (or `SLS_INGEST_PASSPHRASE`) must be 10 to 79 bytes.
 - `egress.min_latency_ms` must not exceed `egress.max_latency_ms`.
 - `slow_player_drop_ratio` must be 0..=100.
 - `ingest.loss_max_ttl` must not be negative.
 - `server.worker_threads` must be at most 64; `control_threads` at least 1.
 - `shutdown_grace` must not exceed 120 s.
-- Every `[srtla.receiver]` MUST in the protocol spec: link limit, rate limit,
-  4 s minimum timeouts, ACK batch 1..=10, datagram size.
+- `database.path` must not be empty.
+- `[srtla.receiver]`: `link_timeout` and `group_timeout` at least 4 s,
+  `max_links_per_group`, `max_groups`, `reg_burst` and `reg_per_sec` above zero.

@@ -120,20 +120,24 @@ reports must not steer the receiver.
 
 ## Statistics
 
-Per link: `link_id` (a stable hash, never the address), state, age, uptime, bytes,
-packets, ACKs sent, retransmissions, duplicates, reordering, jitter, relative
-one-way delay and the sender-reported RTT when present.
+Per link, the native API (`stats.v1` → `links[]`) reports: `link_id` (a stable
+hash, never the address), state and `stale`, age, uptime, throughput,
+duplicates, sender-marked retransmissions, inter-arrival jitter, relative
+one-way delay, the sender-reported RTT when present, and the ACK stride. The
+field list with units is in [`STATISTICS.md`](STATISTICS.md#links). Totals over
+all links (datagrams, ACKs sent, keepalives, group and link churn) are in
+`/metrics`.
 
 Two things the receiver cannot measure and does not pretend to:
 
 - **Per-link packet loss.** The sender distributes packets however it likes, so a
-  gap on one link is not a loss. Loss is reported only for the whole stream.
-- **Per-link RTT.** The ACK/ACKACK exchange happens at the sender. A receiver-side
-  estimate from ACK timing is marked `_est` with its method, or left `null`.
+  gap on one link is not a loss. Per-link loss is not reported.
+- **Per-link RTT.** The ACK/ACKACK exchange happens at the sender. The only
+  per-link RTT is the one the sender puts into an extended KEEPALIVE; it is
+  reported as `rtt_est_ms` with `rtt_est_method: "keepalive"`, or left `null`.
 
 Unique bitrate and percentage share are currently unpopulated in the native API.
-Relative one-way delay is not an absolute end-to-end delay; RTT estimates are
-not direct measurements of network RTT.
+Relative one-way delay is not an absolute end-to-end delay.
 
 ## Out of scope
 

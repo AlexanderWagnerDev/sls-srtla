@@ -88,6 +88,25 @@ check "the sls.conf importer exists" test -f crates/server/src/sls_conf.rs
 check "--sls-config is a flag" grep -qF "sls_config" crates/server/src/main.rs
 
 echo
+echo "== every documented stats.v1 field is in its struct"
+# STATISTICS.md tables start each row with the field name in backticks. The
+# top-level table must match StreamStats and the links[] table LinkStats, each
+# checked inside its own struct body so a field kept in the other struct does
+# not hide a removed one.
+struct_body() { sed -n "/^pub struct $1 {/,/^}/p" crates/server/src/stats.rs; }
+doc_fields() {
+  sed -n "$1" docs/STATISTICS.md | grep -oE '^\| `[a-z_]+`' | sed 's/^| `//; s/`$//' | sort -u
+}
+stream_body=$(struct_body StreamStats)
+for field in $(doc_fields '/^## `stats.v1`/,/^### `links\[\]`/p'); do
+  check "StreamStats.$field" grep -qE "pub $field:" <<<"$stream_body"
+done
+link_body=$(struct_body LinkStats)
+for field in $(doc_fields '/^### `links\[\]`/,/^### Health/p'); do
+  check "LinkStats.$field" grep -qE "pub $field:" <<<"$link_body"
+done
+
+echo
 if [ "$fail" -ne 0 ]; then
   echo "docs-check: $fail claim(s) do not match the code"
   exit 1

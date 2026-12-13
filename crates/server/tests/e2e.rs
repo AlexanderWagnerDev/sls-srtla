@@ -400,3 +400,40 @@ fn a_publishers_bytes_reach_the_shared_stream_counters() {
     drop(publisher);
     h.server.shutdown();
 }
+
+/// Before: `pkt_loss_*`, `pkt_retrans_total`, `pkt_reorder_distance` and
+/// `buffer_ms` were fixed placeholders and `health` was a constant 1.0. Now
+/// the worker samples libsrt's receive counters when a bitrate window closes,
+/// and `stats.v1` reports them for the connected publisher.
+#[test]
+fn a_closed_bitrate_window_carries_libsrts_receive_counters() {
+    let h = harness();
+    let (publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    let shared = h.server.shared();
+    let entry = shared.registry.all().into_iter().next().unwrap();
+    let session = entry.publisher.read().clone().unwrap();
+    assert_eq!(session.srt.latest(), None, "nothing before a window closed");
+
+    let mut payload = vec![0u8; 1316];
+    payload[0] = 0x47;
+    // Send past one default bitrate window (5 s), so the worker closes it.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline && session.srt.latest().is_none() {
+        // A full send buffer only delays this loop; the window still closes.
+        let _ = publisher.send(&payload);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let sample = session
+        .srt
+        .latest()
+        .expect("no libsrt sample after a closed bitrate window");
+    // Loopback loses nothing, so the window's rate is a measured 0, not null.
+    assert_eq!(sample.loss_rate_pct, Some(0.0));
+    assert_eq!(sample.health(), Some(1.0));
+    drop(publisher);
+    h.server.shutdown();
+}

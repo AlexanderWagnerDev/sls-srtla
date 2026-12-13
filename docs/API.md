@@ -8,10 +8,16 @@ Two shapes live side by side:
 
 Plus `/healthz`, `/readyz` and `/metrics`.
 
+What each statistics field means, where it comes from and which values are not
+measured yet is in [`STATISTICS.md`](STATISTICS.md).
+
 ## Authentication
 
 `Authorization: Bearer <api_key>`, where the key starts with `ak_`. Keys are
-stored as SHA-256 hex and compared in constant time. Permissions are ordered:
+stored as HMAC-SHA-256 under the server's hashing secret (`streams.hashkey`,
+see [`CONFIGURATION.md`](CONFIGURATION.md#database)) and compared in constant
+time. An API key imported from SLS is accepted against its old SHA-256 hash
+once; that first use replaces the stored hash with the keyed one. Permissions are ordered:
 `read` < `write` < `admin`.
 
 The first start prints an admin key to stderr, once. `database.admin_key_file`
@@ -35,8 +41,9 @@ RFC 9457 `application/problem+json`:
 | 401 | No token, or an unknown token. |
 | 403 | The token lacks the required permission. |
 | 404 | The resource does not exist. |
-| 409 | A publisher key already exists. |
+| 409 | A publisher, player or stats key is already used by another stream. |
 | 429 | Rate limited, or too many failed authentications. |
+| 413 | The request body is larger than `api.max_body_bytes`. |
 | 500 | Internal error. |
 | 503 | Draining, or the database is unavailable. |
 
@@ -65,6 +72,17 @@ No authentication. Prometheus text format, version 0.0.4. Every metric has a
 Requires `read`. Version, libsrt version, uptime, limits, listener addresses and
 SRTLA group counts.
 
+```json
+{"version":"0.1.0","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
+ "draining":false,
+ "limits":{"max_streams":256,"max_players_per_stream":16,
+           "max_players_total":1024,"max_bitrate_kbps":0},
+ "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":2000},
+ "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"}}
+```
+
+`srtla` is `null` when the SRTLA receiver is disabled.
+
 ## Streams
 
 A stream is a publisher definition with its player keys.
@@ -80,11 +98,14 @@ Requires `read`. Returns every active definition with its runtime state.
   "state":"live","players":1}]
 ```
 
-`state` is `reserved`, `live`, `draining` or `gone`.
+`state` is `reserved`, `live`, `draining` or `gone` (see
+[`STATISTICS.md`](STATISTICS.md#statsv1)); `players` is the number connected right
+now. `stats_key_hint` is the first four characters of the stats key, after `sts_`
+if it has one; the key itself is never returned again.
 
 ### `POST /api/v1/streams`
 
-Requires `write`. The `stats_key` is returned exactly once.
+Requires `write`. Answers 201. The `stats_key` is returned exactly once.
 
 ```json
 {"name":"Feed 1","player_keys":["play_feed1"],
@@ -112,10 +133,10 @@ before anything is written, so a rejected request creates nothing.
  "player_keys":["myfeed-watch"]}
 ```
 
-`passphrase` is stored per stream, encrypted, and returned by `GET`. It does **not**
-configure the listener: the SRT passphrase is one secret per listening port
+`passphrase` is stored per stream, encrypted. It is never returned: `GET` does
+not show it. It does **not** configure the listener: the SRT passphrase is one secret per listening port
 (`ingest.passphrase`), because libsrt does the key exchange before a stream is known.
-A value here is stored and returned, but it does not gate the handshake. Use
+A value here is stored, but it does not gate the handshake. Use
 `ingest.passphrase` or `SLS_INGEST_PASSPHRASE` for that.
 
 ```json
@@ -127,17 +148,18 @@ A value here is stored and returned, but it does not gate the handshake. Use
 
 ### `GET /api/v1/streams/{id}`
 
-Requires `read`.
+Requires `read`. One stream in the same shape as the list.
 
 ### `PATCH /api/v1/streams/{id}`
 
 Requires `write`. Any subset of `name`, `description`, `max_bitrate_kbps`,
-`max_players`, `takeover`, `passphrase`. Send `null` to clear a value.
+`max_players`, `takeover`, `passphrase`. Send `null` to clear a value. Answers
+with the updated stream.
 
 ### `DELETE /api/v1/streams/{id}`
 
 Requires `admin`. Deactivates the stream, drops its player keys and kicks the
-publisher.
+publisher. Answers 204.
 
 ### `POST /api/v1/streams/{id}/players`
 
@@ -167,58 +189,93 @@ not be used by another stream (409).
 
 ## Sessions
 
+A session is the runtime view of one stream: its publisher and its players.
+`{id}` is the stream id.
+
 ### `GET /api/v1/sessions`
 
-Requires `read`. Live publishers and players.
+Requires `read`. Every stream the server currently knows at runtime.
+
+```json
+[{"stream_id":1,"publisher_key":"live_hsgif789","state":"live",
+  "publisher":{"stream_id":1,"publisher_key":"live_hsgif789",
+    "peer_ip":"203.0.113.7","uptime_s":68,"worker":0,
+    "bytes_received":14450000},
+  "players":[{"stream_id":1,"player_key":"play_feed1",
+    "peer_ip":"198.51.100.4","uptime_s":40,"latency_ms":2000,
+    "bytes_sent":8500000,"packets_dropped":0}]}]
+```
+
+| Field | Meaning |
+|---|---|
+| `publisher` | `null` when no publisher is connected. |
+| `publisher.peer_ip` | The sender's address. For SRTLA, the IP of the group's first link when the SRT handshake arrived, never the loopback hop. |
+| `publisher.worker` | Index of the worker thread serving the stream. |
+| `publisher.bytes_received` | Payload bytes since this publisher connected. |
+| `players[].latency_ms` | The player's latency after clamping to `egress.min_latency_ms`..`max_latency_ms`. |
+| `players[].bytes_sent` | Payload bytes sent to this player. |
+| `players[].packets_dropped` | Packets not sent because the player was behind; drives the slow-player eviction. |
+
+These responses contain client IP addresses and keys; give `read` keys only to
+tools that need them.
 
 ### `GET /api/v1/sessions/{id}`
 
-Requires `read`. One stream's session.
+Requires `read`. One stream's session, same shape; 404 when the stream is not
+known at runtime.
 
 ### `POST /api/v1/sessions/{id}/kick`
 
-Requires `write`. Closes the publisher and every player of the stream.
+Requires `write`. Closes the publisher and every player of the stream. Answers 204.
 
 ### `POST /api/v1/sessions/{id}/players/{player}/kick`
 
-Requires `write`. Closes one player.
+Requires `write`. Closes one player; `{player}` is its player key. Answers 204.
 
 ## Statistics
 
+The fields, units, sources and the SLS/OpenIRL mappings are described in
+[`STATISTICS.md`](STATISTICS.md).
+
 ### `GET /api/v1/stats/{publisher}`
 
-Requires `read`. `stats.v1` for one stream. Only measured values are reported;
-anything unknown is `null`, never `0`.
+Requires `read`. `stats.v1` for the stream whose publisher key is `{publisher}`;
+404 when no active stream has that key.
 
 ### `GET /api/v1/stats`
 
-Requires `admin`. Every stream.
+Requires `admin`. An array of `stats.v1`, one per active stream.
 
 ## The stats route (`/stats`)
 
 ### `GET /stats?key=<stats_key>`
 
-No bearer token. The key is the stream's own `sts_…` key in the query string.
+No bearer token. The key is the stream's own stats key in the query string.
 Without a flag the body is `stats.v1`, this server's own format, the one a new
 stats client would be written against:
 
 ```json
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
- "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":0,
- "pkt_loss_rate":0.0,"pkt_dropped_total":0,"pkt_retrans_total":0,
- "pkt_reorder_distance":0,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":120,
+ "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
+ "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
+ "pkt_reorder_distance":2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
  "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
- "health":0.9}
+ "health":0.99}
 ```
+
+An SRTLA publisher also has a `links` array, one entry per link. The libsrt
+values are sampled when a bitrate window closes, so they are `null` or `0` in a
+publisher's first window (5 s by default); see [`STATISTICS.md`](STATISTICS.md).
 
 `&slsstats` returns the classic SLS shape instead, the one NOALBS'
 `SrtLiveServer` adapter reads:
 
 ```json
 {"status":"ok","publishers":{"live_hsgif789":{
-  "bitrate":1699,"pktRcvLoss":0,"pktRcvDrop":0,"bytesRcvLoss":0,
-  "bytesRcvDrop":0,"mbpsRecvRate":1.7,"rtt":41.2,"msRcvBuf":120,
-  "mbpsBandwidth":8.4,"throughput":1706,"uptime":68,"latency":120}}}
+  "bitrate":1699,"pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,
+  "bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,
+  "mbpsBandwidth":1.706,"throughput":1706,"uptime":68,"latency":2000,
+  "status":"ok"}}}
 ```
 
 Offline publisher in the SLS shape:
@@ -231,14 +288,16 @@ Offline publisher in the SLS shape:
 adapter reads:
 
 ```json
-{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":120,
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":1986,
  "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
- "peers":[{"connection_id":"0a1b2c3d","bitrate":900,"throughput":1000,
+ "peers":[{"connection_id":"0a1b2c3d","bitrate":1000,"throughput":1000,
  "jitter":0.4,"uptime":60}]}}
 ```
 
-`peers` appears only for an SRTLA publisher. If both flags are given,
-`slsstats` wins. Both flags work on `/stats/{publisher}` too.
+`peers` appears only for an SRTLA publisher. Offline, the `publisher` object is
+absent: `{"status":"ok","message":"Publisher is currently not streaming"}`. If
+both flags are given, `slsstats` wins. The flags need no value, and both work on
+`/stats/{publisher}` too.
 
 For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` plus the
 `publisher` key, `OpenIRL` needs `&openirlstats` and no publisher field.
@@ -247,8 +306,11 @@ end-to-end compatibility. See [NOALBS integration plan](NOALBS-INTEGRATION.md).
 Existing NOALBS adapters may log the full stats URL on errors; treat their logs
 as sensitive.
 
-**With the default `api.require_stats_key = true`, without a valid key the answer is 404, not 401.** A 401 would confirm that a
-publisher exists. A wrong key and an unknown stream are indistinguishable.
+**With the default `api.require_stats_key = true`, without a valid key the answer
+is 404 with the body `{"status":"error"}`, not 401.** A 401 would confirm that a
+publisher exists. A wrong key and an unknown stream are indistinguishable. Ten
+wrong keys from one address within a minute block it for a minute; a blocked
+address gets the same 404 even with the right key.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
 and returns the connected publisher for a player key. Setting
@@ -259,6 +321,7 @@ public endpoint or native NOALBS integration.
 ### `GET /stats/{publisher}?key=<stats_key>`
 
 The same body when `{publisher}` is the one that owns the key; 404 otherwise.
+This route always needs the key, even with `api.require_stats_key = false`.
 
 ## API keys
 
@@ -267,28 +330,47 @@ The same body when `{publisher}` is the one that owns the key; 404 otherwise.
 Requires `admin`. Names, permissions and last use. The keys themselves are never
 listed.
 
+```json
+[{"id":1,"name":"admin","permissions":"admin","active":true,
+  "last_used":"2026-12-12 21:40:03"}]
+```
+
 ### `POST /api/v1/api-keys`
 
-Requires `admin`. The key is returned once.
+Requires `admin`. Answers 201; the key is returned once. `permissions` is
+`read`, `write` or `admin`.
 
 ```json
 {"name":"panel","permissions":"write"}
 ```
 
+```json
+{"id":3,"name":"panel","permissions":"write","key":"ak_…"}
+```
+
+`id` is the one `GET /api/v1/api-keys` lists and `DELETE` takes.
+
 ### `DELETE /api/v1/api-keys/{id}`
 
 Requires `admin`. A key cannot delete itself, so an operator cannot lock
-themselves out with one request.
+themselves out with one request. Answers 204.
 
 ## Webhooks
 
 ### `GET /api/v1/webhooks`
 
-Requires `read`.
+Requires `read`. The secret is never returned.
+
+```json
+[{"id":1,"url":"http://127.0.0.1:9000/hook",
+  "events":["stream.live","stream.offline"],"active":true}]
+```
 
 ### `POST /api/v1/webhooks`
 
-Requires `admin`.
+Requires `admin`. Answers 201 with the webhook in the list shape. `events` is a
+comma-separated string; `secret` is optional, and without it deliveries are
+unsigned.
 
 ```json
 {"url":"http://127.0.0.1:9000/hook","events":"stream.live,stream.offline","secret":"hmac-key"}
@@ -296,18 +378,38 @@ Requires `admin`.
 
 Events: `publisher.connected`, `publisher.disconnected`, `player.connected`,
 `player.disconnected`, `stream.live`, `stream.offline`, `srtla.link.up`,
-`srtla.link.down`, `server.shutdown`, or `*`.
+`srtla.link.down`, `server.shutdown`, or `*`. An unknown name answers 400.
+
+`srtla.link.up` and `srtla.link.down` are accepted but not emitted yet; a
+subscription to them receives nothing for now.
+
+Each delivery is a `POST` with a JSON body:
+
+```json
+{"event":"stream.live","timestamp":1765575600,"stream":"live_hsgif789",
+ "stream_id":1,"peer":null,"detail":null}
+```
+
+| Field | Meaning |
+|---|---|
+| `event` | The event name. |
+| `timestamp` | Unix seconds when the event happened. |
+| `stream` | The publisher key; `null` for `server.shutdown`. |
+| `stream_id` | The stream id; `null` for `server.shutdown`. |
+| `peer`, `detail` | Reserved, currently always `null`. |
 
 **The URL must be `http://`.** The build has no TLS client, so accepting an `https`
 URL would mean accepting a subscription that never delivers anything. Point the
 webhook at a local relay that terminates TLS. See [`OPERATIONS.md`](OPERATIONS.md).
 
 Delivery carries `X-Timestamp` and `X-Signature: sha256=<hex>` over
-`"<timestamp>.<body>"`, so a receiver can reject a replay.
+`"<timestamp>.<body>"` (HMAC-SHA256 with the webhook's secret), so a receiver
+can reject a replay. A delivery that fails or times out (10 s) is retried after
+2, 4, 8 and 16 s, five attempts in all; see [`OPERATIONS.md`](OPERATIONS.md#webhooks).
 
 ### `DELETE /api/v1/webhooks/{id}`
 
-Requires `admin`.
+Requires `admin`. Answers 204.
 
 ## Reading logs safely
 

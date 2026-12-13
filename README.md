@@ -24,7 +24,9 @@ real hardware; see
   loopback-only internal SRT listener that only accepts known groups.
 - **HTTP API** on `0.0.0.0:8080`: `/api/v1` for streams, sessions, keys,
   webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
-  SLS/OpenIRL shapes on request; `/healthz`, `/readyz` and `/metrics`.
+  SLS/OpenIRL shapes on request (fields described in
+  [`docs/STATISTICS.md`](docs/STATISTICS.md)); `/healthz`, `/readyz` and
+  `/metrics`.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
 
@@ -68,6 +70,7 @@ With SRTLA, point a sender (`srtla_send`, Moblin, IRL Pro, BELABOX) at UDP port
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Process model, modules, data flow |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every configuration key |
 | [`docs/API.md`](docs/API.md) | REST endpoints, errors, the SLS stats route |
+| [`docs/STATISTICS.md`](docs/STATISTICS.md) | How the stats are built: every field, unit and source; SLS and OpenIRL mapping |
 | [`docs/SRTLA.md`](docs/SRTLA.md) | What the receiver implements and why |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | Deployment, limits, troubleshooting |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Moving from SLS, and rolling back |

@@ -55,6 +55,9 @@ pub enum ApiAuth {
     Accepted {
         key_id: i64,
         permissions: Permissions,
+        /// Set when the key matched an imported SLS hash: the caller stores this
+        /// hash in its place, so the key uses the keyed hash from now on.
+        rehash: Option<String>,
     },
     Invalid,
     Banned,
@@ -226,13 +229,22 @@ impl Auth {
             return ApiAuth::Banned;
         }
         let snapshot = self.snapshot.load();
-        let hash = secret::hash_key(token);
-        match snapshot.api_key(&hash) {
+        let hash = snapshot.hash_key(token);
+        if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
+            self.api.clear(ip);
+            return ApiAuth::Accepted {
+                key_id: key.id,
+                permissions: key.permissions,
+                rehash: None,
+            };
+        }
+        match snapshot.legacy_api_key(token) {
             Some(key) if key.active => {
                 self.api.clear(ip);
                 ApiAuth::Accepted {
                     key_id: key.id,
                     permissions: key.permissions,
+                    rehash: Some(hash),
                 }
             }
             _ => {
@@ -254,7 +266,7 @@ impl Auth {
         let snapshot = self.snapshot.load();
         // Constant-time comparison against every stored hash: the number of
         // streams must not leak through timing.
-        let hash = secret::hash_key(key);
+        let hash = snapshot.hash_key(key);
         let mut found = None;
         for (stored, id) in &snapshot.raw_stats_keys() {
             if secret::constant_time_eq(stored, &hash) {
@@ -300,13 +312,19 @@ mod tests {
     use super::*;
     use crate::db::ApiKey;
 
+    /// One random secret for the whole test binary, shared by every test.
+    fn hasher() -> Arc<secret::KeyHasher> {
+        static HASHER: std::sync::OnceLock<Arc<secret::KeyHasher>> = std::sync::OnceLock::new();
+        Arc::clone(HASHER.get_or_init(|| Arc::new(secret::KeyHasher::ephemeral())))
+    }
+
     fn stream(id: i64, publisher: &str, players: &[&str]) -> StreamDef {
         StreamDef {
             id,
             publisher_key: publisher.to_string(),
             name: None,
             description: None,
-            stats_key_hash: secret::hash_key(&format!("sts_test{id}")),
+            stats_key_hash: hasher().hash(&format!("sts_test{id}")),
             stats_key_hint: "sts_t".into(),
             passphrase_enc: None,
             max_bitrate_kbps: None,
@@ -318,10 +336,10 @@ mod tests {
     }
 
     fn auth() -> Auth {
-        let mut snapshot = AuthSnapshot::default();
+        let mut snapshot = AuthSnapshot::default().with_hasher(hasher());
         snapshot = snapshot.with_streams(vec![stream(1, "live_test_a", &["play_a"])]);
         snapshot = snapshot.with_api_key(
-            secret::hash_key("ak_admin"),
+            hasher().hash("ak_admin"),
             ApiKey {
                 id: 7,
                 name: "admin".into(),
@@ -420,13 +438,48 @@ mod tests {
             ApiAuth::Accepted {
                 key_id,
                 permissions,
+                rehash,
             } => {
                 assert_eq!(key_id, 7);
                 assert_eq!(permissions, Permissions::Admin);
+                assert_eq!(rehash, None, "a keyed hash needs no rehash");
             }
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(a.api("ak_wrong", ip(), Instant::now()), ApiAuth::Invalid);
+    }
+
+    #[test]
+    fn an_imported_sls_key_is_accepted_and_asks_for_its_keyed_hash() {
+        let snapshot = AuthSnapshot::default().with_hasher(hasher()).with_api_key(
+            secret::legacy_sls_hash("ak_from_openirl"),
+            ApiKey {
+                id: 9,
+                name: "panel".into(),
+                permissions: Permissions::Write,
+                active: true,
+                last_used: None,
+            },
+        );
+        let a = Auth::new(
+            Arc::new(snapshot),
+            None,
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        match a.api("ak_from_openirl", ip(), Instant::now()) {
+            ApiAuth::Accepted { key_id, rehash, .. } => {
+                assert_eq!(key_id, 9);
+                assert_eq!(rehash, Some(hasher().hash("ak_from_openirl")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            a.api("ak_other", ip(), Instant::now()),
+            ApiAuth::Invalid,
+            "only the imported key itself matches"
+        );
     }
 
     #[test]
