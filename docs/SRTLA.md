@@ -152,7 +152,7 @@ delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (102 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/src` (104 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
 | `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |

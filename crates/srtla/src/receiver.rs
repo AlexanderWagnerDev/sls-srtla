@@ -132,6 +132,17 @@ const DUPLICATE_WINDOW_BITS: usize = 1024;
 /// Words of the duplicate bitmap.
 const DUPLICATE_WINDOW_WORDS: usize = DUPLICATE_WINDOW_BITS / 64;
 
+/// Sequence numbers the unique window keeps room for behind its first
+/// observation, so a packet arriving just before it is still credited.
+const UNIQUE_BACKWARD: usize = DUPLICATE_WINDOW_BITS / 2;
+
+/// Distance behind the highest number at which the unique window re-anchors.
+///
+/// That far back the number cannot be a reorder of the current SRT session:
+/// a sender keeps its SRTLA group and links when its SRT caller reconnects,
+/// and the new session starts at a random sequence number.
+const UNIQUE_REANCHOR: i64 = DUPLICATE_WINDOW_BITS as i64;
+
 /// The SRT sequence space is 31 bits wide.
 const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
 
@@ -236,14 +247,13 @@ impl SequenceWindow {
     ///
     /// Returns `true` only for the first arrival of a number inside the
     /// window, whether it was in order or late. A number that already left the
-    /// window is unknown: a bounded window never claims what it cannot prove.
+    /// window is unknown - unless it lies a whole window behind the highest
+    /// number: then it belongs to a new SRT sequence space on a retained
+    /// group, and the window re-anchors on it instead of staying useless.
     fn observe_unique(&mut self, sequence: u32) -> bool {
         let sequence = sequence & SRT_SEQUENCE_MASK;
         if !self.initialized {
-            self.initialized = true;
-            self.base = sequence;
-            self.highest = sequence;
-            self.set_bit(0);
+            self.anchor(sequence);
             return true;
         }
         if sequence_distance(sequence, self.highest) > 0 {
@@ -251,12 +261,25 @@ impl SequenceWindow {
         }
         let distance = sequence_distance(sequence, self.base);
         if distance < 0 {
+            if sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR {
+                self.anchor(sequence);
+                return true;
+            }
             return false;
         }
         let position = self.advance_to(usize::try_from(distance).unwrap_or(usize::MAX));
         let seen = self.get_bit(position);
         self.set_bit(position);
         !seen
+    }
+
+    /// Start the window on `sequence`, with room behind it for late packets.
+    fn anchor(&mut self, sequence: u32) {
+        self.initialized = true;
+        self.base = sequence.wrapping_sub(UNIQUE_BACKWARD as u32) & SRT_SEQUENCE_MASK;
+        self.highest = sequence;
+        self.words = [0; DUPLICATE_WINDOW_WORDS];
+        self.set_bit(UNIQUE_BACKWARD);
     }
 
     /// Move the window forward until `position` is inside it; returns the
@@ -542,19 +565,18 @@ impl Group {
     ///
     /// All links are divided by the same window, so the shares are ratios of
     /// one interval, not of separately timed estimates. A link that joined
-    /// after the window opened gets no share for it: its bytes cover only part
-    /// of the interval and would look artificially small.
+    /// after the window opened gets no share for it - its bytes cover only
+    /// part of the interval - but they still count in the denominator, so the
+    /// others are not inflated.
     fn close_share_window(&mut self, now: Instant) {
         if now.saturating_duration_since(self.share_start) < THROUGHPUT_WINDOW {
             return;
         }
         let start = self.share_start;
-        let total: u64 = self
-            .links
-            .values()
-            .filter(|link| link.first_seen <= start)
-            .map(|link| link.share_bytes)
-            .sum();
+        // The denominator is every link's first-delivered bytes. A link that
+        // joined inside the window still carried part of the group's traffic;
+        // leaving it out would inflate the others.
+        let total: u64 = self.links.values().map(|link| link.share_bytes).sum();
         for link in self.links.values_mut() {
             link.share_pct = if total > 0 && link.first_seen <= start {
                 Some(link.share_bytes as f64 * 100.0 / total as f64)
@@ -1837,10 +1859,33 @@ mod tests {
         let ahead = 10 + DUPLICATE_WINDOW_BITS as u32 + 5;
         assert!(window.observe_unique(ahead));
         assert!(
-            !window.observe_unique(11),
+            !window.observe_unique(15),
             "a number that left the window is unknown, not claimed"
         );
         assert!(!window.observe_unique(ahead), "the window still remembers");
+    }
+
+    #[test]
+    fn unique_window_keeps_room_behind_the_first_sequence() {
+        let mut window = SequenceWindow::new();
+        assert!(window.observe_unique(100));
+        assert!(
+            window.observe_unique(99),
+            "a late number behind the first is still the first delivery"
+        );
+        assert!(!window.observe_unique(99), "its repeat is not");
+    }
+
+    #[test]
+    fn unique_window_reanchors_on_a_new_sequence_space() {
+        let mut window = SequenceWindow::new();
+        assert!(window.observe_unique(1_000_000));
+        assert!(!window.observe_unique(1_000_000));
+        // A reconnected SRT caller starts at a random sequence number, far
+        // behind the retained window of the SRTLA group.
+        assert!(window.observe_unique(5_000), "a new session is credited");
+        assert!(!window.observe_unique(5_000), "duplicates still rejected");
+        assert!(window.observe_unique(5_001));
     }
 
     #[test]
@@ -1921,8 +1966,9 @@ mod tests {
                 .iter()
                 .find(|stat| stat.link_id == address_hash(address))
                 .and_then(|stat| stat.share_pct)
+                .map(f64::round)
         };
-        assert_eq!(share(first), Some(100.0), "the only full-window link");
+        assert_eq!(share(first), Some(67.0), "2000 of the group's 3000 bytes");
         assert_eq!(share(second), None, "it covered half of the window");
     }
 
