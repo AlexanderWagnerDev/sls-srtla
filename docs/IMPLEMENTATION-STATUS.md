@@ -132,6 +132,11 @@ projects.
   server with real media and validated with the field types NOALBS's adapters
   deserialize, plain SRT and bonded through `irlserver/srtla_send` (the
   per-uplink link fields included).
+- NOALBS from its release (`scripts/noalbs-live-check.sh`, CI job
+  `noalbs-live`): the v2.21.3 Linux release binary runs against a live server
+  with an obs-websocket mock; both the SLS and the OpenIRL adapter parsed the
+  stats (`type: Normal`) from the expected server entry. NOALBS's switcher
+  only polls once OBS is connected, which the mock covers.
 
 ## Versioning and releases
 
