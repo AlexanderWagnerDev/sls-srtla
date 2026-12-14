@@ -96,12 +96,16 @@ PATCHES = [
         session.startRunning()
         processorPipelineQueue.async {
             self.isOutputtingSilence = false
+            self.isRunning = true
+            self.mixer?.setRunning(true)
         }
     }""",
         """    func startRunning() {
         session.startRunning()
         processorPipelineQueue.async {
             self.isOutputtingSilence = false
+            self.isRunning = true
+            self.mixer?.setRunning(true)
             #if targetEnvironment(simulator)
             self.startSimulatorSilence()
             #endif
