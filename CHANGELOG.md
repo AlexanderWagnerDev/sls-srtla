@@ -11,8 +11,22 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-First working implementation, planned as 0.1.0. Pre-release: see
+## [0.1.0] - 2026-12-14
+
+First working implementation. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
+
+### Breaking changes
+
+- `/stats` always requires the stream's stats key. The unauthenticated
+  aggregate mode and the `api.require_stats_key` setting are gone, and a
+  config file that still contains the key stops the start (unknown fields are
+  rejected). Create the streams with a stats key and query
+  `/stats?key=<stats_key>`.
+- The SLS-compatible body (`&slsstats`) keys its publisher entry by the fixed
+  name `live`, not by the stream's publisher key. A NOALBS instance must use
+  `live` as its publisher name; the publisher key stays in `stats.v1` and in
+  the API routes.
 
 ### Added
 
@@ -41,6 +55,12 @@ First working implementation, planned as 0.1.0. Pre-release: see
 - `srtla_links_throttled` gauge, and `ack_stride` in the per-link statistics.
 - Per-link statistics: state, age, uptime, retransmissions, RTT, throughput,
   inter-arrival jitter, relative one-way delay and duplicates.
+- Unique link bitrate and link share: a group-wide, bounded sequence window
+  attributes each SRT packet to the link that delivered it first, so
+  `links[].unique_kbps` is not inflated by copies on other links and
+  `share_pct` shows how the group's payload splits over one window common to
+  all links. A sequence number older than the window is not attributed. The
+  OpenIRL `peers[].bitrate` uses the unique rate.
 - A fuzz target that drives the classifier and the receiver.
 
 **Server**
@@ -105,12 +125,6 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Changed
 
-- `stats`: the SLS-compatible body (`&slsstats`) keys its publisher entry by the
-  fixed name `live`, the string NOALBS is configured with, instead of the
-  stream's publisher key. The publisher key stays in `stats.v1` and in the
-  API routes.
-- `api`: `require_stats_key` was removed. `/stats` always requires the
-  per-stream stats key; the unauthenticated aggregate mode is gone.
 - Release workflow: a release no longer builds or publishes Linux binaries,
   and there are no container images. A GitHub Release carries the source
   tarball, the SBOM, SHA-256 checksums and the CHANGELOG section; operators
@@ -162,11 +176,10 @@ First working implementation, planned as 0.1.0. Pre-release: see
 
 ### Known gaps
 
-- Not measured yet in `stats.v1`: `links[].unique_kbps` and `share_pct` are
-  `null`. See `docs/STATISTICS.md`.
 - The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
   emitted yet.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/commits/main
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0

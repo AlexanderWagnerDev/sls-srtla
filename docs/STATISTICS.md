@@ -40,8 +40,6 @@ database.
 3. The schema is versioned by the `schema` field. `stats.v1` only ever gains
    fields; a field is never renamed, removed or given another unit.
 
-Two link fields are not populated yet; see [Not measured yet](#not-measured-yet).
-
 ## `stats.v1`
 
 ```json
@@ -82,7 +80,7 @@ refreshes the snapshot on every pass of its loop; the API reads the latest one.
 
 ```json
 {"link_id":"0a1b2c3d","state":"active","stale":false,"age_ms":12,
- "uptime_s":60,"throughput_kbps":1000,"unique_kbps":null,"share_pct":null,
+ "uptime_s":60,"throughput_kbps":1000,"unique_kbps":900,"share_pct":60.0,
  "dup_pkts":0,"retrans_pkts":3,"jitter_ms":0.4,"owd_rel_ms":0.0,
  "rtt_est_ms":42.0,"rtt_est_method":"keepalive","ack_stride":10}
 ```
@@ -95,8 +93,8 @@ refreshes the snapshot on every pass of its loop; the API reads the latest one.
 | `age_ms` | integer | ms | Time since the last datagram on this link. |
 | `uptime_s` | integer | s | Time since the link joined the group. |
 | `throughput_kbps` | integer or `null` | kbit/s | SRT data rate of this link over its last completed window of at least one second, duplicates included. Only updates when data arrives. `null` while stale. |
-| `unique_kbps` | `null` | kbit/s | Not populated yet. |
-| `share_pct` | `null` | percent | Not populated yet. |
+| `unique_kbps` | integer or `null` | kbit/s | The part of `throughput_kbps` this link delivered first, over the same window: a sequence number counts only on the link where it arrived first, a copy on another link does not. Deduplication is bounded to 1024 sequence numbers per group, so a number that left the window is not attributed; a new SRT session on a retained group re-anchors it. `null` while stale or before the first window. |
+| `share_pct` | number or `null` | percent | This link's share of the group's first-delivered bytes in the last completed share window, in percent. The window is common to all links of the group and at least one second long, so the shares are ratios of one interval. A link that joined inside the window gets no share for it, but its bytes still count in the denominator. `null` while stale or until the first window closed. |
 | `dup_pkts` | integer | packets | SRT data packets whose 31-bit sequence number was already seen among the last 1024 on this link. |
 | `retrans_pkts` | integer | packets | Packets the sender marked as retransmissions. |
 | `jitter_ms` | number or `null` | ms | Inter-arrival jitter of SRT data packets (RFC 3550 EWMA, gain 1/16). It measures arrival-spacing variation, not network delay. `null` while stale. |
@@ -198,7 +196,7 @@ OpenIRL's default body, the one NOALBS' `OpenIRL` adapter reads.
 | `uptime` | `uptime_s` | |
 | `latency` | `latency_ms`, capped at 65535 | |
 | `peers[].connection_id` | `links[].link_id` | |
-| `peers[].bitrate` | `links[].unique_kbps`, else `links[].throughput_kbps` (today always the latter) | `0` |
+| `peers[].bitrate` | `links[].unique_kbps`, else `links[].throughput_kbps` | `0` |
 | `peers[].throughput` | `links[].throughput_kbps` | `0` |
 | `peers[].jitter` | `links[].jitter_ms` | `0` |
 | `peers[].uptime` | `links[].uptime_s` | |
@@ -226,12 +224,3 @@ failed stats keys from one address within a minute block that address for a
 minute; while blocked, it gets the same 404 even with the right key. Over
 `api.rate_limit_stats` (120 requests per minute per IP by default) the answer
 is 429 with `Retry-After: 1`.
-
-## Not measured yet
-
-| Field | Value today |
-|---|---|
-| `links[].unique_kbps`, `links[].share_pct` | always `null` |
-
-A client should treat them as unknown until a release notes them as measured in
-[`CHANGELOG.md`](../CHANGELOG.md).

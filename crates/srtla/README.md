@@ -63,7 +63,8 @@ impl Receiver {
 }
 
 pub struct LinkStats { link_id, state, age_ms, uptime_ms, retrans_pkts, rtt_ms,
-    duplicate_pkts, throughput_kbit_s, jitter_ms, owd_rel_ms, ack_stride }
+    duplicate_pkts, throughput_kbit_s, unique_kbit_s, share_pct, jitter_ms,
+    owd_rel_ms, ack_stride }
 
 pub enum Action { Forward { group, datagram: Vec<u8> },
                   Send { to: SocketAddr, datagram: Vec<u8> },
