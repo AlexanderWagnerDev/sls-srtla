@@ -11,28 +11,6 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-### Added
-
-- Player-level stats keys: every player has its own `sts_` key, stored as HMAC
-  hash plus hint in `player_keys` (added in place; an existing pre-release
-  database gets a generated key per player row). It can be supplied or is
-  generated on stream creation and
-  on `POST /api/v1/streams/{id}/players`, rotated with
-  `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`, and is shown
-  once. `GET` responses show only its hint.
-- `/stats?key=` accepts the stream's stats key, any player's stats key, and any
-  player key (`api.player_key_as_stats_key`, default on) in all three formats.
-- An imported SLS player gets its own stats key, and its existing player key
-  works as a stats key, so old stats URLs survive a proxy rewrite.
-
-### Fixed
-
-- The OpenIRL stats shape's offline answer is verified against OpenIRL SLS
-  1.5.2: `{"status":"ok","message":"Publisher is currently not streaming"}`
-  with HTTP 200.
-
-## [0.1.0] - 2026-12-14
-
 First working implementation. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 
@@ -98,8 +76,18 @@ First working implementation. Pre-release: see
   group-to-uplink map, so the real client address reaches the listen callback.
 - SQLite with WAL, fail-closed startup, a one-way SLS import with backup, and an
   import marker.
+- An imported SLS player gets its own stats key; its old player key keeps
+  working as a stats key, so existing stats URLs survive a proxy rewrite.
 - Encrypted stream passphrases with a key file next to the database.
 - Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
+- Player-level stats keys: every player has its own `sts_` key, stored as HMAC
+  hash plus hint in `player_keys` (added in place; an existing pre-release
+  database gets a generated key per player row). It can be supplied or is
+  generated on stream creation and on `POST /api/v1/streams/{id}/players`,
+  rotated with `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`,
+  and is shown once. `GET` responses show only its hint.
+- `/stats?key=` accepts the stream's stats key, any player's stats key, and any
+  player key (`api.player_key_as_stats_key`, default on) in all three formats.
 - Fixed prefixes for generated keys: publisher keys `live_…`, player keys
   `play_…`, stats keys `sts_…` (was `sk_…`; existing stats keys keep working,
   since only their hash is stored). Keys supplied through the API need no prefix.
@@ -211,5 +199,4 @@ First working implementation. Pre-release: see
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/main...HEAD
