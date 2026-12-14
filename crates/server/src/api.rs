@@ -930,14 +930,19 @@ fn resolve_players(
                 .collect()
         })
         .unwrap_or_default();
-    let mut players = Vec::with_capacity(inputs.len());
+    let mut players = Vec::with_capacity(inputs.len().min(1024));
     let mut plaintext = std::collections::BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
     for input in inputs {
         if input.stats_key().is_none()
             && let Some(old) = existing.get(input.key())
         {
-            seen.insert(old.stats_key_hash.clone());
+            if !seen.insert(old.stats_key_hash.clone()) {
+                return Err(Problem::bad_request(format!(
+                    "player `{}` uses the same stats key as another player",
+                    input.key()
+                )));
+            }
             players.push(old.clone());
             continue;
         }
@@ -2669,6 +2674,20 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A supplied key that duplicates a kept player's key is a 400, not a
+        // store-level 409 after a partial write.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players"),
+            &format!(
+                r#"{{"player_keys":[{{"player_key":"play_r1","stats_key":"{r2}"}},"play_r2"]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
         // The replaced keys are gone, the player key and the other player stay.
         for (key, expected) in [
