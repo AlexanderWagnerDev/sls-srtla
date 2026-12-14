@@ -83,9 +83,11 @@ First working implementation. Pre-release: see
 - Player-level stats keys: every player has its own `sts_` key, stored as HMAC
   hash plus hint in `player_keys` (added in place; an existing pre-release
   database gets a generated key per player row). It can be supplied or is
-  generated on stream creation and on `POST /api/v1/streams/{id}/players`,
-  rotated with `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`,
-  and is shown once. `GET` responses show only its hint.
+  generated on stream creation and on `POST /api/v1/streams/{id}/players`
+  (a player that stays keeps its key), rotated with
+  `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`,
+  and is shown once. `GET` responses show only its hint; a removed player's
+  key and stats key stop resolving immediately.
 - `/stats?key=` accepts the stream's stats key, any player's stats key, and any
   player key (`api.player_key_as_stats_key`, default on) in all three formats.
 - Fixed prefixes for generated keys: publisher keys `live_…`, player keys
