@@ -169,6 +169,7 @@ impl Server {
             &config.ingest_options(),
             config.ingest.backlog,
             gate,
+            config.ingest.max_latency_ms,
         )
         .map_err(|e| StartError::Srt(e.to_string()))?;
         let ingest = Arc::new(ingest);
@@ -204,6 +205,7 @@ impl Server {
                 &config.ingest_options(),
                 config.ingest.backlog,
                 internal_gate,
+                config.ingest.max_latency_ms,
             )
             .map_err(|e| StartError::Srt(format!("internal SRTLA listener: {e}")))?;
             let addr = listener
@@ -327,6 +329,7 @@ impl Server {
             needs_restart.push("api.listen");
         }
         if next.ingest.latency_ms != before.ingest.latency_ms
+            || next.ingest.max_latency_ms != before.ingest.max_latency_ms
             || next.egress.latency_ms != before.egress.latency_ms
             || next.ingest.passphrase != before.ingest.passphrase
         {

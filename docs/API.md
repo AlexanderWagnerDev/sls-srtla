@@ -41,7 +41,7 @@ RFC 9457 `application/problem+json`:
 | 401 | No token, or an unknown token. |
 | 403 | The token lacks the required permission. |
 | 404 | The resource does not exist. |
-| 409 | A publisher, player or stats key is already used by another stream. |
+| 409 | A publisher, player or stats key is already used. |
 | 429 | Rate limited, or too many failed authentications. |
 | 413 | The request body is larger than `api.max_body_bytes`. |
 | 500 | Internal error. |
@@ -95,13 +95,15 @@ Requires `read`. Returns every active definition with its runtime state.
 [{"id":1,"publisher_key":"live_hsgif789","name":"Feed 1","description":null,
   "stats_key_hint":"7f3a","max_bitrate_kbps":null,"max_players":null,
   "takeover":1,"active":true,"player_keys":["play_feed1"],
+  "player_stats_key_hints":[{"player_key":"play_feed1","stats_key_hint":"9c1d"}],
   "state":"live","players":1}]
 ```
 
 `state` is `reserved`, `live`, `draining` or `gone` (see
 [`STATISTICS.md`](STATISTICS.md#statsv1)); `players` is the number connected right
 now. `stats_key_hint` is the first four characters of the stats key, after `sts_`
-if it has one; the key itself is never returned again.
+if it has one; the key itself is never returned again. `player_stats_key_hints`
+gives the same hint for each player's own stats key.
 
 ### `POST /api/v1/streams`
 
@@ -122,6 +124,11 @@ a key to use your own; it needs no prefix:
 | `player_keys` | one key is generated, `play_…`; send `[]` for no players | any tokens |
 | `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters, without `+` or `%` |
 
+An entry of `player_keys` is either the player key itself or an object
+`{"player_key":"play_feed1","stats_key":"sts_…"}`. Every player gets its own
+stats key: the supplied one, or a generated `sts_…`. All of them are shown once
+in the `player_stats_keys` map of the answer.
+
 A supplied key must be one token (see
 [stream keys](CONFIGURATION.md#stream-keys)) of at most 256 bytes in UTF-8;
 a longer key, a path, whitespace or `, # ? &` is rejected with 400. A publisher key, player key or stats key that another stream
@@ -141,7 +148,8 @@ A value here is stored, but it does not gate the handshake. Use
 
 ```json
 {"id":1,"publisher_key":"live_hsgif789",
- "stats_key":"sts_…","player_keys":["play_feed1"]}
+ "stats_key":"sts_…","player_keys":["play_feed1"],
+ "player_stats_keys":{"play_feed1":"sts_…"}}
 ```
 
 `takeover`: `0` never, `1` same source IP, `2` always.
@@ -165,11 +173,20 @@ publisher. Answers 204.
 
 Requires `write`. Replaces the player key list. Each key needs no prefix but must
 follow the same token rules; a key that belongs to another stream answers 409.
-Send `{}` (no `player_keys` field) to replace the list with one generated `play_`
-key.
+An entry is a player key or `{"player_key":…,"stats_key":…}`, as on stream
+creation. A player that stays in the list keeps its stats key unless a new one
+is supplied; `player_stats_keys` holds the keys generated or set by this
+request, once. Players removed from the list lose both their stats key and
+their player key as a stats key immediately. Send `{}` (no `player_keys` field)
+to replace the list with one generated `play_` key.
 
 ```json
-{"player_keys":["play_feed1","play_feed1-low"]}
+{"player_keys":["play_feed1",{"player_key":"play_feed1-low","stats_key":"sts_myown1"}]}
+```
+
+```json
+{"id":1,"player_keys":["play_feed1","play_feed1-low"],
+ "player_stats_keys":{"play_feed1":"sts_…","play_feed1-low":"sts_myown1"}}
 ```
 
 ### `POST /api/v1/streams/{id}/rotate-stats-key`
@@ -185,6 +202,18 @@ not be used by another stream (409).
 
 ```json
 {"id":1,"stats_key":"sts_…"}
+```
+
+### `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`
+
+Requires `write`. Replaces one player's own stats key only: the player key stays
+a stats key (`api.player_key_as_stats_key`) and the other players are untouched.
+Body and validation are the same as for the stream's rotate; without a body the
+key is generated. A player key that contains `/` (possible after an SLS import)
+is addressed with `%2F`.
+
+```json
+{"id":1,"player_key":"play_feed1","stats_key":"sts_…"}
 ```
 
 ## Sessions
@@ -250,9 +279,15 @@ Requires `admin`. An array of `stats.v1`, one per active stream.
 
 ### `GET /stats?key=<stats_key>`
 
-No bearer token. The key is the stream's own stats key in the query string.
-Without a flag the body is `stats.v1`, this server's own format, the one a new
-stats client would be written against:
+No bearer token. The key is one of:
+
+- the stream's own stats key,
+- a player's own stats key (`sts_…`, one per player),
+- a player key, while `api.player_key_as_stats_key` is on (the default).
+
+All of them resolve to the stream that owns the key. Without a flag the body is
+`stats.v1`, this server's own format, the one a new stats client would be
+written against:
 
 ```json
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
@@ -295,8 +330,9 @@ adapter reads:
 ```
 
 `peers` appears only for an SRTLA publisher. Offline, the `publisher` object is
-absent: `{"status":"ok","message":"Publisher is currently not streaming"}`. If
-both flags are given, `slsstats` wins. The flags need no value, and both work on
+absent and the answer is exactly what OpenIRL SLS 1.5.2 sends, with HTTP 200:
+`{"status":"ok","message":"Publisher is currently not streaming"}`. If both
+flags are given, `slsstats` wins. The flags need no value, and both work on
 `/stats/{publisher}` too.
 
 For NOALBS today, use a flag: `SrtLiveServer` needs `&slsstats` and
@@ -314,7 +350,8 @@ right key.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
 and returns the connected publisher for a player key. There is no
-unauthenticated mode.
+unauthenticated mode; a player key is accepted as the credential itself
+(`api.player_key_as_stats_key`), so an SLS-style stats URL keeps working.
 
 ### `GET /stats/{publisher}?key=<stats_key>`
 

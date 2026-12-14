@@ -103,7 +103,7 @@ fn main() -> std::process::ExitCode {
     for i in 0..players {
         player_keys.push(format!("play_bench{i}"));
     }
-    store.set_player_keys(id, &player_keys).unwrap();
+    store.set_player_keys_generated(id, &player_keys).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));

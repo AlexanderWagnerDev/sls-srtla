@@ -11,6 +11,25 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Player-level stats keys: every player has its own `sts_` key, stored as HMAC
+  hash plus hint in `player_keys` (schema v2, additive migration with backfill
+  for existing rows). It can be supplied or is generated on stream creation and
+  on `POST /api/v1/streams/{id}/players`, rotated with
+  `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`, and is shown
+  once. `GET` responses show only its hint.
+- `/stats?key=` accepts the stream's stats key, any player's stats key, and any
+  player key (`api.player_key_as_stats_key`, default on) in all three formats.
+- An imported SLS player gets its own stats key, and its existing player key
+  works as a stats key, so old stats URLs survive a proxy rewrite.
+
+### Fixed
+
+- The OpenIRL stats shape's offline answer is verified against OpenIRL SLS
+  1.5.2: `{"status":"ok","message":"Publisher is currently not streaming"}`
+  with HTTP 200.
+
 ## [0.1.0] - 2026-12-14
 
 First working implementation. Pre-release: see
@@ -67,6 +86,11 @@ First working implementation. Pre-release: see
 
 - SRT ingest with pre-accept authentication, takeover policies, a listener
   passphrase and bitrate limits.
+- `ingest.max_latency_ms`: a publisher whose negotiated receive latency exceeds
+  it is closed after accept with a warning (`0`, the default, disables the
+  check). `latency_min`/`latency_max` from an `sls.conf` set it together with
+  the publisher latency floor, so a migrated configuration keeps SLS's
+  behaviour.
 - SRT egress with player admission, latency clamping and slow-player eviction.
 - Media worker per stream shard: packet pool, single-copy fan-out, reaping.
 - SRTLA integrated through a loopback-only internal listener with the
@@ -144,6 +168,11 @@ First working implementation. Pre-release: see
   window, and `health` is derived from its loss and too-late drop rates. The
   SLS `pktRcvLoss`/`msRcvBuf` and OpenIRL `buffer` fields carry the real
   values too.
+- `stats`: `latency_ms`, and with it the SLS `latency` and OpenIRL `latency`
+  fields, reported the configured `ingest.latency_ms` instead of the value
+  negotiated with the connected publisher. The negotiated `SRTO_RCVLATENCY` is
+  now stored on the publisher session at accept and reported; the configured
+  value is only the fallback when nothing was read.
 - `api`: `POST /api/v1/api-keys` answered with `"id": 0`; it now returns the
   new key's id.
 - `secret`: API and stats keys are stored as HMAC-SHA-256 under a server secret

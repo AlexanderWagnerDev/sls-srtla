@@ -125,7 +125,8 @@ It is never a partial start.
 |---|---|---|
 | `listen` | `"0.0.0.0:4001"` | Publisher listener. 4001 matches an SLS deployment. |
 | `backlog` | `128` | Listen backlog. |
-| `latency_ms` | `2000` | Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks. |
+| `latency_ms` | `2000` | Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks. It is the floor of the negotiation: a sender asking for more gets more. |
+| `max_latency_ms` | `0` | Upper bound for the negotiated receiver latency. A publisher above it is closed right after accept, with a warning. `0` disables the check. Mirrors SLS's `latency_max`. |
 | `peer_latency_ms` | `200` | Peer latency offered to senders. |
 | `loss_max_ttl` | `30` | `SRTO_LOSSMAXTTL`: reordered packets tolerated before a NAK. BELABOX calls 10..50 a reasonable start. Lower values bias traffic to the fastest link. |
 | `payload_size` | `1316` | `SRTO_PAYLOADSIZE`, seven MPEG-TS packets. |
@@ -199,9 +200,11 @@ to parse, so nothing is silently ignored.
 | `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
 | `rate_limit_stats` | `120` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
 | `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
+| `player_key_as_stats_key` | `true` | Accept a player key as the key on `/stats?key=`. Off requires the stream's or a player's own stats key. |
 | `max_body_bytes` | `65536` | Maximum request body. |
 
-`/stats` always requires the per-stream stats key. The old
+`/stats` always requires a key: the stream's stats key, a player's own stats
+key, or (while `player_key_as_stats_key` is on) a player key. The old
 `api.require_stats_key` opt-out was removed.
 
 A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/readyz`
@@ -212,7 +215,8 @@ traffic.
 
 `SIGHUP` re-reads the configuration file. These settings take effect immediately:
 
-- `api.rate_limit`, `api.rate_limit_stats`, `api.trust_forwarded_for`
+- `api.rate_limit`, `api.rate_limit_stats`, `api.trust_forwarded_for`,
+  `api.player_key_as_stats_key`
 - the auth snapshot, so a stream or key added by another process becomes visible
 - `server.publisher_exit_delay`, `server.idle_streams_timeout` on the next transition
 
@@ -281,6 +285,7 @@ Startup fails when any of these is violated. They are not warnings:
   such as `egress.listen` and `srtla.listen`, fails when binding, also with exit
   78.
 - `ingest.max_streams` and `egress.max_players_per_stream` must be above zero.
+- `ingest.max_latency_ms`, when not 0, must be at least `ingest.latency_ms`.
 - `ingest.passphrase` (or `SLS_INGEST_PASSPHRASE`) must be 10 to 79 bytes.
 - `egress.min_latency_ms` must not exceed `egress.max_latency_ms`.
 - `slow_player_drop_ratio` must be 0..=100.

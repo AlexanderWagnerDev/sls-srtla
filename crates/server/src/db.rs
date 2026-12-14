@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Schema version this binary understands.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 /// Key in `schema_meta` that records a completed SLS import.
 pub const IMPORT_MARKER: &str = "sls_import";
 
@@ -39,14 +39,61 @@ pub struct StreamDef {
     pub max_players: Option<usize>,
     pub takeover: i32,
     pub active: bool,
-    pub player_keys: Vec<String>,
+    pub player_keys: Vec<PlayerKey>,
+}
+
+/// One player key with the stats key that belongs to it.
+///
+/// The stats key itself is never stored: only its HMAC-SHA-256 hash and a short
+/// hint for display, exactly like the stream's stats key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerKey {
+    /// The player key. It is also accepted as a stats key when
+    /// `api.player_key_as_stats_key` is on.
+    pub key: String,
+    pub stats_key_hash: String,
+    pub stats_key_hint: String,
+}
+
+impl PlayerKey {
+    /// Build a player entry with a freshly generated stats key.
+    ///
+    /// Returns the entry and the generated key, whose plaintext is shown once
+    /// and never stored.
+    ///
+    /// # Errors
+    /// Returns an error when the OS CSPRNG is unavailable.
+    pub fn generated(
+        hasher: &secret::KeyHasher,
+        key: &str,
+    ) -> Result<(Self, GeneratedKey), SecretError> {
+        let stats = secret::generate_key(hasher, STATS_PREFIX)?;
+        let entry = Self {
+            key: key.to_string(),
+            stats_key_hash: stats.hash_hex.clone(),
+            stats_key_hint: stats.hint.clone(),
+        };
+        Ok((entry, stats))
+    }
+
+    /// Like [`PlayerKey::generated`], but the plaintext is discarded: for
+    /// imports, backfills, tests and benchmarks, which never show it.
+    ///
+    /// # Errors
+    /// Returns an error when the OS CSPRNG is unavailable.
+    pub fn with_generated_stats(
+        hasher: &secret::KeyHasher,
+        key: &str,
+    ) -> Result<Self, SecretError> {
+        Self::generated(hasher, key).map(|(entry, _)| entry)
+    }
 }
 
 impl StreamDef {
     /// Whether the definition has a player key with this value.
     #[must_use]
     pub fn has_player(&self, key: &str) -> bool {
-        self.player_keys.iter().any(|k| k == key)
+        self.player_keys.iter().any(|p| p.key == key)
     }
 }
 
@@ -102,6 +149,8 @@ pub struct AuthSnapshot {
     hasher: Arc<secret::KeyHasher>,
     streams: Vec<StreamDef>,
     stats_keys: Vec<(String, i64)>,
+    /// Stats-key hashes of the players, each resolving to its stream.
+    player_stats_keys: Vec<(String, i64)>,
     api_keys: Vec<(String, ApiKey)>,
     /// `PRAGMA data_version` at the time of the snapshot.
     pub data_version: i64,
@@ -115,6 +164,7 @@ impl Default for AuthSnapshot {
             hasher: Arc::new(secret::KeyHasher::ephemeral()),
             streams: Vec::new(),
             stats_keys: Vec::new(),
+            player_stats_keys: Vec::new(),
             api_keys: Vec::new(),
             data_version: 0,
         }
@@ -160,6 +210,15 @@ impl AuthSnapshot {
     #[must_use]
     pub fn stats_stream_id(&self, hash_hex: &str) -> Option<i64> {
         self.stats_keys
+            .iter()
+            .find(|(h, _)| secret::constant_time_eq(h, hash_hex))
+            .map(|(_, id)| *id)
+    }
+
+    /// Resolve a player's own stats key hash to the stream id.
+    #[must_use]
+    pub fn player_stats_stream_id(&self, hash_hex: &str) -> Option<i64> {
+        self.player_stats_keys
             .iter()
             .find(|(h, _)| secret::constant_time_eq(h, hash_hex))
             .map(|(_, id)| *id)
@@ -220,6 +279,14 @@ impl AuthSnapshot {
             .iter()
             .map(|s| (s.stats_key_hash.clone(), s.id))
             .collect();
+        self.player_stats_keys = streams
+            .iter()
+            .flat_map(|s| {
+                s.player_keys
+                    .iter()
+                    .map(move |p| (p.stats_key_hash.clone(), s.id))
+            })
+            .collect();
         self.streams = streams;
         self
     }
@@ -235,6 +302,12 @@ impl AuthSnapshot {
     #[must_use]
     pub fn stats_keys_public(&self) -> Vec<(String, i64)> {
         self.stats_keys.clone()
+    }
+
+    /// Raw (hash, stream id) pairs of the players' own stats keys.
+    #[must_use]
+    pub fn player_stats_keys_public(&self) -> Vec<(String, i64)> {
+        self.player_stats_keys.clone()
     }
 
     /// Raw (hash, key) pairs. The hash never leaves the process; the API only uses
@@ -547,6 +620,17 @@ impl Store {
             }
         }
 
+        // A database from an older version, or one whose player rows predate
+        // the per-player stats key, gets one generated per player here. The
+        // plaintext is discarded by design.
+        let backfilled = backfill_player_stats_keys(&conn, &hasher)?;
+        if backfilled > 0 {
+            tracing::info!(
+                players = backfilled,
+                "generated a stats key for existing players"
+            );
+        }
+
         // First start with no API key at all: generate an admin key and show it
         // once. A configured key file wins, so the service manager can inject a secret.
         let api_key_count: i64 =
@@ -631,19 +715,38 @@ impl Store {
             }
         }
         {
-            let mut stmt =
-                conn.prepare("SELECT stream_id, player_key FROM player_keys ORDER BY id")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut stmt = conn.prepare(
+                "SELECT stream_id, player_key, stats_key_hash, stats_key_hint \
+                 FROM player_keys ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    PlayerKey {
+                        key: r.get(1)?,
+                        stats_key_hash: r.get(2)?,
+                        stats_key_hint: r.get(3)?,
+                    },
+                ))
+            })?;
             for row in rows {
-                let (stream_id, key) = row?;
+                let (stream_id, player) = row?;
                 if let Some(s) = streams.iter_mut().find(|s| s.id == stream_id) {
-                    s.player_keys.push(key);
+                    s.player_keys.push(player);
                 }
             }
         }
         let stats_keys: Vec<(String, i64)> = {
             let mut stmt =
                 conn.prepare("SELECT stats_key_hash, id FROM streams WHERE active = 1")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let player_stats_keys: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT pk.stats_key_hash, pk.stream_id FROM player_keys pk \
+                 JOIN streams s ON s.id = pk.stream_id WHERE s.active = 1",
+            )?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
@@ -670,6 +773,7 @@ impl Store {
             hasher: Arc::clone(&self.hasher),
             streams,
             stats_keys,
+            player_stats_keys,
             api_keys,
             data_version,
         }));
@@ -747,7 +851,7 @@ impl Store {
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
         stats: GeneratedKey,
-        player_keys: &[String],
+        player_keys: &[PlayerKey],
     ) -> Result<(i64, GeneratedKey), DbError> {
         if publisher_key.trim().is_empty() {
             return Err(DbError::Invalid("publisher_key must not be empty".into()));
@@ -783,17 +887,19 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        for key in player_keys {
-            if key.trim().is_empty() {
+        for player in player_keys {
+            if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
+            ensure_stats_key_unused(&tx, &player.stats_key_hash, None)?;
             tx.execute(
-                "INSERT INTO player_keys(stream_id, player_key) VALUES (?1, ?2)",
-                params![id, key],
+                "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, player.key, player.stats_key_hash, player.stats_key_hint],
             )
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
-                    DbError::Conflict(format!("player key `{key}` already exists"))
+                    DbError::Conflict(format!("player key `{}` already exists", player.key))
                 }
                 other => DbError::Sqlite(other),
             })?;
@@ -806,28 +912,85 @@ impl Store {
 
     /// Replace the player keys of a stream.
     ///
+    /// Every row gets its own stats key; a removed player's stats key and
+    /// player key stop resolving at the reload.
+    ///
     /// # Errors
     /// Fails for an unknown stream or a duplicate player key.
-    pub fn set_player_keys(&self, stream_id: i64, keys: &[String]) -> Result<(), DbError> {
+    pub fn set_player_keys(&self, stream_id: i64, players: &[PlayerKey]) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM player_keys WHERE stream_id = ?1",
             params![stream_id],
         )?;
-        for key in keys {
-            if key.trim().is_empty() {
+        for player in players {
+            if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
+            ensure_stats_key_unused(&tx, &player.stats_key_hash, None)?;
             tx.execute(
-                "INSERT INTO player_keys(stream_id, player_key) VALUES (?1, ?2)",
-                params![stream_id, key],
+                "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    stream_id,
+                    player.key,
+                    player.stats_key_hash,
+                    player.stats_key_hint
+                ],
             )?;
         }
         tx.commit()?;
         drop(conn);
         self.reload()?;
         Ok(())
+    }
+
+    /// Replace the player keys, generating a stats key per player and
+    /// discarding the plaintexts. For callers that never show them (tests,
+    /// benchmarks).
+    ///
+    /// # Errors
+    /// Fails like [`Store::set_player_keys`].
+    pub fn set_player_keys_generated<S: AsRef<str>>(
+        &self,
+        stream_id: i64,
+        keys: &[S],
+    ) -> Result<(), DbError> {
+        let players = keys
+            .iter()
+            .map(|k| PlayerKey::with_generated_stats(&self.hasher, k.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.set_player_keys(stream_id, &players)
+    }
+
+    /// Set a player's own stats key from an already validated value.
+    ///
+    /// # Errors
+    /// Fails for an unknown player or a stats key that is already in use.
+    pub fn set_player_stats_key(
+        &self,
+        stream_id: i64,
+        player_key: &str,
+        stats: GeneratedKey,
+    ) -> Result<GeneratedKey, DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
+        let changed = tx.execute(
+            "UPDATE player_keys SET stats_key_hash = ?1, stats_key_hint = ?2 \
+             WHERE stream_id = ?3 AND player_key = ?4",
+            params![stats.hash_hex, stats.hint, stream_id, player_key],
+        )?;
+        if changed == 0 {
+            return Err(DbError::Invalid(format!(
+                "stream {stream_id} has no player with that key"
+            )));
+        }
+        tx.commit()?;
+        drop(conn);
+        self.reload()?;
+        Ok(stats)
     }
 
     /// The stream that owns a player key, if any.
@@ -1248,8 +1411,9 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> 
     Ok(n > 0)
 }
 
-/// Refuse a stats key that another active stream already uses: `/stats?key=`
-/// resolves a key to exactly one stream, so a shared key would be ambiguous.
+/// Refuse a stats key that another active stream or player already uses:
+/// `/stats?key=` resolves a key to exactly one stream, so a shared key would be
+/// ambiguous.
 fn ensure_stats_key_unused(
     conn: &Connection,
     hash_hex: &str,
@@ -1257,8 +1421,9 @@ fn ensure_stats_key_unused(
 ) -> Result<(), DbError> {
     let taken: Option<i64> = conn
         .query_row(
-            "SELECT id FROM streams WHERE stats_key_hash = ?1 AND active = 1 \
-             AND id != COALESCE(?2, -1) LIMIT 1",
+            "SELECT 1 FROM streams WHERE stats_key_hash = ?1 AND active = 1 \
+             AND id != COALESCE(?2, -1) \
+             UNION ALL SELECT 1 FROM player_keys WHERE stats_key_hash = ?1 LIMIT 1",
             params![hash_hex, except],
             |r| r.get(0),
         )
@@ -1299,6 +1464,8 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              stream_id INTEGER NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
              player_key TEXT NOT NULL UNIQUE,
+             stats_key_hash TEXT NOT NULL,
+             stats_key_hint TEXT NOT NULL,
              created_at TEXT NOT NULL DEFAULT (datetime('now'))
          );
          CREATE TABLE IF NOT EXISTS api_keys (
@@ -1333,7 +1500,47 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
              active INTEGER NOT NULL DEFAULT 1,
              created_at TEXT NOT NULL DEFAULT (datetime('now'))
          );",
-    )
+    )?;
+    // Additive migration of a v1 database: the player rows get their own stats
+    // key. SQLite cannot add NOT NULL columns without a default, so they stay
+    // nullable here and are backfilled by the caller; every new row sets them.
+    if !column_exists(conn, "player_keys", "stats_key_hash")? {
+        conn.execute_batch("ALTER TABLE player_keys ADD COLUMN stats_key_hash TEXT;")?;
+    }
+    if !column_exists(conn, "player_keys", "stats_key_hint")? {
+        conn.execute_batch("ALTER TABLE player_keys ADD COLUMN stats_key_hint TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Give every player row without a stats key a fresh one.
+///
+/// The plaintext is not kept: after an upgrade or an SLS import the new key
+/// cannot be shown, only rotated. The player key itself keeps working as a
+/// stats key (`api.player_key_as_stats_key`).
+fn backfill_player_stats_keys(
+    conn: &Connection,
+    hasher: &secret::KeyHasher,
+) -> Result<usize, DbError> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, player_key FROM player_keys \
+             WHERE stats_key_hash IS NULL OR stats_key_hint IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let count = rows.len();
+    for (id, player_key) in rows {
+        let stats = secret::generate_key(hasher, STATS_PREFIX)?;
+        conn.execute(
+            "UPDATE player_keys SET stats_key_hash = ?1, stats_key_hint = ?2 WHERE id = ?3",
+            params![stats.hash_hex, stats.hint, id],
+        )?;
+        // Only the hint reaches a log; the key is never printed.
+        tracing::debug!(player = %secret::redact(&player_key), "backfilled a player stats key");
+    }
+    Ok(count)
 }
 
 /// Copy rows from an SLS 1.5.2 database into the own schema.
@@ -1408,9 +1615,17 @@ fn import_sls_rows(
             };
             // A duplicate player row in SLS is possible; ignore the conflict and
             // keep the first, which is what SLS itself would have resolved to.
+            // Each imported player gets its own stats key; its plaintext is not
+            // kept, so only a rotation can show one later.
+            let stats = secret::generate_key(hasher, STATS_PREFIX).map_err(|_| {
+                rusqlite::Error::InvalidParameterName(
+                    "no CSPRNG for the imported player stats key".into(),
+                )
+            })?;
             let _ = conn.execute(
-                "INSERT OR IGNORE INTO player_keys(stream_id, player_key) VALUES (?1, ?2)",
-                params![stream_id, player],
+                "INSERT OR IGNORE INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![stream_id, player, stats.hash_hex, stats.hint],
             );
         }
     }
