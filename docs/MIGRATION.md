@@ -87,8 +87,10 @@ permission (`admin` to delete streams). A panel release that still calls
 `/api/stream-ids` does not work against this server.
 
 The `/stats` difference is deliberate and documented in [`API.md`](API.md): a
-player key in a URL is a credential every encoder can see, so the statistics key is
-separate and per stream.
+player key in a URL is a credential every encoder can see, so the statistics key
+exists separately, per stream and per player. The player key itself is still
+accepted as a stats key by default (`api.player_key_as_stats_key`), which is what
+keeps SLS-style stats URLs working; turn that off to require the stats keys.
 
 ## NOALBS
 Until native NOALBS support is implemented and verified (see the
@@ -109,7 +111,8 @@ The OpenIRL adapter is another fallback: use
 `/stats?key=<stats_key>&openirlstats` without a publisher field. These formats
 are implemented, but actual NOALBS end-to-end behavior remains to be verified.
 
-`/stats` always requires a valid stats key and answers 404 without one. The
+`/stats` always requires a valid key - the stream's stats key, a player's stats
+key, or (by default) a player key - and answers 404 without one. The
 existing NOALBS adapters can treat this as offline and may log the entire URL on
 errors, so keep logs private and rotate a leaked key.
 

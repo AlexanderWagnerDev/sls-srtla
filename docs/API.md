@@ -285,7 +285,11 @@ No bearer token. The key is one of:
 - a player's own stats key (`sts_…`, one per player),
 - a player key, while `api.player_key_as_stats_key` is on (the default).
 
-All of them resolve to the stream that owns the key. Without a flag the body is
+All of them resolve to the stream that owns the key. A player key and a
+player stats key are stream-scoped credentials and get the same body,
+including the `publisher` field of `stats.v1`; set
+`api.player_key_as_stats_key = false` when player keys are handed to people who
+must not learn the publisher key. Without a flag the body is
 `stats.v1`, this server's own format, the one a new stats client would be
 written against:
 

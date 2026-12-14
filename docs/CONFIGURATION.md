@@ -27,12 +27,12 @@ Every generated key carries a fixed prefix, so its role is visible at a glance:
 |---|---|---|
 | Publisher key | `live_` | `live_` + 128 bits of CSPRNG, lowercase base32 |
 | Player key | `play_` | `play_` + 128 bits of CSPRNG, lowercase base32 |
-| Stats key | `sts_` | `sts_` + 256 bits of CSPRNG, base32 |
+| Stats key (stream or player) | `sts_` | `sts_` + 256 bits of CSPRNG, base32 |
 | API key | `ak_` | `ak_` + 256 bits of CSPRNG, base32 |
 
-The server generates the publisher key, one player key and the stats key when you
-create a stream without them. You can also supply your own publisher, player and
-stats keys; those need no prefix.
+The server generates the publisher key, one player key, and a stats key for the
+stream and for each player when you create a stream without them. You can also
+supply your own publisher, player and stats keys; those need no prefix.
 
 ```bash
 # Let the server generate the key.
@@ -50,7 +50,9 @@ curl -X POST http://127.0.0.1:8080/api/v1/streams \
 ```
 
 The stats key can also be replaced later with your own:
-`POST /api/v1/streams/{id}/rotate-stats-key` with `{"stats_key":"…"}`.
+`POST /api/v1/streams/{id}/rotate-stats-key` with `{"stats_key":"…"}`, and the
+same per player through
+`POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`.
 
 The key is compared as **one opaque string** against `streams.publisher_key`.
 Nothing is parsed out of it: no domain, no app, no separator, no normalisation.
@@ -78,7 +80,8 @@ a path is reissued as a token. The old SLS publisher string is stored as the str
 configuration.
 
 Player keys and API-key hashes are carried over unchanged, so existing players
-keep working. Every imported stream gets a new generated `sts_` stats key.
+keep working. Every imported stream and every imported player gets a new
+generated `sts_` stats key.
 
 A sender whose id was reissued has to be pointed at the new token once. The import is a one-time
 migration, not a running compatibility layer.
