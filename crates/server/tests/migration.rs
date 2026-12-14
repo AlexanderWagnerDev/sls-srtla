@@ -294,7 +294,7 @@ fn a_schema_newer_than_the_binary_is_refused() {
 }
 
 #[test]
-fn a_v1_database_gets_a_player_stats_key_without_losing_rows() {
+fn a_database_without_player_stats_columns_is_upgraded_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
     let (id, stream_stats) = {
@@ -306,14 +306,13 @@ fn a_v1_database_gets_a_player_stats_key_without_losing_rows() {
         (id, stats)
     };
 
-    // Simulate a database written before the per-player stats key: the two
-    // columns do not exist and the schema version is the old one.
+    // Simulate a pre-release database written before the per-player stats key:
+    // the two columns do not exist. The schema version is unchanged (still 1).
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE player_keys DROP COLUMN stats_key_hash;
-             ALTER TABLE player_keys DROP COLUMN stats_key_hint;
-             PRAGMA user_version = 1;",
+             ALTER TABLE player_keys DROP COLUMN stats_key_hint;",
         )
         .unwrap();
     }

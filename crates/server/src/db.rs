@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Schema version this binary understands.
-pub const SCHEMA_VERSION: i64 = 2;
+///
+/// Stays at 1 during pre-release: there is no production database whose schema
+/// is a compatibility contract yet. New columns are added in place on open.
+pub const SCHEMA_VERSION: i64 = 1;
 /// Key in `schema_meta` that records a completed SLS import.
 pub const IMPORT_MARKER: &str = "sls_import";
 

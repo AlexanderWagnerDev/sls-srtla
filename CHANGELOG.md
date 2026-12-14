@@ -14,8 +14,9 @@ workflow publishes exactly that section as the release notes.
 ### Added
 
 - Player-level stats keys: every player has its own `sts_` key, stored as HMAC
-  hash plus hint in `player_keys` (schema v2, additive migration with backfill
-  for existing rows). It can be supplied or is generated on stream creation and
+  hash plus hint in `player_keys` (added in place; an existing pre-release
+  database gets a generated key per player row). It can be supplied or is
+  generated on stream creation and
   on `POST /api/v1/streams/{id}/players`, rotated with
   `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`, and is shown
   once. `GET` responses show only its hint.

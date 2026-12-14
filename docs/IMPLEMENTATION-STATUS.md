@@ -24,7 +24,7 @@ projects.
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
-| Player stats keys | done | every player has its own `sts_` key (hash + hint in `player_keys`, schema v2 with a backfill), `/stats?key=` accepts the stream stats key, a player stats key and (by default) the player key, a rotate endpoint per player, and the SLS import gives every player a key; unit, API, migration and end-to-end tests |
+| Player stats keys | done | every player has its own `sts_` key (hash + hint in `player_keys`, added in place with a backfill for pre-release databases), `/stats?key=` accepts the stream stats key, a player stats key and (by default) the player key, a rotate endpoint per player, and the SLS import gives every player a key; unit, API, migration and end-to-end tests |
 | Publisher latency | fixed | `sls.conf`'s `latency_min` only reached the player clamp, so the publisher kept the 2000 ms default and a sender asking for more was capped by it; no maximum existed. `latency_min`/`latency_max` now also set `ingest.latency_ms`/`ingest.max_latency_ms` (0 = no limit), a publisher above the maximum is closed after accept with a warning, and `stats.v1`, SLS `latency` and OpenIRL `latency` report the negotiated value. Unit and end-to-end tests over plain SRT and the internal SRTLA listener. |
 | Media worker, fan-out, slow player | done | unit and end-to-end |
 | Registry, takeover, limits | done | unit tests |
