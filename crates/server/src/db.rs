@@ -872,7 +872,7 @@ impl Store {
         // rolls the stream back instead of leaving it behind without players.
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
+        ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
         tx.execute(
             "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
              passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
@@ -894,7 +894,10 @@ impl Store {
             if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
-            ensure_stats_key_unused(&tx, &player.stats_key_hash, None)?;
+            ensure_stats_key_unused(&tx, &self.hasher, &player.stats_key_hash, None)?;
+            // The player key itself is a stats key, so it must not collide
+            // with another one either.
+            ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(&player.key), None)?;
             tx.execute(
                 "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -931,7 +934,10 @@ impl Store {
             if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
-            ensure_stats_key_unused(&tx, &player.stats_key_hash, None)?;
+            ensure_stats_key_unused(&tx, &self.hasher, &player.stats_key_hash, None)?;
+            // The player key itself is a stats key, so it must not collide
+            // with another one either.
+            ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(&player.key), None)?;
             tx.execute(
                 "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -979,7 +985,7 @@ impl Store {
     ) -> Result<GeneratedKey, DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_stats_key_unused(&tx, &stats.hash_hex, None)?;
+        ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
         let changed = tx.execute(
             "UPDATE player_keys SET stats_key_hash = ?1, stats_key_hint = ?2 \
              WHERE stream_id = ?3 AND player_key = ?4",
@@ -1034,7 +1040,7 @@ impl Store {
         // the same file cannot slip the same key in between check and update.
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_stats_key_unused(&tx, &stats.hash_hex, Some(stream_id))?;
+        ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, Some(stream_id))?;
         let changed = tx.execute(
             "UPDATE streams SET stats_key_hash = ?1, stats_key_hint = ?2, updated_at = datetime('now') WHERE id = ?3",
             params![stats.hash_hex, stats.hint, stream_id],
@@ -1416,9 +1422,11 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> 
 
 /// Refuse a stats key that another active stream or player already uses:
 /// `/stats?key=` resolves a key to exactly one stream, so a shared key would be
-/// ambiguous.
+/// ambiguous. Player keys are accepted as stats keys too, so a stats key must
+/// not carry the same text as one either.
 fn ensure_stats_key_unused(
     conn: &Connection,
+    hasher: &secret::KeyHasher,
     hash_hex: &str,
     except: Option<i64>,
 ) -> Result<(), DbError> {
@@ -1434,6 +1442,26 @@ fn ensure_stats_key_unused(
     if taken.is_some() {
         return Err(DbError::Conflict(
             "stats_key is already used by another stream".into(),
+        ));
+    }
+    // A player key is a stats key by default, so a stats key equal to one
+    // would resolve to two streams. Player keys are stored in clear, the
+    // candidate only as a hash: hash each and compare.
+    let mut stmt = conn.prepare(
+        "SELECT pk.player_key FROM player_keys pk JOIN streams s ON s.id = pk.stream_id \
+         WHERE s.active = 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut collides = false;
+    while let Some(row) = rows.next()? {
+        let player_key: String = row.get(0)?;
+        if secret::constant_time_eq(&hasher.hash(&player_key), hash_hex) {
+            collides = true;
+        }
+    }
+    if collides {
+        return Err(DbError::Conflict(
+            "stats_key is already used by a player key".into(),
         ));
     }
     Ok(())

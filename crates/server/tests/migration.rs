@@ -719,3 +719,40 @@ fn keys_still_verify_after_a_restart() {
     let snapshot = store.snapshot();
     assert!(snapshot.api_key(&snapshot.hash_key(&admin)).is_some());
 }
+
+#[test]
+fn a_stats_key_equal_to_a_player_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("c.db"), true, false, false, None).unwrap();
+    let (id, stream_stats) = store
+        .create_stream("live_collision", None, None, None, None, 1, None, None)
+        .unwrap();
+    store
+        .set_player_keys_generated(id, &["play_collision"])
+        .unwrap();
+
+    // A player key is accepted as a stats key, so a stats key with the same
+    // text would resolve to two streams: the stream one and the player one.
+    let stats = server::secret::supplied_stats_key(store.hasher(), "play_collision").unwrap();
+    let err = store.set_stats_key(id, stats).unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+    let stats = server::secret::supplied_stats_key(store.hasher(), "play_collision").unwrap();
+    let err = store
+        .set_player_stats_key(id, "play_collision", stats)
+        .unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+
+    // The other direction: a player key equal to an existing stats key.
+    let err = store
+        .set_player_keys_generated(id, &[stream_stats.plaintext.as_str()])
+        .unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+
+    // Nothing was written by the refused calls.
+    assert!(
+        store
+            .snapshot()
+            .stream_by_player("play_collision")
+            .is_some()
+    );
+}
