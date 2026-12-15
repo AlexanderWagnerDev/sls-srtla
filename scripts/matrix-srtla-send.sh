@@ -221,8 +221,10 @@ else
 fi
 # Every uplink must drop out and come back at least once (MIN_FLAPS lowers
 # that for short custom runs).
-# 10#: [[ ]] compares arithmetically, where a leading 0 is octal.
-MIN_FLAPS=$((10#${MIN_FLAPS:-${#UPLINKS[@]}}))
+# 10#: [[ ]] compares arithmetically, where a leading 0 is octal; the sign is
+# stripped first, since 10#+2 is an arithmetic error.
+MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
+MIN_FLAPS=$((10#${MIN_FLAPS#+}))
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
 SRTLA_HOST=127.0.0.1
 UPLINKS_FILE=$WORK/uplinks.txt

@@ -221,9 +221,10 @@ assert)
             m=$(measured)
             if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi
             if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
-            # 10#: [[ ]] compares arithmetically, where a leading 0 is octal;
-            # the values are decimals.
-            if [[ $((10#${m:-0})) -ge $((10#${PROFILE_MIN_KBPS:-50})) ]]; then
+            # 10#: [[ ]] compares arithmetically, where a leading 0 is octal.
+            # The sign is stripped first: 10#+50 is an arithmetic error.
+            min_kbps=${PROFILE_MIN_KBPS:-50}
+            if [[ $((10#${m:-0})) -ge $((10#${min_kbps#+})) ]]; then
               result=pass
               break
             fi
