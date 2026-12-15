@@ -106,7 +106,7 @@ for field in $(doc_fields '/^### `links\[\]`/,/^### Health/p'); do
 done
 
 echo
-if [ "$fail" -ne 0 ]; then
+if [[ "$fail" -ne 0 ]]; then
   echo "docs-check: $fail claim(s) do not match the code"
   exit 1
 fi

@@ -93,7 +93,7 @@ jobs:
             sudo apt-get install -y "${need[@]}"
           fi
       - name: Build the server and the encoder
-        run: cargo build --release --bin sls-srtla --example paced_caller
+        run: cargo build --locked --release --bin sls-srtla --example paced_caller
       - name: Build srtla_send
         if: matrix.transport == 'srtla'
         env:
@@ -104,7 +104,7 @@ jobs:
           git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
           git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
           git -C "$RUNNER_TEMP/srtla_send" log --oneline -1
-          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
       - name: Stream for ${{ inputs.hours }} h
         run: |
           case "$MAX_RSS_GROWTH_PCT" in

@@ -30,7 +30,7 @@ bash "$ROOT/scripts/interop-server.sh" start "$SERVER" "$WORK" || exit 1
 echo "server on 10.0.2.2:$PUBLISH_PORT ($TRANSPORT), stream key $KEY"
 
 before=$(adb shell pm list packages -3 | sort)
-if [ "$KIND" = "xapk" ]; then
+if [[ "$KIND" = "xapk" ]]; then
   unzip -o -q "$APP" -d "$WORK/xapk"
   adb install-multiple -r "$WORK"/xapk/*.apk
 else
@@ -38,7 +38,7 @@ else
 fi
 after=$(adb shell pm list packages -3 | sort)
 PKG=$(comm -13 <(echo "$before") <(echo "$after") | sed 's/package://' | head -1)
-[ -n "$PKG" ] || { echo "::error::no package appeared after install"; exit 1; }
+[[ -n "$PKG" ]] || { echo "::error::no package appeared after install"; exit 1; }
 echo "installed $PKG"
 # First-run dialogs: grant what the app declares, ignore the rest.
 for perm in android.permission.CAMERA android.permission.RECORD_AUDIO; do
@@ -54,7 +54,7 @@ fi
 bash "$ROOT/scripts/interop-server.sh" assert "$WORK" 60
 rc=$?
 
-if [ -n "$ARTIFACTS" ]; then
+if [[ -n "$ARTIFACTS" ]]; then
   mkdir -p "$ARTIFACTS"
   adb exec-out screencap -p > "$ARTIFACTS/android-final.png" 2>/dev/null
   adb logcat -d > "$ARTIFACTS/android-logcat.txt" 2>/dev/null
@@ -64,7 +64,7 @@ if [ -n "$ARTIFACTS" ]; then
   cp "$WORK/config.toml" "$ARTIFACTS/server-config.toml" 2>/dev/null
 fi
 
-if [ "$rc" -ne 0 ]; then
+if [[ "$rc" -ne 0 ]]; then
   echo "--- app logcat ---"
   adb logcat -d | grep -iE "srt|stream|error" | tail -20
 fi

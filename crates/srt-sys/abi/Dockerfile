@@ -24,7 +24,12 @@ RUN apk add --no-cache \
         rust
 
 WORKDIR /src
-COPY . .
+# Only what the build reads: the manifests, the workspace crates and the
+# vendored SRT tree. Copying the whole context would put every local file
+# (including untracked ones) into the image.
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party/srt ./third_party/srt
 
 ENV CARGO_TARGET_DIR=/target
 RUN cargo build --locked --bin sls-srtla

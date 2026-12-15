@@ -11,7 +11,7 @@ SERVER=${1:?usage: conformance-check.sh <server-binary>}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 PID=
-cleanup() { [ -n "${PID:-}" ] && kill -9 "$PID" 2>/dev/null; rm -rf "$WORK"; }
+cleanup() { [[ -n "${PID:-}" ]] && kill -9 "$PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 free_port() {
@@ -60,7 +60,7 @@ probe_status=$?
 python3 "$ROOT/scripts/check_probe.py" "$WORK/probe.json"
 check_status=$?
 
-if [ "$probe_status" -ne 0 ] || [ "$check_status" -ne 0 ]; then
+if [[ "$probe_status" -ne 0 ]] || [[ "$check_status" -ne 0 ]]; then
   echo
   echo "--- probe transcript ---"
   grep -E '^OBS' "$WORK/probe.log" | cut -c1-160

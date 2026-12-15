@@ -61,8 +61,16 @@ def member_names(root, cargo_toml):
     """Package names of the workspace members; each must inherit the version."""
     doc = tomllib.loads(cargo_toml)
     names = []
+    root = os.path.realpath(root)
     for member in doc.get("workspace", {}).get("members", []):
-        path = os.path.join(root, member, "Cargo.toml")
+        member_dir = os.path.realpath(os.path.join(root, member))
+        try:
+            inside = os.path.commonpath([root, member_dir]) == root
+        except ValueError:  # different drives on Windows
+            inside = False
+        if not inside:
+            raise CheckError(f"workspace member '{member}' points outside {root}")
+        path = os.path.join(member_dir, "Cargo.toml")
         with open(path, "rb") as f:
             pkg = tomllib.load(f).get("package", {})
         version = pkg.get("version")

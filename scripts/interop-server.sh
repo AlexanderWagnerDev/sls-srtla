@@ -143,7 +143,7 @@ EOF
     -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
     -d '{"name":"interop-matrix"}' > "$WORK/stream.json"
   KEY=$(sed -n 's/.*"publisher_key":"\([^"]*\)".*/\1/p' "$WORK/stream.json")
-  if [ -z "$KEY" ]; then
+  if [[ -z "$KEY" ]]; then
     echo "::error::stream not created"
     cat "$WORK/stream.json"
     kill -9 "$PID" 2>/dev/null
@@ -193,7 +193,7 @@ assert)
   }
   peak=
   result=fail
-  while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  while [[ "$SECONDS" -lt "$DEADLINE" ]]; do
     case "$EXPECT" in
       live)
         if streams | grep -q '"state":"live"'; then
@@ -204,7 +204,7 @@ assert)
           result=no-media
           media_peak=
           MEDIA_DEADLINE=$((SECONDS + ENCODER_START_S + 3 * WINDOW_S))
-          while [ "$SECONDS" -lt "$MEDIA_DEADLINE" ]; do
+          while [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; do
             sleep 1
             if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
               result=over-limit
@@ -219,18 +219,18 @@ assert)
               break
             fi
             m=$(measured)
-            if [ -n "$m" ] && { [ -z "$media_peak" ] || [ "$m" -gt "$media_peak" ]; }; then media_peak=$m; fi
-            if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
-            if [ "${m:-0}" -ge "${PROFILE_MIN_KBPS:-50}" ]; then
+            if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi
+            if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
+            if [[ "${m:-0}" -ge "${PROFILE_MIN_KBPS:-50}" ]]; then
               result=pass
               break
             fi
           done
           # Media alone is not stability: the publisher must stay live (and
           # within its limit) for a while after its first measured window.
-          if [ "$result" = pass ]; then
+          if [[ "$result" = pass ]]; then
             STABLE_UNTIL=$((SECONDS + STABLE_S))
-            while [ "$SECONDS" -lt "$STABLE_UNTIL" ]; do
+            while [[ "$SECONDS" -lt "$STABLE_UNTIL" ]]; do
               sleep 1
               if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
                 result=over-limit
@@ -263,23 +263,23 @@ assert)
         ;;
     esac
     m=$(measured)
-    if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
+    if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
     sleep 1
   done
   m=$(measured)
-  if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
+  if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
   # The path the publisher took: SRTLA links opened during the run.
   links=$(curl -fsS --max-time 5 "http://127.0.0.1:$API/metrics" 2>/dev/null |
     awk '$1=="srtla_links_added_total"{print $2; exit}')
   echo "transport ${TRANSPORT:-srtla}: SRTLA links added ${links:-unknown}"
-  if [ "$result" = pass ]; then
-    if [ -z "$links" ]; then
+  if [[ "$result" = pass ]]; then
+    if [[ -z "$links" ]]; then
       echo "::error::/metrics did not report srtla_links_added_total; the path cannot be checked"
       result=path
-    elif [ "${TRANSPORT:-srtla}" = srt ] && [ "$links" -gt 0 ]; then
+    elif [[ "${TRANSPORT:-srtla}" = srt ]] && [[ "$links" -gt 0 ]]; then
       echo "::error::a plain SRT cell opened $links SRTLA link(s): the client did not publish plain SRT"
       result=path
-    elif [ "${TRANSPORT:-srtla}" = srtla ] && [ "$links" -eq 0 ]; then
+    elif [[ "${TRANSPORT:-srtla}" = srtla ]] && [[ "$links" -eq 0 ]]; then
       echo "::error::an SRTLA cell opened no SRTLA link: the client bypassed SRTLA"
       result=path
     fi

@@ -21,7 +21,7 @@ SENDER=${1:-$HOME/interop/srtla_send/target/release/srtla_send}
 SERVER=${2:-$HOME/target-srt/release/sls-srtla}
 
 for bin in "$SENDER" "$SERVER"; do
-  if [ ! -x "$bin" ]; then
+  if [[ ! -x "$bin" ]]; then
     echo "interop: missing binary $bin"
     echo "  build the sender: git clone https://github.com/irlserver/srtla_send && cargo build --release"
     echo "  build the server: cargo build --release --bin sls-srtla"
@@ -90,7 +90,7 @@ for _ in $(seq 1 100); do
 done
 
 ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/server.log" | head -1)
-if [ -z "$ADMIN" ]; then echo "no admin key"; cat "$WORK/server.log"; exit 1; fi
+if [[ -z "$ADMIN" ]]; then echo "no admin key"; cat "$WORK/server.log"; exit 1; fi
 
 echo "== create the stream"
 curl -fsS -X POST "http://127.0.0.1:$API_PORT/api/v1/streams" \
@@ -102,7 +102,7 @@ grep -q '"stats_key":"sts_' "$WORK/stream.json" || { echo "stream not created"; 
 STATS_KEY=$(sed -n 's/.*"stats_key":"\([^"]*\)".*/\1/p' "$WORK/stream.json")
 # The server generated a token key; read it back.
 PUBLISHER_KEY=$(sed -n 's/.*"publisher_key":"\([^"]*\)".*/\1/p' "$WORK/stream.json")
-if [ -z "$PUBLISHER_KEY" ]; then echo "no publisher key in the response"; cat "$WORK/stream.json"; exit 1; fi
+if [[ -z "$PUBLISHER_KEY" ]]; then echo "no publisher key in the response"; cat "$WORK/stream.json"; exit 1; fi
 case "$PUBLISHER_KEY" in
   live_*) echo "ok: generated publisher key $PUBLISHER_KEY" ;;
   *) echo "FAIL: expected a generated live_ token, got '$PUBLISHER_KEY'"; exit 1 ;;
@@ -129,7 +129,7 @@ for _ in $(seq 1 100); do
   if grep -qiE 'registered|REG2|REG3|group' "$WORK/sender.log"; then REGISTERED=1; break; fi
   sleep 0.1
 done
-if [ "$REGISTERED" -ne 1 ]; then
+if [[ "$REGISTERED" -ne 1 ]]; then
   echo "FAIL: the sender never registered with our receiver"
   cat "$WORK/sender.log"
   echo "--- server ---"
@@ -149,7 +149,7 @@ for _ in $(seq 1 150); do
   if ! kill -0 "${PIDS[1]}" 2>/dev/null; then break; fi
   sleep 0.1
 done
-if [ "$ESTABLISHED" -ne 1 ]; then
+if [[ "$ESTABLISHED" -ne 1 ]]; then
   echo "FAIL: the sender never completed registration with our receiver"
   tail -30 "$WORK/sender.log"
   exit 1
@@ -285,10 +285,10 @@ LINKS=$(echo "$METRICS" | awk '/^srtla_links /{print $2}')
 ACKS=$(echo "$METRICS" | awk '/^srtla_acks_sent_total /{print $2}')
 FORWARDED=$(echo "$METRICS" | awk '/^srtla_data_forwarded_total /{print $2}')
 
-if [ "${DATAGRAMS:-0}" -lt 10 ]; then echo "FAIL: only ${DATAGRAMS:-0} SRTLA datagrams"; fail=1; fi
-if [ "${LINKS:-0}" -lt 2 ]; then echo "FAIL: only ${LINKS:-0} links registered (expected 2)"; fail=1; fi
-if [ "${ACKS:-0}" -lt 1 ]; then echo "FAIL: no SRTLA ACK was sent to a real sender"; fail=1; fi
-if [ "${FORWARDED:-0}" -lt 1 ]; then echo "FAIL: no data was forwarded upstream"; fail=1; fi
+if [[ "${DATAGRAMS:-0}" -lt 10 ]]; then echo "FAIL: only ${DATAGRAMS:-0} SRTLA datagrams"; fail=1; fi
+if [[ "${LINKS:-0}" -lt 2 ]]; then echo "FAIL: only ${LINKS:-0} links registered (expected 2)"; fail=1; fi
+if [[ "${ACKS:-0}" -lt 1 ]]; then echo "FAIL: no SRTLA ACK was sent to a real sender"; fail=1; fi
+if [[ "${FORWARDED:-0}" -lt 1 ]]; then echo "FAIL: no data was forwarded upstream"; fail=1; fi
 # The encoder must have sent a real amount, not just one packet. Wait for it to
 # finish its budget: the counter is printed when the send loop ends.
 ENCODER_DONE=0
@@ -297,15 +297,15 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 SENT=$(grep -oE 'sent [0-9]+ packets' "$WORK/encoder.log" 2>/dev/null | head -1 | grep -oE '[0-9]+')
-if [ "$ENCODER_DONE" -ne 1 ]; then
+if [[ "$ENCODER_DONE" -ne 1 ]]; then
   echo "FAIL: the encoder did not finish its packet budget"
   tail -5 "$WORK/encoder.log"
   fail=1
-elif [ "${SENT:-0}" -lt 100 ]; then
+elif [[ "${SENT:-0}" -lt 100 ]]; then
   echo "FAIL: the encoder only sent ${SENT:-0} packets"
   fail=1
 fi
-if [ "$fail" -eq 0 ]; then
+if [[ "$fail" -eq 0 ]]; then
   echo "ok: ACKs and forwarded data are non-zero against a real sender (${SENT} packets from the encoder)"
 fi
 
@@ -317,7 +317,7 @@ kill -TERM "${PIDS[0]}" 2>/dev/null || true
 wait "${PIDS[0]}" 2>/dev/null || true
 PIDS=("${PIDS[@]:1}")
 
-if [ "$fail" -ne 0 ]; then
+if [[ "$fail" -ne 0 ]]; then
   echo "INTEROP FAILED"
   echo "--- server log ---"
   tail -50 "$WORK/server.log"

@@ -18,7 +18,7 @@ PORT_EGRESS=14000
 PORT_SRTLA=15000
 
 cleanup() {
-  if [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
+  if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
     kill -TERM "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   fi
@@ -69,7 +69,7 @@ curl -fsS "http://127.0.0.1:$PORT_API/healthz" | tee "$WORK/health.json"
 grep -q '"status":"ok"' "$WORK/health.json"
 
 ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/out.log" | head -1)
-if [ -z "$ADMIN" ]; then echo "no admin key in the log"; cat "$WORK/out.log"; exit 1; fi
+if [[ -z "$ADMIN" ]]; then echo "no admin key in the log"; cat "$WORK/out.log"; exit 1; fi
 
 echo
 echo "== create a stream"
@@ -97,7 +97,7 @@ grep -q '"schema":"stats.v1"' "$WORK/stats.json"
 echo
 echo "== stats without a key is 404"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/stats")
-test "$code" = "404" || { echo "expected 404, got $code"; exit 1; }
+[[ "$code" = "404" ]] || { echo "expected 404, got $code"; exit 1; }
 
 echo "== metrics"
 curl -fsS "http://127.0.0.1:$PORT_API/metrics" | tee "$WORK/metrics.txt" | head -5
@@ -106,7 +106,7 @@ grep -q '# TYPE srt_server_up gauge' "$WORK/metrics.txt"
 echo
 echo "== API without a token is 401"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/api/v1/streams")
-test "$code" = "401" || { echo "expected 401, got $code"; exit 1; }
+[[ "$code" = "401" ]] || { echo "expected 401, got $code"; exit 1; }
 
 echo "== SIGTERM and graceful shutdown"
 START=$(date +%s%N)
@@ -116,9 +116,9 @@ END=$(date +%s%N)
 PID=
 MS=$(( (END - START) / 1000000 ))
 echo "shutdown took ${MS} ms"
-test "$MS" -lt 12000 || { echo "shutdown exceeded 12 s"; exit 1; }
+[[ "$MS" -lt 12000 ]] || { echo "shutdown exceeded 12 s"; exit 1; }
 
 echo "== database survived"
-test -f "$WORK/streams.db" || { echo "database vanished"; exit 1; }
+[[ -f "$WORK/streams.db" ]] || { echo "database vanished"; exit 1; }
 
 echo "SMOKE OK"
