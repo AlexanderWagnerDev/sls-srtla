@@ -96,7 +96,10 @@ jobs:
     # Linux cells wait for no macOS build.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # A Moblin cell builds WebDriverAgent, Moblin and VRMKit on a macOS runner
+    # and boots a simulator; single cells have taken ~48 min. 45 cancelled them
+    # mid-run ("The operation was canceled"), which showed as a red cell.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
