@@ -35,6 +35,8 @@ struct Harness {
     egress: SocketAddr,
     publisher_key: String,
     player_key: String,
+    player_stats_key: String,
+    stats_key: String,
     _dir: tempfile::TempDir,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
@@ -62,18 +64,19 @@ fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("e2e.db");
     let (store, _report) = Store::open(&path, true, false, false, None).unwrap();
-    let (id, _stats) = store
+    let (id, stats) = store
         .create_stream("live_e2e", Some("e2e"), None, None, None, 1, None, None)
         .unwrap();
-    store
-        .set_player_keys(id, &["play_e2e".to_string()])
-        .unwrap();
+    let (player, player_stats) =
+        server::db::PlayerKey::generated(store.hasher(), "play_e2e").unwrap();
+    store.set_player_keys(id, &[player]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = free_addr(free_port());
     config.egress.listen = free_addr(free_port());
     config.srtla.enabled = false;
     config.ingest.latency_ms = 200;
+    config.ingest.max_latency_ms = 5000;
     config.ingest.peer_latency_ms = 200;
     config.egress.latency_ms = 200;
     config.server.shutdown_grace = Duration::from_millis(100);
@@ -96,17 +99,32 @@ fn harness() -> Harness {
         egress: egress.unwrap(),
         publisher_key: "live_e2e".into(),
         player_key: "play_e2e".into(),
+        player_stats_key: player_stats.plaintext,
+        stats_key: stats.plaintext,
         _dir: dir,
         _serial: serial,
     }
 }
 
 fn connect(addr: SocketAddr, streamid: &str) -> (Socket, Result<(), srt::SrtError>) {
+    connect_with_latency(addr, streamid, 200)
+}
+
+/// Connect with the caller's own latency request. SRT negotiates
+/// `max(listener, caller)` for the receive direction, so this is how a sender
+/// asks for more than the server's floor.
+fn connect_with_latency(
+    addr: SocketAddr,
+    streamid: &str,
+    latency_ms: u32,
+) -> (Socket, Result<(), srt::SrtError>) {
     let s = Socket::new().unwrap();
     s.set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)
         .unwrap();
-    s.set_int(srt::ffi::SRTO_RCVLATENCY, 200).unwrap();
-    s.set_int(srt::ffi::SRTO_PEERLATENCY, 200).unwrap();
+    s.set_int(srt::ffi::SRTO_RCVLATENCY, latency_ms as i32)
+        .unwrap();
+    s.set_int(srt::ffi::SRTO_PEERLATENCY, latency_ms as i32)
+        .unwrap();
     s.set_string(srt::ffi::SRTO_STREAMID, streamid).unwrap();
     s.set_bool(srt::ffi::SRTO_RCVSYN, false).unwrap();
     // Session flow control must be wide enough for the test's burst on a 2 s
@@ -157,6 +175,49 @@ fn wait_for<F: FnMut() -> bool>(timeout: Duration, mut f: F) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     false
+}
+
+/// Run one GET through the real API router, returning status and JSON body.
+fn api_get(h: &Harness, uri: &str) -> (u16, serde_json::Value) {
+    let app = server::api::router(h.server.shared());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut req = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                55000,
+            ))));
+        let response = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    })
+}
+
+/// Fetch `/stats` for the harness stream with its stream stats key.
+///
+/// `query` is empty for `stats.v1` or a format flag such as `slsstats`.
+fn stats_body(h: &Harness, query: &str) -> serde_json::Value {
+    let uri = if query.is_empty() {
+        format!("/stats?key={}", h.stats_key)
+    } else {
+        format!("/stats?key={}&{query}", h.stats_key)
+    };
+    let (status, body) = api_get(h, &uri);
+    assert_eq!(status, 200);
+    body
 }
 
 #[test]
@@ -434,6 +495,104 @@ fn a_closed_bitrate_window_carries_libsrts_receive_counters() {
     // Loopback loses nothing, so the window's rate is a measured 0, not null.
     assert_eq!(sample.loss_rate_pct, Some(0.0));
     assert_eq!(sample.health(), Some(1.0));
+    drop(publisher);
+    h.server.shutdown();
+}
+
+/// Before: `stats.v1` reported the configured `ingest.latency_ms` (200) even
+/// when the sender negotiated 500, and no maximum was enforced (a 7000 ms
+/// publisher was accepted).
+#[test]
+fn the_negotiated_publisher_latency_is_reported_and_bounded() {
+    let h = harness();
+    let entry = {
+        let (publisher, err) = connect_with_latency(h.ingest, &h.publisher_key, 500);
+        assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+        assert!(wait_for(Duration::from_secs(5), || {
+            h.server.shared().registry.live_count() == 1
+        }));
+        // SRT negotiates max(listener 200, sender 500).
+        let v = stats_body(&h, "");
+        assert_eq!(
+            v["latency_ms"], 500,
+            "stats.v1 must report the negotiated value"
+        );
+        let sls = stats_body(&h, "slsstats");
+        assert_eq!(sls["publishers"]["live"]["latency"], 500);
+        let entry = h.server.shared().registry.all().into_iter().next().unwrap();
+        drop(publisher);
+        assert!(
+            wait_for(Duration::from_secs(5), || entry.publisher.read().is_none()),
+            "the publisher session was never cleared"
+        );
+        entry
+    };
+
+    // Above `ingest.max_latency_ms` (5000): the connection is closed after
+    // accept, so no publisher session appears.
+    let (_rejected, _err) = connect_with_latency(h.ingest, &h.publisher_key, 7000);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        entry.publisher.read().is_none(),
+        "a publisher above the latency maximum was accepted"
+    );
+
+    // Below the listener's 200 ms floor: SRT raises it to 200.
+    let (low, err) = connect_with_latency(h.ingest, &h.publisher_key, 100);
+    assert_eq!(err, Ok(()), "{err:?}");
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            entry
+                .publisher
+                .read()
+                .as_ref()
+                .is_some_and(|p| p.latency_ms == Some(200))
+        }),
+        "a 100 ms request must be served at the 200 ms floor"
+    );
+    let v = stats_body(&h, "");
+    assert_eq!(v["latency_ms"], 200);
+    drop(low);
+    h.server.shutdown();
+}
+
+/// The stream stats key, a player's own stats key and the player key all
+/// resolve to the same stream through the real router.
+#[test]
+fn every_stats_key_kind_reports_the_same_stream() {
+    let h = harness();
+    let (publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    assert!(h.player_stats_key.starts_with("sts_"));
+    assert_ne!(h.player_stats_key, h.stats_key);
+
+    let mut bodies = Vec::new();
+    for key in [
+        h.stats_key.as_str(),
+        h.player_stats_key.as_str(),
+        h.player_key.as_str(),
+    ] {
+        let (status, body) = api_get(&h, &format!("/stats?key={key}"));
+        assert_eq!(status, 200, "{key}");
+        assert_eq!(body["schema"], "stats.v1", "{key}");
+        assert_eq!(body["publisher_connected"], true, "{key}");
+        bodies.push(body);
+    }
+    // uptime can tick between requests; what identifies the stream and the
+    // negotiated values must be identical.
+    let identity = |v: &serde_json::Value| {
+        (
+            v["stream_id"].clone(),
+            v["publisher"].clone(),
+            v["latency_ms"].clone(),
+            v["state"].clone(),
+        )
+    };
+    assert_eq!(identity(&bodies[0]), identity(&bodies[1]));
+    assert_eq!(identity(&bodies[0]), identity(&bodies[2]));
     drop(publisher);
     h.server.shutdown();
 }

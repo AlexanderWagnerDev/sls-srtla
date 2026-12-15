@@ -763,6 +763,7 @@ mod tests {
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             rtt_ms: std::sync::atomic::AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),

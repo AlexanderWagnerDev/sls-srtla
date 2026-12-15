@@ -202,6 +202,7 @@ assert)
           # in it, and a client may start its encoder after connecting. A
           # connection without media is not a publisher.
           result=no-media
+          media_peak=
           MEDIA_DEADLINE=$((SECONDS + ENCODER_START_S + 3 * WINDOW_S))
           while [ "$SECONDS" -lt "$MEDIA_DEADLINE" ]; do
             sleep 1
@@ -209,11 +210,16 @@ assert)
               result=over-limit
               break
             fi
-            if ! streams | grep -q '"state":"live"'; then
-              result=fail
+            if ! snapshot=$(streams); then
+              # A timed-out API request is not evidence that the publisher left.
+              continue
+            fi
+            if ! grep -q '"state":"live"' <<< "$snapshot"; then
+              result=dropped
               break
             fi
             m=$(measured)
+            if [ -n "$m" ] && { [ -z "$media_peak" ] || [ "$m" -gt "$media_peak" ]; }; then media_peak=$m; fi
             if [ -n "$m" ] && { [ -z "$peak" ] || [ "$m" -gt "$peak" ]; }; then peak=$m; fi
             if [ "${m:-0}" -ge "${PROFILE_MIN_KBPS:-50}" ]; then
               result=pass
@@ -230,9 +236,14 @@ assert)
                 result=over-limit
                 break
               fi
-              if ! streams | grep -q '"state":"live"'; then
+              if ! snapshot=$(streams); then
+                echo "publisher stability could not be verified: API request failed"
+                result=unverified
+                break
+              fi
+              if ! grep -q '"state":"live"' <<< "$snapshot"; then
                 echo "the publisher dropped within ${STABLE_S} s of its first media"
-                result=fail
+                result=dropped
                 break
               fi
             done
@@ -291,7 +302,15 @@ assert)
       exit 1
       ;;
     live:no-media)
-      echo "::error::the publisher connected but sent no media: ${peak:-0} kbit/s, at least ${PROFILE_MIN_KBPS:-50} required"
+      echo "::error::the publisher did not reach the required media rate while live: ${media_peak:-0} kbit/s, at least ${PROFILE_MIN_KBPS:-50} required"
+      exit 1
+      ;;
+    live:dropped)
+      echo "::error::the publisher disconnected before media/stability checks completed"
+      exit 1
+      ;;
+    live:unverified)
+      echo "::error::publisher stability could not be verified because the API failed"
       exit 1
       ;;
     live:over-limit)

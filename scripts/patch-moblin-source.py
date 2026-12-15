@@ -121,6 +121,11 @@ PATCHES = [
             return
         }
         buffer.frameLength = 1024
+        for audioBuffer in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+            if let data = audioBuffer.mData {
+                memset(data, 0, Int(audioBuffer.mDataByteSize))
+            }
+        }
         let start = currentPresentationTimeStamp()
         guard let sampleBuffer = buffer.makeSampleBuffer(start) else {
             return
@@ -149,6 +154,13 @@ def main(root: str, skip_missing: bool = False) -> int:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
+        # Moblin changed its mixer startup from setRunning to updateMixerTimer.
+        # Support both pinned revisions without skipping the simulator audio patch.
+        if rel == AUDIO_UNIT and old not in text:
+            alternate = old.replace("self.mixer?.setRunning(true)", "self.updateMixerTimer()")
+            if alternate in text:
+                old = alternate
+                new = new.replace("self.mixer?.setRunning(true)", "self.updateMixerTimer()")
         if skip_missing and new in text:
             print(f"{path}: already fixed upstream, skipped")
             continue

@@ -84,7 +84,10 @@ pub fn apply(text: &str, config: &mut Config) -> Result<ImportReport, String> {
                 });
             }
             // Latency. SLS has one value per latency direction; this server has a
-            // receiver latency per listener.
+            // receiver latency per listener. `latency_min`/`latency_max` are the
+            // publisher's negotiated latency in SLS (SRTO_LATENCY on the listener,
+            // reject above the maximum), so they set the ingest pair as well as the
+            // egress clamp.
             "latency" => {
                 let ms: u32 = parse_num(&key, &value)?;
                 config.ingest.latency_ms = ms;
@@ -93,12 +96,16 @@ pub fn apply(text: &str, config: &mut Config) -> Result<ImportReport, String> {
             "latency_min" => {
                 let ms: u32 = parse_num(&key, &value)?;
                 config.egress.min_latency_ms = ms;
+                config.ingest.latency_ms = ms;
                 report.applied.push(format!("egress.min_latency_ms = {ms}"));
+                report.applied.push(format!("ingest.latency_ms = {ms}"));
             }
             "latency_max" => {
                 let ms: u32 = parse_num(&key, &value)?;
                 config.egress.max_latency_ms = ms;
+                config.ingest.max_latency_ms = ms;
                 report.applied.push(format!("egress.max_latency_ms = {ms}"));
+                report.applied.push(format!("ingest.max_latency_ms = {ms}"));
             }
             "backlog" => {
                 let n: i32 = parse_num(&key, &value)?;
@@ -304,6 +311,10 @@ server { listen_player 4000; listen_publisher 4001; listen_publisher_srtla 5000;
         assert_eq!(config.srtla.listen.port(), 5000);
         assert_eq!(config.egress.min_latency_ms, 200);
         assert_eq!(config.egress.max_latency_ms, 5000);
+        // SLS sets latency_min as SRTO_LATENCY on the publisher listener and
+        // rejects above latency_max, so the ingest pair follows too.
+        assert_eq!(config.ingest.latency_ms, 200);
+        assert_eq!(config.ingest.max_latency_ms, 5000);
         assert_eq!(config.ingest.backlog, 100);
         assert_eq!(config.server.idle_streams_timeout.as_secs(), 15);
         assert_eq!(config.server.publisher_exit_delay.as_secs(), 10);

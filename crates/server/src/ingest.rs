@@ -32,6 +32,9 @@ pub struct AcceptedPublisher {
     pub takeover: bool,
     pub passphrase: Option<String>,
     pub display_key: String,
+    /// `SRTO_RCVLATENCY` negotiated on the accepted socket, in milliseconds.
+    /// `None` when it could not be read; the stats then use the configured value.
+    pub negotiated_latency_ms: Option<u32>,
 }
 
 /// Which listener a gate protects.
@@ -167,6 +170,7 @@ impl PublisherGate {
                             } else {
                                 publisher_key
                             },
+                            negotiated_latency_ms: None,
                         })
                     }
                 }
@@ -180,11 +184,25 @@ impl PublisherGate {
     }
 
     /// Release one of the accepted slots.
+    ///
+    /// Saturating: a connection rejected after accept may already have been
+    /// counted out, and wrapping to `u64::MAX` would refuse every publisher.
     pub fn release(&self) {
-        // etch_sub is stable on the declared MSRV; 	ry_update is not.
-        let _ = self
-            .accepted
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        // A compare-exchange loop instead of `fetch_update`: that helper is
+        // deprecated on new toolchains and its replacement is younger than the
+        // declared MSRV.
+        let mut current = self.accepted.load(std::sync::atomic::Ordering::Relaxed);
+        while current > 0 {
+            match self.accepted.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Current accepted count.
@@ -198,6 +216,8 @@ impl PublisherGate {
 pub struct Ingest {
     listener: Listener,
     gate: Arc<PublisherGate>,
+    /// Reject a publisher whose negotiated latency is above this; 0 = no limit.
+    max_latency_ms: u32,
     /// Set when the last handshake succeeded; the accept loop reads it.
     last: Arc<parking_lot::Mutex<std::collections::VecDeque<AcceptedPublisher>>>,
 }
@@ -220,6 +240,7 @@ impl Ingest {
         opts: &srt::LiveOptions,
         backlog: i32,
         gate: Arc<PublisherGate>,
+        max_latency_ms: u32,
     ) -> Result<Self, srt::SrtError> {
         let mut listener = Listener::builder()?;
         opts.apply_listener(listener.socket())?;
@@ -250,6 +271,7 @@ impl Ingest {
         Ok(Self {
             listener,
             gate,
+            max_latency_ms,
             last,
         })
     }
@@ -274,19 +296,48 @@ impl Ingest {
     /// peer address. The hook runs during the handshake, so a successful accept
     /// always has a matching `AcceptedPublisher`.
     ///
+    /// Reads the negotiated receive latency (`SRTO_RCVLATENCY`) and closes the
+    /// connection when it exceeds `ingest.max_latency_ms`, like SLS's
+    /// `latency_max` check after accept. A rejected connection is not returned;
+    /// the call continues with the next pending one.
+    ///
     /// # Errors
     /// `SRT_EASYNCRCV` when nothing is pending.
     pub fn accept(&self) -> Result<(Socket, AcceptedPublisher, Option<SocketAddr>), srt::SrtError> {
-        let (socket, peer) = self.listener.accept()?;
-        let accepted = self.last.lock().pop_front();
-        match accepted {
-            Some(a) => Ok((socket, a, peer)),
-            None => {
+        loop {
+            let (socket, peer) = self.listener.accept()?;
+            let Some(mut accepted) = self.last.lock().pop_front() else {
                 // Cannot happen unless the hook was bypassed; refuse rather than
                 // let an unauthenticated socket into the media path.
                 let _ = socket.close();
-                Err(srt::SrtError::from_code(srt::ffi::SRT_EINVPARAM))
+                return Err(srt::SrtError::from_code(srt::ffi::SRT_EINVPARAM));
+            };
+            match socket.get_int(srt::ffi::SRTO_RCVLATENCY) {
+                Ok(ms) => {
+                    let ms = u32::try_from(ms).unwrap_or(0);
+                    accepted.negotiated_latency_ms = Some(ms);
+                    if self.max_latency_ms > 0 && ms > self.max_latency_ms {
+                        tracing::warn!(
+                            peer = %accepted.peer_ip,
+                            latency_ms = ms,
+                            max_latency_ms = self.max_latency_ms,
+                            "rejecting publisher: latency {ms} ms exceeds maximum {} ms",
+                            self.max_latency_ms
+                        );
+                        let _ = socket.close();
+                        self.gate.release();
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %accepted.peer_ip,
+                        error = %e,
+                        "could not read the negotiated latency; accepting"
+                    );
+                }
             }
+            return Ok((socket, accepted, peer));
         }
     }
 
@@ -317,6 +368,7 @@ pub fn publisher_session(
         kick: std::sync::atomic::AtomicBool::new(false),
         bitrate: crate::stats::BitrateWindow::default(),
         srt: crate::stats::SrtReceive::default(),
+        latency_ms: accepted.negotiated_latency_ms,
     })
 }
 

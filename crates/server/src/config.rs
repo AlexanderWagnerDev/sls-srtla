@@ -56,6 +56,7 @@ pub struct ApiRuntime {
     pub rate_limit: u32,
     pub rate_limit_stats: u32,
     pub trust_forwarded_for: bool,
+    pub player_key_as_stats_key: bool,
 }
 
 impl ApiRuntime {
@@ -65,6 +66,7 @@ impl ApiRuntime {
             rate_limit: config.api.rate_limit,
             rate_limit_stats: config.api.rate_limit_stats,
             trust_forwarded_for: config.api.trust_forwarded_for,
+            player_key_as_stats_key: config.api.player_key_as_stats_key,
         }
     }
 }
@@ -79,6 +81,10 @@ pub struct IngestConfig {
     pub backlog: i32,
     /// Negotiated receiver latency in milliseconds.
     pub latency_ms: u32,
+    /// Upper bound for the negotiated receiver latency; 0 means no limit.
+    /// A publisher whose negotiated latency is above it is closed after
+    /// accept, matching SLS's `latency_max`.
+    pub max_latency_ms: u32,
     /// Peer latency offered to senders.
     pub peer_latency_ms: u32,
     /// `SRTO_LOSSMAXTTL`: how many reordered packets SRT tolerates before NAK.
@@ -120,6 +126,7 @@ impl Default for IngestConfig {
             listen: "0.0.0.0:4001".parse().expect("static address"),
             backlog: 128,
             latency_ms: 2000,
+            max_latency_ms: 0,
             peer_latency_ms: 200,
             loss_max_ttl: 30,
             payload_size: 1316,
@@ -275,6 +282,9 @@ pub struct ApiConfig {
     /// Trust `X-Forwarded-For` from a reverse proxy. Off by default: a client can
     /// set the header otherwise.
     pub trust_forwarded_for: bool,
+    /// Accept a player key as a stats key on `/stats?key=`. On by default, so
+    /// the SLS `/stats/<player>` URLs keep working after a rewrite.
+    pub player_key_as_stats_key: bool,
     /// Maximum request body.
     pub max_body_bytes: usize,
 }
@@ -286,6 +296,7 @@ impl Default for ApiConfig {
             rate_limit: 600,
             rate_limit_stats: 120,
             trust_forwarded_for: false,
+            player_key_as_stats_key: true,
             max_body_bytes: 64 * 1024,
         }
     }
@@ -487,6 +498,13 @@ impl Config {
                 "ingest.max_streams must be > 0".into(),
             ));
         }
+        // The listener's own latency is the floor of every negotiation, so a
+        // maximum below it would reject every publisher.
+        if self.ingest.max_latency_ms != 0 && self.ingest.max_latency_ms < self.ingest.latency_ms {
+            return Err(ConfigError::Invalid(
+                "ingest.max_latency_ms is below ingest.latency_ms".into(),
+            ));
+        }
         // libsrt refuses a passphrase shorter than 10 or longer than 79 bytes, and
         // the failure would only surface at the handshake. Reject it at startup.
         if let Some(pass) = self.ingest.effective_passphrase()
@@ -606,6 +624,26 @@ mod tests {
         let mut cfg = Config::default();
         cfg.ingest.loss_max_ttl = -1;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn a_publisher_latency_maximum_below_the_listener_latency_is_refused() {
+        let mut cfg = Config::default();
+        cfg.ingest.latency_ms = 2000;
+        cfg.ingest.max_latency_ms = 1500;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("ingest.max_latency_ms"), "{err}");
+    }
+
+    #[test]
+    fn zero_or_equal_publisher_latency_maximum_is_valid() {
+        let mut cfg = Config::default();
+        cfg.ingest.latency_ms = 2000;
+        cfg.ingest.max_latency_ms = 0;
+        cfg.validate().expect("0 means no limit");
+        cfg.ingest.max_latency_ms = 2000;
+        cfg.validate()
+            .expect("equal to the listener latency is the floor");
     }
 
     #[test]
