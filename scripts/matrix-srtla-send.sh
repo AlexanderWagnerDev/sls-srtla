@@ -131,10 +131,12 @@ ARTIFACTS=${4:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 DURATION=${DURATION_S:-25}
-FLAP_DOWN=${FLAP_DOWN_S:-0}
-FLAP_UP=${FLAP_UP_S:-$FLAP_DOWN}
+# 10#: the values are compared arithmetically in [[ ]], which reads a leading
+# 0 as octal; 0 keeps meaning "disabled".
+FLAP_DOWN=$((10#${FLAP_DOWN_S:-0}))
+FLAP_UP=$((10#${FLAP_UP_S:-$FLAP_DOWN}))
 SAMPLE=${SAMPLE_S:-5}
-RSS_LIMIT=${MAX_RSS_GROWTH_PCT:-0}
+RSS_LIMIT=$((10#${MAX_RSS_GROWTH_PCT:-0}))
 BITRATE=${PROFILE_BITRATE_KBPS:-2500}
 LATENCY=${PROFILE_LATENCY_MS:-500}
 EXPECT=${PROFILE_EXPECT:-live}
