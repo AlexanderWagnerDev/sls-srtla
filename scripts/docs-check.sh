@@ -24,7 +24,8 @@ check() {
 
 echo "== documented routes exist in the router"
 for route in /healthz /readyz /metrics /stats /api/v1/streams /api/v1/sessions \
-             /api/v1/stats /api/v1/api-keys /api/v1/webhooks /api/v1/server; do
+             /api/v1/stats /api/v1/api-keys /api/v1/webhooks /api/v1/server \
+             /api/v1/streams/{id}/players/{player}/rotate-stats-key; do
   check "route $route" grep -qF "\"$route" crates/server/src/api.rs
 done
 
@@ -34,7 +35,7 @@ server_keys="listen backlog latency_ms peer_latency_ms loss_max_ttl payload_size
   max_bitrate_kbps allow_unencrypted passphrase peer_idle_timeout_ms max_streams \
   min_latency_ms max_latency_ms max_players_per_stream max_players_total \
   slow_player_drop_ratio slow_player_window internal_port log_links \
-  rate_limit rate_limit_stats trust_forwarded_for \
+  rate_limit rate_limit_stats trust_forwarded_for player_key_as_stats_key \
   max_body_bytes create_if_missing import_sls backup_before_import \
   access_log_retention_days admin_key_file shutdown_grace worker_threads \
   control_threads publisher_exit_delay idle_streams_timeout webhook_queue \

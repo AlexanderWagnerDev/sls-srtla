@@ -8,7 +8,27 @@
 //! importer is tested against the real schema rather than a guess.
 
 use rusqlite::Connection;
-use server::db::{DbError, Permissions, Store};
+use server::auth::{Auth, BruteForce};
+use server::db::{AuthSnapshot, DbError, Permissions, Store};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The auth layer over a snapshot, for resolving stats keys in tests.
+fn auth_for(snapshot: Arc<AuthSnapshot>) -> Auth {
+    let bf = || BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60));
+    Auth::new(snapshot, None, bf(), bf(), bf())
+}
+
+/// Whether `key` is accepted on `/stats` and resolves to a stream.
+fn stats_resolves(auth: &Auth, key: &str, player_key_mode: bool) -> bool {
+    auth.stats(
+        key,
+        "127.0.0.1".parse().unwrap(),
+        Instant::now(),
+        player_key_mode,
+    )
+    .is_some()
+}
 
 /// Create an SLS 1.5.2 `streams.db` as `SLSDatabase.cpp` does.
 fn sls_fixture(path: &std::path::Path) {
@@ -113,7 +133,14 @@ fn an_sls_database_is_imported_once_and_only_read() {
         .find(|s| s.name.as_deref() == Some("publish/live/feed2"))
         .expect("feed2, found by its old SLS publisher string");
     assert_ne!(feed1.publisher_key, feed2.publisher_key);
-    assert_eq!(feed2.player_keys, vec!["play/feed2".to_string()]);
+    assert_eq!(
+        feed2
+            .player_keys
+            .iter()
+            .map(|p| p.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["play/feed2"]
+    );
     assert_eq!(feed2.description, None);
     // A publisher id that is already a valid token is kept: the sender needs no
     // reconfiguration. Only paths are reissued.
@@ -122,6 +149,42 @@ fn an_sls_database_is_imported_once_and_only_read() {
         .find(|s| s.name.as_deref() == Some("live_existing_token"))
         .expect("the token publisher");
     assert_eq!(token.publisher_key, "live_existing_token");
+
+    // Every imported player got its own stats key, and every old player key
+    // still works as a stats key: an SLS stats URL only needs a proxy rewrite.
+    let auth = auth_for(Arc::clone(&snapshot));
+    let mut stats_hashes = std::collections::HashSet::new();
+    for stream in all {
+        for player in &stream.player_keys {
+            assert_eq!(player.stats_key_hash.len(), 64, "{}", player.key);
+            assert!(!player.stats_key_hint.is_empty(), "{}", player.key);
+            assert_eq!(
+                snapshot.player_stats_stream_id(&player.stats_key_hash),
+                Some(stream.id),
+                "{}",
+                player.key
+            );
+            stats_hashes.insert(player.stats_key_hash.clone());
+        }
+        for player in &stream.player_keys {
+            assert!(
+                stats_resolves(&auth, &player.key, true),
+                "{} must work as a stats key",
+                player.key
+            );
+        }
+    }
+    let player_total: usize = all.iter().map(|s| s.player_keys.len()).sum();
+    assert_eq!(player_total, 4, "one row per SLS player");
+    assert_eq!(
+        stats_hashes.len(),
+        player_total,
+        "every player has a different stats key"
+    );
+    assert!(
+        !stats_resolves(&auth, "play/feed1", false),
+        "api.player_key_as_stats_key = false refuses the player key"
+    );
 
     // The imported API key keeps working: its SHA-256 hash is kept, marked as
     // legacy, and matches the presented key until it is rehashed.
@@ -231,6 +294,69 @@ fn a_schema_newer_than_the_binary_is_refused() {
 }
 
 #[test]
+fn a_database_without_player_stats_columns_is_upgraded_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.db");
+    let (id, stream_stats) = {
+        let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+        let (id, stats) = store
+            .create_stream("live_v1", None, None, None, None, 1, None, None)
+            .unwrap();
+        store.set_player_keys_generated(id, &["play_v1"]).unwrap();
+        (id, stats)
+    };
+
+    // Simulate a pre-release database written before the per-player stats key:
+    // the two columns do not exist. The schema version is unchanged (still 1).
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE player_keys DROP COLUMN stats_key_hash;
+             ALTER TABLE player_keys DROP COLUMN stats_key_hint;",
+        )
+        .unwrap();
+    }
+
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let snapshot = store.snapshot();
+    let stream = snapshot
+        .streams()
+        .iter()
+        .find(|s| s.id == id)
+        .expect("the stream row survived");
+    assert_eq!(stream.player_keys.len(), 1, "the player row survived");
+    let player = &stream.player_keys[0];
+    assert_eq!(player.key, "play_v1");
+    assert_eq!(player.stats_key_hash.len(), 64, "backfilled");
+    assert!(!player.stats_key_hint.is_empty(), "backfilled");
+    assert_eq!(
+        snapshot.stats_stream_id(&stream_stats.hash_hex),
+        Some(id),
+        "the stream stats key is unchanged"
+    );
+    let auth = auth_for(Arc::clone(&snapshot));
+    assert!(stats_resolves(&auth, "play_v1", true));
+    assert!(stats_resolves(&auth, &stream_stats.plaintext, true));
+
+    let conn = Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, server::db::SCHEMA_VERSION);
+    drop(conn);
+
+    // A second start must not rotate the backfilled key.
+    let first = player.stats_key_hash.clone();
+    drop(snapshot);
+    drop(store);
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    assert_eq!(
+        store.snapshot().streams()[0].player_keys[0].stats_key_hash,
+        first
+    );
+}
+
+#[test]
 fn a_first_start_generates_exactly_one_admin_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fresh.db");
@@ -295,9 +421,7 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
     assert!(stats.plaintext.starts_with("sts_"));
     assert_eq!(stats.hash_hex.len(), 64);
 
-    store
-        .set_player_keys(id, &["p1".into(), "p2".into()])
-        .unwrap();
+    store.set_player_keys_generated(id, &["p1", "p2"]).unwrap();
     let snapshot = store.snapshot();
     let stream = snapshot.stream_by_publisher("live_roundtrip").unwrap();
     assert_eq!(stream.player_keys.len(), 2);
@@ -511,6 +635,11 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let stats =
         || server::secret::generate_key(store.hasher(), server::secret::STATS_PREFIX).unwrap();
+    let players = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| server::db::PlayerKey::with_generated_stats(store.hasher(), k).unwrap())
+            .collect::<Vec<_>>()
+    };
     store
         .create_stream_with_stats_key(
             "live_first",
@@ -522,7 +651,7 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
             None,
             None,
             stats(),
-            &["watch".into()],
+            &players(&["watch"]),
         )
         .unwrap();
     // The second stream asks for the same player key: nothing may be written.
@@ -537,7 +666,7 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
             None,
             None,
             stats(),
-            &["own".into(), "watch".into()],
+            &players(&["own", "watch"]),
         )
         .unwrap_err();
     assert!(matches!(err, server::db::DbError::Conflict(_)), "{err}");
@@ -560,7 +689,7 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
             None,
             None,
             stats(),
-            &["own".into()],
+            &players(&["own"]),
         )
         .unwrap();
 }
@@ -589,4 +718,41 @@ fn keys_still_verify_after_a_restart() {
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let snapshot = store.snapshot();
     assert!(snapshot.api_key(&snapshot.hash_key(&admin)).is_some());
+}
+
+#[test]
+fn a_stats_key_equal_to_a_player_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("c.db"), true, false, false, None).unwrap();
+    let (id, stream_stats) = store
+        .create_stream("live_collision", None, None, None, None, 1, None, None)
+        .unwrap();
+    store
+        .set_player_keys_generated(id, &["play_collision"])
+        .unwrap();
+
+    // A player key is accepted as a stats key, so a stats key with the same
+    // text would resolve to two streams: the stream one and the player one.
+    let stats = server::secret::supplied_stats_key(store.hasher(), "play_collision").unwrap();
+    let err = store.set_stats_key(id, stats).unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+    let stats = server::secret::supplied_stats_key(store.hasher(), "play_collision").unwrap();
+    let err = store
+        .set_player_stats_key(id, "play_collision", stats)
+        .unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+
+    // The other direction: a player key equal to an existing stats key.
+    let err = store
+        .set_player_keys_generated(id, &[stream_stats.plaintext.as_str()])
+        .unwrap_err();
+    assert!(matches!(err, DbError::Conflict(_)), "{err}");
+
+    // Nothing was written by the refused calls.
+    assert!(
+        store
+            .snapshot()
+            .stream_by_player("play_collision")
+            .is_some()
+    );
 }

@@ -475,7 +475,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$ARTIFACT_DIR"
-          # The driver's own result is informative only; the server decides.
+          # The driver runs the server's verdict before closing its UI session.
           # Moblin binds one SRTLA connection per physical interface, so a
           # loopback target is unreachable; use the runner's LAN address.
           SERVER_HOST=$(ipconfig getifaddr en0 || route -n get default | awk '/interface:/{print $2}' | xargs ipconfig getifaddr || true)
@@ -489,12 +489,11 @@ jobs:
           # errors) goes into the artifacts: it shows why a connected Moblin
           # sends no media.
           xcrun simctl spawn "$SIMULATOR_UDID" log stream --style compact --level debug \
-            --predicate 'process == "Moblin"' > "$ARTIFACT_DIR/simulator.log" 2>&1 &
+            --predicate 'process == "Moblin" OR process == "Mobs"' > "$ARTIFACT_DIR/simulator.log" 2>&1 &
           SIMLOG=$!
-          "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
-            "$MOBLIN_BUNDLE" "$KEY" "$PUBLISH_PORT" "$ARTIFACT_DIR" || echo "driver: exit $?"
           rc=0
-          bash scripts/interop-server.sh assert "$WORK" 60 || rc=$?
+          INTEROP_WORK="$WORK" "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
+            "$MOBLIN_BUNDLE" "$KEY" "$PUBLISH_PORT" "$ARTIFACT_DIR" || rc=$?
           kill "$SIMLOG" 2>/dev/null || true
           echo "--- simulator log (audio, capture, stream) ---"
           grep -i -E 'audio|capture|microphone|mpegts|srt|stream|error' "$ARTIFACT_DIR/simulator.log" | tail -60 || true

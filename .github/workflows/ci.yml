@@ -241,9 +241,14 @@ jobs:
           NOALBS_VERSION: v2.21.3
         run: |
           mkdir -p /tmp/noalbs-release
-          gh release download "$NOALBS_VERSION" --repo AlexanderWagnerDev/noalbs-linux \
-            --pattern 'noalbs-linux-amd64.tar.gz*' --dir /tmp/noalbs-release
           cd /tmp/noalbs-release
+          # Public release assets do not need the rate-limited GitHub REST API.
+          for asset in noalbs-linux-amd64.tar.gz noalbs-linux-amd64.tar.gz.sha256; do
+            curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+              --connect-timeout 15 --max-time 120 \
+              --output "$asset" \
+              "https://github.com/AlexanderWagnerDev/noalbs-linux/releases/download/$NOALBS_VERSION/$asset"
+          done
           sha256sum -c noalbs-linux-amd64.tar.gz.sha256
           tar xzf noalbs-linux-amd64.tar.gz
       - name: musl loader and libraries for the release binary

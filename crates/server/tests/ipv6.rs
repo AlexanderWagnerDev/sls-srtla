@@ -82,7 +82,7 @@ fn media_flows_over_ipv6_loopback() {
     let (id, _) = store
         .create_stream("live_ipv6test", None, None, None, None, 1, None, None)
         .unwrap();
-    store.set_player_keys(id, &["play_v6".into()]).unwrap();
+    store.set_player_keys_generated(id, &["play_v6"]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, free_v6_port()));

@@ -9,9 +9,9 @@ routes; this document describes the bodies.
 
 | Route | Auth | Body |
 |---|---|---|
-| `GET /stats?key=<stats_key>` | the stream's stats key | `stats.v1` |
-| `GET /stats?key=<stats_key>&slsstats` | the stream's stats key | [SLS shape](#sls-shape-slsstats) |
-| `GET /stats?key=<stats_key>&openirlstats` | the stream's stats key | [OpenIRL shape](#openirl-shape-openirlstats) |
+| `GET /stats?key=<stats_key>` | the stream's stats key, a player's own stats key, or a player key (`api.player_key_as_stats_key`) | `stats.v1` |
+| `GET /stats?key=<stats_key>&slsstats` | as above | [SLS shape](#sls-shape-slsstats) |
+| `GET /stats?key=<stats_key>&openirlstats` | as above | [OpenIRL shape](#openirl-shape-openirlstats) |
 | `GET /stats/{publisher}?key=<stats_key>` | as above, and `{publisher}` must be the key's own publisher | as above |
 | `GET /api/v1/stats/{publisher}` | bearer, `read` | `stats.v1` |
 | `GET /api/v1/stats` | bearer, `admin` | array of `stats.v1`, one per active stream |
@@ -64,7 +64,7 @@ database.
 | `pkt_retrans_total` | integer | packets | Retransmitted packets received since the current publisher connected (`pktRcvRetrans`). Per-link retransmissions are in `links[].retrans_pkts`. `0` until the first window has closed. |
 | `pkt_reorder_distance` | integer | packets | The largest reorder distance libsrt has seen on the publisher socket (`pktReorderDistance`). `0` until the first window has closed. |
 | `rtt_ms` | number or `null` | ms | libsrt's smoothed round-trip time (`SRT_TRACEBSTATS.msRTT`) of the publisher's SRT socket, read each time a bitrate window closes. `null` without a publisher and until the first window has closed. See [RTT](#rtt). |
-| `latency_ms` | integer | ms | The configured receiver latency, `ingest.latency_ms`. It is not the value negotiated with this particular sender. |
+| `latency_ms` | integer | ms | The receiver latency negotiated with the current publisher (`SRTO_RCVLATENCY`, the larger of `ingest.latency_ms` and the sender's request). The configured `ingest.latency_ms` only when no publisher is connected or the socket did not report a value. |
 | `buffer_ms` | integer or `null` | ms | Timespan of acknowledged data in the receive buffer (`msRcvBuf`). With SRT's timestamp-based delivery this sits near `latency_ms` while the stream is healthy; a value well below it means data arrives late. `null` until the first window has closed, without a publisher, and when no window has closed for three window lengths. |
 | `uptime_s` | integer | s | Time since the current publisher connected; `0` without a publisher. |
 | `players` | integer | | Players connected right now. |
@@ -208,6 +208,11 @@ offline:
 ```json
 {"status":"ok","message":"Publisher is currently not streaming"}
 ```
+
+That offline body, with HTTP 200, is exactly what OpenIRL SLS 1.5.2 answers
+(`generate_json_for_publisher`): it sets `status` to `ok` before looking for the
+publisher, so the message is not an error status. The SLS shape keeps its own
+offline body above.
 
 ## Errors on `/stats`
 
