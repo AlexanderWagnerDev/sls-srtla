@@ -930,7 +930,7 @@ fn resolve_players(
                 .collect()
         })
         .unwrap_or_default();
-    let mut players = Vec::with_capacity(inputs.len().min(1024));
+    let mut players = Vec::new();
     let mut plaintext = std::collections::BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
     for input in inputs {
