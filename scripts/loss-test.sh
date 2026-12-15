@@ -114,7 +114,8 @@ EOF
   local SIZE
   SIZE=$(stat -c %s "$WORK/received.ts" 2>/dev/null || echo 0)
   echo "$TRANSPORT, loss ${loss}%: player received ${SIZE} bytes"
-  if [[ -n "${MIN_BYTES:-}" ]] && [[ "$SIZE" -lt "$MIN_BYTES" ]]; then
+  # 10#: [[ ]] compares arithmetically, where a leading 0 is octal.
+  if [[ -n "${MIN_BYTES:-}" ]] && [[ "$SIZE" -lt $((10#${MIN_BYTES})) ]]; then
     echo "FAIL: ${loss}% loss left only ${SIZE} bytes at the player (minimum $MIN_BYTES)"
     echo "--- sender ---"; tail -6 "$WORK/sender.log" 2>/dev/null
     echo "--- encoder ---"; tail -4 "$WORK/ff.log" 2>/dev/null

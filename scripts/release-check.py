@@ -208,6 +208,16 @@ def self_test():
         write("crates/a/Cargo.toml", '[package]\nname = "a"\nversion = "0.2.0"\n')
         expect_error(check, root, "v0.2.0", contains="version.workspace = true")
 
+    # A workspace member may not point outside the repository.
+    with tempfile.TemporaryDirectory() as parent:
+        root = os.path.join(parent, "repo")
+        os.makedirs(root)
+        os.makedirs(os.path.join(parent, "outside"))
+        expect_error(
+            member_names, root, '[workspace]\nmembers = ["../outside"]\n',
+            contains="points outside",
+        )
+
     print("release-check: self-test passed")
 
 

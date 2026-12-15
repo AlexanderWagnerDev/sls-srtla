@@ -133,7 +133,8 @@ def _curl(args, timeout):
     if urllib.parse.urlsplit(args[-1]).scheme not in ("http", "https"):
         raise OSError(f"not an http(s) URL: {args[-1]}")
     return subprocess.run(
-        ["curl", "-fsSL", "--retry", "3", "-A", USER_AGENT, "--max-time", str(timeout), *args],
+        ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
+         "--retry", "3", "-A", USER_AGENT, "--max-time", str(timeout), *args],
         capture_output=True,
         check=False,
     )
@@ -258,6 +259,16 @@ def self_test():
     assert got == root + "apps/IRL%2BPro_3.6.0.xapk", got
     js = '[{"name":"IRLwhatever-v2-2.0.0-alpha.19.apk","type":"file"},{"name":"IRLwhatever-v2-2.0.0-alpha.21.apk","type":"file"}]'
     assert choose(listing_names(js), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever-v2-2.0.0-alpha.21.apk"
+    # A remote name stays a file name: an encoded separator must not escape
+    # the download directory. Only http(s) reaches curl.
+    assert listing_names('<a href="..%2F..%2Fevil.apk">x</a>') == ["evil.apk"]
+    assert local_name("..\\..\\evil.apk") == "evil.apk"
+    try:
+        _curl(["file:///etc/passwd"], 1)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("a non-http(s) URL reached curl")
     print("stage-android-app: self-test passed")
 
 
