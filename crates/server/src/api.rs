@@ -14,7 +14,7 @@
 //! Everything is built from `axum` extractors; no handler touches the database
 //! directly except through the store's methods, which serialise writes.
 
-use crate::db::{Permissions, StreamDef};
+use crate::db::{Permissions, PlayerKey, StreamDef};
 use crate::registry::StreamState;
 use crate::runtime::Shared;
 use crate::stats::{self, SCHEMA};
@@ -159,6 +159,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(get_stream).patch(patch_stream).delete(delete_stream),
         )
         .route("/api/v1/streams/{id}/players", post(add_players))
+        .route(
+            "/api/v1/streams/{id}/players/{player}/rotate-stats-key",
+            post(rotate_player_stats_key),
+        )
         .route(
             "/api/v1/streams/{id}/rotate-stats-key",
             post(rotate_stats_key),
@@ -512,7 +516,12 @@ async fn sls_stats(
         )
             .into_response();
     };
-    let Some(stream) = state.shared.auth.stats(key, ip, Instant::now()) else {
+    let Some(stream) = state.shared.auth.stats(
+        key,
+        ip,
+        Instant::now(),
+        state.shared.api_runtime.load().player_key_as_stats_key,
+    ) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "error"})),
@@ -540,7 +549,12 @@ async fn sls_stats_for(
         )
             .into_response();
     };
-    let Some(stream) = state.shared.auth.stats(key, ip, Instant::now()) else {
+    let Some(stream) = state.shared.auth.stats(
+        key,
+        ip,
+        Instant::now(),
+        state.shared.api_runtime.load().player_key_as_stats_key,
+    ) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "error"})),
@@ -603,6 +617,12 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     // A sample belongs to the connected publisher only.
     let srt = srt.filter(|_| publisher_connected);
     let (bitrate, throughput) = rates.unwrap_or((None, None));
+    // The negotiated latency of the current publisher; the configured value
+    // only when the socket could not report one (or nobody is connected).
+    let negotiated_latency = entry.as_ref().and_then(|e| {
+        let publisher = e.publisher.read();
+        publisher.as_ref().and_then(|p| p.latency_ms)
+    });
     let dropped = counters.as_ref().map_or(0, |c| {
         c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed)
     });
@@ -626,7 +646,7 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         pkt_retrans_total: srt.map_or(0, |s| s.sample.retrans_total),
         pkt_reorder_distance: srt.map_or(0, |s| s.sample.reorder_distance),
         rtt_ms: rtt,
-        latency_ms: shared.config.ingest.latency_ms,
+        latency_ms: negotiated_latency.unwrap_or(shared.config.ingest.latency_ms),
         buffer_ms: srt.and_then(|s| s.buffer_ms()),
         uptime_s: uptime,
         players: players as u32,
@@ -718,8 +738,16 @@ struct StreamView {
     takeover: i32,
     active: bool,
     player_keys: Vec<String>,
+    /// Per player, only the hint of its own stats key. The key is never shown.
+    player_stats_key_hints: Vec<PlayerStatsHint>,
     state: String,
     players: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct PlayerStatsHint {
+    player_key: String,
+    stats_key_hint: String,
 }
 
 impl StreamView {
@@ -738,7 +766,15 @@ impl StreamView {
             max_players: s.max_players,
             takeover: s.takeover,
             active: s.active,
-            player_keys: s.player_keys.clone(),
+            player_keys: s.player_keys.iter().map(|p| p.key.clone()).collect(),
+            player_stats_key_hints: s
+                .player_keys
+                .iter()
+                .map(|p| PlayerStatsHint {
+                    player_key: p.key.clone(),
+                    stats_key_hint: p.stats_key_hint.clone(),
+                })
+                .collect(),
             state,
             players,
         }
@@ -780,8 +816,40 @@ struct CreateStream {
     /// SRT passphrase; encrypted at rest.
     passphrase: Option<String>,
     /// Player keys, any tokens. Omit the field to have one generated (`play_…`);
-    /// send `[]` for a stream without players.
-    player_keys: Option<Vec<String>>,
+    /// send `[]` for a stream without players. An entry is either the player key
+    /// or `{"player_key": …, "stats_key": …}`; each player then gets its own
+    /// stats key (generated when omitted) and every one is shown once in the
+    /// response.
+    player_keys: Option<Vec<PlayerInput>>,
+}
+
+/// One player in a request body.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PlayerInput {
+    /// A bare player key: its stats key is generated.
+    Key(String),
+    /// A player key with an optional own stats key.
+    WithStats {
+        player_key: String,
+        stats_key: Option<String>,
+    },
+}
+
+impl PlayerInput {
+    fn key(&self) -> &str {
+        match self {
+            Self::Key(key) => key,
+            Self::WithStats { player_key, .. } => player_key,
+        }
+    }
+
+    fn stats_key(&self) -> Option<&str> {
+        match self {
+            Self::Key(_) => None,
+            Self::WithStats { stats_key, .. } => stats_key.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -791,6 +859,8 @@ struct CreatedStream {
     /// Shown exactly once.
     stats_key: String,
     player_keys: Vec<String>,
+    /// Player key to its own stats key, shown exactly once.
+    player_stats_keys: std::collections::BTreeMap<String, String>,
 }
 
 /// Validate supplied player keys: token rules, no duplicate in
@@ -826,6 +896,77 @@ fn generated_player_key() -> Result<Vec<String>, Problem> {
     crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Player)
         .map(|k| vec![k])
         .map_err(|e| Problem::server(e.to_string()))
+}
+
+/// Validate the requested players and build the rows to store.
+///
+/// Every player gets a stats key: the supplied one (validated like a stream
+/// stats key), the one it already had on this stream, or a generated `sts_…`.
+/// Replacing a stream's player list must not rotate the keys of players that
+/// stay. Returns the rows and the plaintext keys for the one-time response,
+/// keyed by player.
+fn resolve_players(
+    shared: &Shared,
+    inputs: Vec<PlayerInput>,
+    own: Option<i64>,
+) -> Result<(Vec<PlayerKey>, std::collections::BTreeMap<String, String>), Problem> {
+    let keys: Vec<String> = inputs.iter().map(|p| p.key().to_string()).collect();
+    check_player_keys(shared, &keys, own)?;
+    let hasher = shared.store.hasher();
+    let existing: std::collections::HashMap<String, PlayerKey> = own
+        .and_then(|id| {
+            shared
+                .auth
+                .snapshot()
+                .streams()
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+        })
+        .map(|s| {
+            s.player_keys
+                .into_iter()
+                .map(|p| (p.key.clone(), p))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut players = Vec::new();
+    let mut plaintext = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for input in inputs {
+        if input.stats_key().is_none()
+            && let Some(old) = existing.get(input.key())
+        {
+            if !seen.insert(old.stats_key_hash.clone()) {
+                return Err(Problem::bad_request(format!(
+                    "player `{}` uses the same stats key as another player",
+                    input.key()
+                )));
+            }
+            players.push(old.clone());
+            continue;
+        }
+        let stats = match input.stats_key() {
+            Some(key) => {
+                crate::secret::supplied_stats_key(hasher, key).map_err(Problem::bad_request)?
+            }
+            None => crate::secret::generate_key(hasher, crate::secret::STATS_PREFIX)
+                .map_err(|e| Problem::server(e.to_string()))?,
+        };
+        if !seen.insert(stats.hash_hex.clone()) {
+            return Err(Problem::bad_request(format!(
+                "player `{}` uses the same stats key as another player",
+                input.key()
+            )));
+        }
+        plaintext.insert(input.key().to_string(), stats.plaintext.clone());
+        players.push(PlayerKey {
+            key: input.key().to_string(),
+            stats_key_hash: stats.hash_hex,
+            stats_key_hint: stats.hint,
+        });
+    }
+    Ok((players, plaintext))
 }
 
 fn store_problem(e: crate::db::DbError) -> Problem {
@@ -873,11 +1014,15 @@ async fn create_stream(
     }
     // Player keys are checked up front for a clear error, and written in the same
     // transaction as the stream, so a taken one never leaves a stream behind.
-    let player_keys = match body.player_keys {
-        Some(keys) => keys,
-        None => generated_player_key()?,
+    let player_inputs = match body.player_keys {
+        Some(entries) => entries,
+        None => generated_player_key()?
+            .into_iter()
+            .map(PlayerInput::Key)
+            .collect(),
     };
-    check_player_keys(&state.shared, &player_keys, None)?;
+    let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, None)?;
+    let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
     let secrets = state.shared.config.database.path.with_extension("key");
     let secrets = crate::secret::SecretBox::from_key_file(&secrets).ok();
     let (id, key) = state
@@ -893,7 +1038,7 @@ async fn create_stream(
             body.passphrase.as_deref(),
             secrets.as_ref(),
             stats,
-            &player_keys,
+            &players,
         )
         .map_err(|e| match e {
             crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
@@ -915,6 +1060,7 @@ async fn create_stream(
             publisher_key,
             stats_key: key.plaintext,
             player_keys,
+            player_stats_keys,
         }),
     ))
 }
@@ -1006,14 +1152,17 @@ async fn delete_stream(
 #[derive(Debug, Deserialize)]
 struct PlayerKeys {
     /// The new list, any tokens. Omit the field to replace the list with one
-    /// generated `play_` key.
-    player_keys: Option<Vec<String>>,
+    /// generated `play_` key. An entry is a player key or
+    /// `{"player_key": …, "stats_key": …}`.
+    player_keys: Option<Vec<PlayerInput>>,
 }
 
 #[derive(Debug, Serialize)]
 struct PlayerKeysResult {
     id: i64,
     player_keys: Vec<String>,
+    /// Player key to its own stats key, shown exactly once.
+    player_stats_keys: std::collections::BTreeMap<String, String>,
 }
 
 async fn add_players(
@@ -1034,18 +1183,26 @@ async fn add_players(
     {
         return Err(Problem::not_found("stream"));
     }
-    let player_keys = match body.player_keys {
-        Some(keys) => keys,
-        None => generated_player_key()?,
+    let player_inputs = match body.player_keys {
+        Some(entries) => entries,
+        None => generated_player_key()?
+            .into_iter()
+            .map(PlayerInput::Key)
+            .collect(),
     };
-    check_player_keys(&state.shared, &player_keys, Some(id))?;
+    let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, Some(id))?;
+    let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
     state
         .shared
         .store
-        .set_player_keys(id, &player_keys)
+        .set_player_keys(id, &players)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
-    Ok(Json(PlayerKeysResult { id, player_keys }))
+    Ok(Json(PlayerKeysResult {
+        id,
+        player_keys,
+        player_stats_keys,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1079,23 +1236,7 @@ async fn rotate_stats_key(
     {
         return Err(Problem::not_found("stream"));
     }
-    // The body is optional: an empty request rotates to a generated key, as
-    // before; `{"stats_key":"sts_…"}` sets the operator's own.
-    let supplied = if body.iter().all(u8::is_ascii_whitespace) {
-        None
-    } else {
-        serde_json::from_slice::<RotateStatsKey>(&body)
-            .map_err(|e| Problem::bad_request(format!("invalid JSON body: {e}")))?
-            .stats_key
-    };
-    let stats = match supplied.as_deref() {
-        Some(key) => crate::secret::supplied_stats_key(state.shared.store.hasher(), key)
-            .map_err(Problem::bad_request)?,
-        None => {
-            crate::secret::generate_key(state.shared.store.hasher(), crate::secret::STATS_PREFIX)
-                .map_err(|e| Problem::server(e.to_string()))?
-        }
-    };
+    let stats = rotated_stats_key(&state.shared, &body)?;
     let key = state
         .shared
         .store
@@ -1104,6 +1245,67 @@ async fn rotate_stats_key(
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok(Json(RotatedKey {
         id,
+        stats_key: key.plaintext,
+    }))
+}
+
+/// Parse the optional `{"stats_key": …}` body of a rotate request.
+///
+/// An empty body rotates to a generated key; a supplied one is validated like
+/// any stats key.
+fn rotated_stats_key(shared: &Shared, body: &[u8]) -> Result<crate::secret::GeneratedKey, Problem> {
+    let supplied = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<RotateStatsKey>(body)
+            .map_err(|e| Problem::bad_request(format!("invalid JSON body: {e}")))?
+            .stats_key
+    };
+    match supplied.as_deref() {
+        Some(key) => crate::secret::supplied_stats_key(shared.store.hasher(), key)
+            .map_err(Problem::bad_request),
+        None => crate::secret::generate_key(shared.store.hasher(), crate::secret::STATS_PREFIX)
+            .map_err(|e| Problem::server(e.to_string())),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RotatedPlayerKey {
+    id: i64,
+    player_key: String,
+    stats_key: String,
+}
+
+/// `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`.
+///
+/// Replaces only the player's own stats key. The player key stays valid as a
+/// stats key, and other players of the stream are untouched.
+async fn rotate_player_stats_key(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((id, player)): Path<(i64, String)>,
+    body: axum::body::Bytes,
+) -> Result<Json<RotatedPlayerKey>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    let snapshot = state.shared.auth.snapshot();
+    let Some(stream) = snapshot.streams().iter().find(|s| s.id == id) else {
+        return Err(Problem::not_found("stream"));
+    };
+    if !stream.has_player(&player) {
+        return Err(Problem::not_found("player"));
+    }
+    drop(snapshot);
+    let stats = rotated_stats_key(&state.shared, &body)?;
+    let key = state
+        .shared
+        .store
+        .set_player_stats_key(id, &player, stats)
+        .map_err(store_problem)?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(Json(RotatedPlayerKey {
+        id,
+        player_key: player,
         stats_key: key.plaintext,
     }))
 }
@@ -2332,5 +2534,277 @@ mod tests {
             .await;
             assert_eq!(status, expected, "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn every_player_gets_its_own_stats_key_shown_once_and_only_as_a_hint() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_ps1","player_keys":["play_ps1","play_ps2"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let p1 = created["player_stats_keys"]["play_ps1"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p2 = created["player_stats_keys"]["play_ps2"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(p1.starts_with("sts_") && p2.starts_with("sts_"), "{body}");
+        assert_ne!(p1, p2, "each player gets its own key");
+        let stream_stats = created["stats_key"].as_str().unwrap().to_string();
+
+        // The stream stats key, a player stats key and the player key all
+        // resolve to the stream.
+        for key in [stream_stats.as_str(), p1.as_str(), "play_ps1"] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{key}");
+        }
+        // And every format accepts a player key.
+        for flag in ["slsstats", "openirlstats"] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key=play_ps1&{flag}"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{flag}");
+        }
+
+        // api.player_key_as_stats_key = false refuses only the player key.
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.player_key_as_stats_key = false;
+        shared.api_runtime.store(Arc::new(runtime));
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=play_ps1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={p1}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the player stats key still works");
+
+        // GET shows the hint, never the key.
+        let (status, body) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri(format!("/api/v1/streams/{id}"))
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains(&p1) && !body.contains(&p2),
+            "a stats key must never be returned again: {body}"
+        );
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hints = view["player_stats_key_hints"].as_array().unwrap();
+        assert_eq!(hints.len(), 2);
+        let hint = hints
+            .iter()
+            .find(|h| h["player_key"] == "play_ps1")
+            .unwrap()["stats_key_hint"]
+            .as_str()
+            .unwrap();
+        assert_eq!(hint, &p1.strip_prefix("sts_").unwrap()[..4]);
+    }
+
+    #[tokio::test]
+    async fn a_player_stats_key_is_rotated_and_dropped_with_its_player() {
+        let (app, _shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_r1","player_keys":[{"player_key":"play_r1","stats_key":"sts_myownplayer1"},{"player_key":"play_r2"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        assert_eq!(created["player_stats_keys"]["play_r1"], "sts_myownplayer1");
+        let r2 = created["player_stats_keys"]["play_r2"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let uri = format!("/api/v1/streams/{id}/players/play_r1/rotate-stats-key");
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &uri,
+            r#"{"stats_key":"sts_rotated1"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(field(&body, "stats_key"), "sts_rotated1");
+        // No body: a generated key.
+        let (status, body) = send_json(&app, &admin, "POST", &uri, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rotated = field(&body, "stats_key");
+        assert!(
+            rotated.starts_with("sts_") && rotated != "sts_rotated1",
+            "{body}"
+        );
+        let (status, _) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players/play_none/rotate-stats-key"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A supplied key that duplicates a kept player's key is a 400, not a
+        // store-level 409 after a partial write.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players"),
+            &format!(
+                r#"{{"player_keys":[{{"player_key":"play_r1","stats_key":"{r2}"}},"play_r2"]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // The replaced keys are gone, the player key and the other player stay.
+        for (key, expected) in [
+            ("sts_myownplayer1", StatusCode::NOT_FOUND),
+            ("sts_rotated1", StatusCode::NOT_FOUND),
+            (rotated.as_str(), StatusCode::OK),
+            ("play_r1", StatusCode::OK),
+            (r2.as_str(), StatusCode::OK),
+        ] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+            )
+            .await;
+            assert_eq!(status, expected, "{key}");
+        }
+
+        // Removing play_r1 from the list invalidates its two keys; play_r2 keeps
+        // its stats key because it stays.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players"),
+            r#"{"player_keys":["play_r2"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let kept: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            kept["player_stats_keys"].get("play_r2").is_none(),
+            "a kept player keeps its key, so nothing is returned for it: {body}"
+        );
+        for (key, expected) in [
+            (rotated.as_str(), StatusCode::NOT_FOUND),
+            ("play_r1", StatusCode::NOT_FOUND),
+            (r2.as_str(), StatusCode::OK),
+            ("play_r2", StatusCode::OK),
+        ] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+            )
+            .await;
+            assert_eq!(status, expected, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_player_key_with_a_slash_is_addressed_percent_encoded() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_slash"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        // The SLS import carries player keys unchanged, so `play/feed1` can
+        // exist even though a newly created key may not contain a slash.
+        shared
+            .store
+            .set_player_keys_generated(id, &["play/feed1"])
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+
+        // A raw slash is a path separator and does not reach the route...
+        let (status, _) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players/play/feed1/rotate-stats-key"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // ...`%2F` keeps it one segment, and the extractor decodes it again.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players/play%2Ffeed1/rotate-stats-key"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(field(&body, "stats_key").starts_with("sts_"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_openirl_offline_body_matches_openirl_sls() {
+        let (app, _shared, admin, _dir) = app();
+        let (_, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_off"}"#,
+        )
+        .await;
+        let stats_key = field(&body, "stats_key");
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={stats_key}&openirlstats"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Exactly what OpenIRL SLS 1.5.2 sends: status is set to ok before the
+        // publisher lookup, and the route answers 200 for it.
+        assert_eq!(
+            body,
+            r#"{"status":"ok","message":"Publisher is currently not streaming"}"#
+        );
     }
 }

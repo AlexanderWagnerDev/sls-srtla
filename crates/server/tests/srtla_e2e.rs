@@ -94,7 +94,9 @@ fn srtla_registers_forwards_and_answers() {
             None,
         )
         .unwrap();
-    store.set_player_keys(id, &["play_srtla".into()]).unwrap();
+    store
+        .set_player_keys_generated(id, &["play_srtla"])
+        .unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -217,7 +219,7 @@ fn a_local_process_cannot_publish_to_the_internal_listener() {
     let (id, _stats) = store
         .create_stream("live_realtest", None, None, None, None, 1, None, None)
         .unwrap();
-    store.set_player_keys(id, &["play_real".into()]).unwrap();
+    store.set_player_keys_generated(id, &["play_real"]).unwrap();
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -273,5 +275,99 @@ fn a_local_process_cannot_publish_to_the_internal_listener() {
         }
     }
     assert!(refused, "a non-SRTLA loopback peer must not publish");
+    server.shutdown();
+}
+
+/// Same latency gate on the internal listener that a bonded publisher reaches
+/// through its SRTLA group: a loopback port registered in the group map is the
+/// one thing the gate resolves, so binding the caller to that port stands in for
+/// the group's upstream socket.
+#[test]
+fn the_internal_srtla_listener_rejects_a_publisher_over_the_latency_maximum() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("lat.db"), true, false, false, None).unwrap();
+    let (id, _stats) = store
+        .create_stream("live_latency", None, None, None, None, 1, None, None)
+        .unwrap();
+    store
+        .set_player_keys_generated(id, &["play_latency"])
+        .unwrap();
+
+    let mut config = Config::default();
+    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.egress.listen = free_tcp_addr();
+    config.srtla.enabled = true;
+    config.srtla.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.ingest.latency_ms = 200;
+    config.ingest.max_latency_ms = 5000;
+    config.server.worker_threads = 1;
+    config.server.shutdown_grace = Duration::from_millis(50);
+    config.validate().unwrap();
+
+    let auth = Arc::new(Auth::new(
+        store.snapshot(),
+        None,
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+    ));
+    let server = Server::start(
+        config,
+        Arc::clone(&store),
+        auth,
+        server::srtla_glue::RealPeer::new(),
+    )
+    .unwrap();
+    let internal = server.internal_addr().expect("internal listener");
+    let entry = server.shared().registry.entry(id, "live_latency");
+
+    // The group's uplink as the SRTLA driver would publish it.
+    let connect_as_group = |latency_ms: u32| {
+        let port = free_port();
+        server
+            .shared()
+            .real_peer
+            .bind(port, vec!["203.0.113.9".parse().unwrap()]);
+        let socket = Socket::new().unwrap();
+        socket
+            .set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)
+            .unwrap();
+        socket
+            .set_int(srt::ffi::SRTO_RCVLATENCY, latency_ms as i32)
+            .unwrap();
+        socket
+            .set_int(srt::ffi::SRTO_PEERLATENCY, latency_ms as i32)
+            .unwrap();
+        socket
+            .set_string(srt::ffi::SRTO_STREAMID, "live_latency")
+            .unwrap();
+        let local = AddrStorage::new(&SocketAddr::from(([127, 0, 0, 1], port)));
+        socket.bind(&local).unwrap();
+        let storage = AddrStorage::new(&internal);
+        let rc = unsafe { srt::ffi::srt_connect(socket.as_raw(), storage.as_ptr(), storage.len()) };
+        (socket, rc)
+    };
+
+    let (_too_high, _rc) = connect_as_group(7000);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        entry.publisher.read().is_none(),
+        "the internal listener accepted a publisher above ingest.max_latency_ms"
+    );
+
+    // Positive control: the same path accepts 500 ms, so the rejection above
+    // was the latency gate and not the SRTLA peer rule.
+    let (_ok, _rc) = connect_as_group(500);
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            entry
+                .publisher
+                .read()
+                .as_ref()
+                .is_some_and(|p| p.latency_ms == Some(500))
+        }),
+        "a 500 ms publisher behind a known group must be accepted"
+    );
     server.shutdown();
 }

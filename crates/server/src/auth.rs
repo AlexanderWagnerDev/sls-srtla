@@ -256,22 +256,44 @@ impl Auth {
 
     /// Resolve a stats key to a stream (`DATABASE-AUTH-API.md` §2.1).
     ///
-    /// Returns `None` for an unknown key. The caller answers 404 either way, so a
-    /// probe cannot tell "wrong key" from "no such stream".
+    /// Accepts the stream's stats key, a player's own stats key, and - when
+    /// `player_key_as_stats_key` is set - a player key. Returns `None` for an
+    /// unknown key. The caller answers 404 either way, so a probe cannot tell
+    /// "wrong key" from "no such stream".
     #[must_use]
-    pub fn stats(&self, key: &str, ip: IpAddr, now: Instant) -> Option<StreamDef> {
+    pub fn stats(
+        &self,
+        key: &str,
+        ip: IpAddr,
+        now: Instant,
+        player_key_as_stats_key: bool,
+    ) -> Option<StreamDef> {
         if self.stats.is_banned(ip, now) {
             return None;
         }
         let snapshot = self.snapshot.load();
         // Constant-time comparison against every stored hash: the number of
-        // streams must not leak through timing.
+        // streams must not leak through timing. No early exit, so which class
+        // matched is not visible either.
         let hash = snapshot.hash_key(key);
         let mut found = None;
         for (stored, id) in &snapshot.raw_stats_keys() {
             if secret::constant_time_eq(stored, &hash) {
                 found = Some(*id);
-                break;
+            }
+        }
+        for (stored, id) in &snapshot.raw_player_stats_keys() {
+            if secret::constant_time_eq(stored, &hash) {
+                found = Some(*id);
+            }
+        }
+        if player_key_as_stats_key {
+            for stream in snapshot.streams() {
+                for player in &stream.player_keys {
+                    if secret::constant_time_eq(&player.key, key) {
+                        found = Some(stream.id);
+                    }
+                }
             }
         }
         match found {
@@ -306,16 +328,31 @@ impl AuthSnapshot {
     pub fn raw_stats_keys(&self) -> Vec<(String, i64)> {
         self.stats_keys_public()
     }
+
+    /// Raw (hash, stream id) pairs of the players' stats keys.
+    #[must_use]
+    pub fn raw_player_stats_keys(&self) -> Vec<(String, i64)> {
+        self.player_stats_keys_public()
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::ApiKey;
+    use crate::db::{ApiKey, PlayerKey};
 
     /// One random secret for the whole test binary, shared by every test.
     fn hasher() -> Arc<secret::KeyHasher> {
         static HASHER: std::sync::OnceLock<Arc<secret::KeyHasher>> = std::sync::OnceLock::new();
         Arc::clone(HASHER.get_or_init(|| Arc::new(secret::KeyHasher::ephemeral())))
+    }
+
+    /// A player whose stats key is `sts_of_<key>`.
+    fn player(key: &str) -> PlayerKey {
+        PlayerKey {
+            key: key.to_string(),
+            stats_key_hash: hasher().hash(&format!("sts_of_{key}")),
+            stats_key_hint: "sts_".into(),
+        }
     }
 
     fn stream(id: i64, publisher: &str, players: &[&str]) -> StreamDef {
@@ -331,7 +368,7 @@ mod tests {
             max_players: None,
             takeover: 1,
             active: true,
-            player_keys: players.iter().map(|s| (*s).to_string()).collect(),
+            player_keys: players.iter().map(|s| player(s)).collect(),
         }
     }
 
@@ -486,10 +523,31 @@ mod tests {
     fn the_stats_key_resolves_only_to_its_stream() {
         let a = auth();
         let s = a
-            .stats("sts_test1", ip(), Instant::now())
+            .stats("sts_test1", ip(), Instant::now(), true)
             .expect("valid key");
         assert_eq!(s.id, 1);
-        assert!(a.stats("sts_test2", ip(), Instant::now()).is_none());
+        assert!(a.stats("sts_test2", ip(), Instant::now(), true).is_none());
+    }
+
+    #[test]
+    fn a_players_stats_key_and_its_player_key_resolve_to_the_stream() {
+        let a = auth();
+        assert_eq!(
+            a.stats("sts_of_play_a", ip(), Instant::now(), true)
+                .expect("a player's own stats key")
+                .id,
+            1
+        );
+        assert_eq!(
+            a.stats("play_a", ip(), Instant::now(), true)
+                .expect("the player key is a stats key by default")
+                .id,
+            1
+        );
+        assert!(
+            a.stats("play_a", ip(), Instant::now(), false).is_none(),
+            "api.player_key_as_stats_key=false must refuse the player key"
+        );
     }
 
     #[test]

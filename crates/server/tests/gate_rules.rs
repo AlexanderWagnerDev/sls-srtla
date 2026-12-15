@@ -13,7 +13,7 @@
 //! refuse every SRTLA sender, and both are production failures.
 
 use server::auth::{Auth, BruteForce};
-use server::db::{AuthSnapshot, Permissions, StreamDef};
+use server::db::{AuthSnapshot, Permissions, PlayerKey, StreamDef};
 use server::ingest::{GateKind, PublisherGate};
 use server::registry::Registry;
 use server::srtla_glue::RealPeer;
@@ -35,7 +35,10 @@ fn stream() -> StreamDef {
         max_players: None,
         takeover: 1,
         active: true,
-        player_keys: vec!["play_a".into()],
+        player_keys: vec![
+            PlayerKey::with_generated_stats(&server::secret::KeyHasher::ephemeral(), "play_a")
+                .unwrap(),
+        ],
     }
 }
 
@@ -180,4 +183,16 @@ fn the_publish_mode_from_the_access_control_prefix_is_required() {
         "a caller claiming the play mode must not publish"
     );
     let _ = Permissions::Read;
+}
+
+#[test]
+fn releasing_without_a_taken_slot_does_not_wrap_the_counter() {
+    let g = gate(GateKind::Public, RealPeer::new());
+    assert_eq!(g.in_flight(), 0);
+    g.release();
+    assert_eq!(
+        g.in_flight(),
+        0,
+        "an underflow to u64::MAX would refuse every publisher"
+    );
 }

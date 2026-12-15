@@ -11,8 +11,6 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-14
-
 First working implementation. Pre-release: see
 `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 
@@ -67,14 +65,31 @@ First working implementation. Pre-release: see
 
 - SRT ingest with pre-accept authentication, takeover policies, a listener
   passphrase and bitrate limits.
+- `ingest.max_latency_ms`: a publisher whose negotiated receive latency exceeds
+  it is closed after accept with a warning (`0`, the default, disables the
+  check). `latency_min`/`latency_max` from an `sls.conf` set it together with
+  the publisher latency floor, so a migrated configuration keeps SLS's
+  behaviour.
 - SRT egress with player admission, latency clamping and slow-player eviction.
 - Media worker per stream shard: packet pool, single-copy fan-out, reaping.
 - SRTLA integrated through a loopback-only internal listener with the
   group-to-uplink map, so the real client address reaches the listen callback.
 - SQLite with WAL, fail-closed startup, a one-way SLS import with backup, and an
   import marker.
+- An imported SLS player gets its own stats key; its old player key keeps
+  working as a stats key, so existing stats URLs survive a proxy rewrite.
 - Encrypted stream passphrases with a key file next to the database.
 - Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
+- Player-level stats keys: every player has its own `sts_` key, stored as HMAC
+  hash plus hint in `player_keys` (added in place; an existing pre-release
+  database gets a generated key per player row). It can be supplied or is
+  generated on stream creation and on `POST /api/v1/streams/{id}/players`
+  (a player that stays keeps its key), rotated with
+  `POST /api/v1/streams/{id}/players/{player}/rotate-stats-key`,
+  and is shown once. `GET` responses show only its hint; a removed player's
+  key and stats key stop resolving immediately.
+- `/stats?key=` accepts the stream's stats key, any player's stats key, and any
+  player key (`api.player_key_as_stats_key`, default on) in all three formats.
 - Fixed prefixes for generated keys: publisher keys `live_…`, player keys
   `play_…`, stats keys `sts_…` (was `sk_…`; existing stats keys keep working,
   since only their hash is stored). Keys supplied through the API need no prefix.
@@ -144,6 +159,11 @@ First working implementation. Pre-release: see
   window, and `health` is derived from its loss and too-late drop rates. The
   SLS `pktRcvLoss`/`msRcvBuf` and OpenIRL `buffer` fields carry the real
   values too.
+- `stats`: `latency_ms`, and with it the SLS `latency` and OpenIRL `latency`
+  fields, reported the configured `ingest.latency_ms` instead of the value
+  negotiated with the connected publisher. The negotiated `SRTO_RCVLATENCY` is
+  now stored on the publisher session at accept and reported; the configured
+  value is only the fallback when nothing was read.
 - `api`: `POST /api/v1/api-keys` answered with `"id": 0`; it now returns the
   new key's id.
 - `secret`: API and stats keys are stored as HMAC-SHA-256 under a server secret
@@ -181,5 +201,4 @@ First working implementation. Pre-release: see
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/main...HEAD

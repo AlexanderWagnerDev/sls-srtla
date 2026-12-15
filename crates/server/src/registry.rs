@@ -57,6 +57,9 @@ pub struct PublisherSession {
     /// libsrt's round-trip time estimate for the publisher socket, as f64 bits.
     /// Zero until the worker has refreshed it from `SRT_TRACEBSTATS.msRTT`.
     pub rtt_ms: AtomicU64,
+    /// `SRTO_RCVLATENCY` negotiated with this publisher, in milliseconds;
+    /// `None` when it could not be read at accept.
+    pub latency_ms: Option<u32>,
     /// Requests a kick; the worker closes the socket at the next epoll round.
     pub kick: std::sync::atomic::AtomicBool,
     /// This publisher's last closed bitrate window.
@@ -508,6 +511,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
@@ -537,6 +541,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
@@ -565,6 +570,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
@@ -590,6 +596,7 @@ mod tests {
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),
+                latency_ms: None,
                 kick: std::sync::atomic::AtomicBool::new(false),
                 bitrate: crate::stats::BitrateWindow::default(),
                 srt: crate::stats::SrtReceive::default(),
@@ -664,6 +671,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
@@ -689,6 +697,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
@@ -716,6 +725,7 @@ mod tests {
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
             kick: std::sync::atomic::AtomicBool::new(false),
             bitrate: crate::stats::BitrateWindow::default(),
             srt: crate::stats::SrtReceive::default(),
