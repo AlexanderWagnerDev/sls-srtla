@@ -20,6 +20,7 @@ or srt; <port> is the server's SRTLA port or its SRT ingest port accordingly.
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -70,6 +71,8 @@ options.bundle_id = BUNDLE
 if UDID:
     options.udid = UDID
 options.set_capability("noReset", True)
+# Keep the stream alive while the server evaluates media and stability.
+options.set_capability("shouldTerminateApp", False)
 options.set_capability("newCommandTimeout", 180)
 options.set_capability("autoAcceptAlerts", True)
 # WebDriverAgent is prebuilt by the workflow; launching it on a cold simulator
@@ -167,5 +170,13 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        # Verify the stream before quitting WebDriverAgent; quitting the UI
+        # session can disrupt an otherwise live app on a loaded simulator.
+        work = os.environ.get("INTEROP_WORK")
+        if work:
+            raise SystemExit(subprocess.run(
+                ["bash", "scripts/interop-server.sh", "assert", work, "60"],
+                check=False,
+            ).returncode)
     finally:
         driver.quit()
