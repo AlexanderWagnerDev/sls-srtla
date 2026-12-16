@@ -10,7 +10,7 @@ These rules apply to human contributors and AI agents alike.
   receivers in the wild are AGPL; their code must not influence this project.
 - Changes to Haivision SRT files and `srt-patches/*.patch` stay **MPL-2.0**.
 - Every new source file carries an SPDX header. Markdown, dotfiles,
-  `.github/`, `scripts/` and `examples/` carry none; `REUSE.toml` covers
+  `.github/`, `scripts/`, `examples/` and tests carry none; `REUSE.toml` covers
   them. `reuse lint` must pass.
 - New Rust dependencies must be allowed by `deny.toml`
   (`cargo deny check`).

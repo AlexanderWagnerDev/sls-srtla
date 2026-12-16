@@ -30,7 +30,7 @@ in `docs/IMPLEMENTATION-STATUS.md` before proposing new functionality.
    `// SAFETY:` comment.
 4. No `unwrap`/`expect` on paths that process external input.
 5. SPDX header on every new source file (not on Markdown, dotfiles,
-   `.github/`, `scripts/` or `examples/`; `REUSE.toml` covers those):
+   `.github/`, `scripts/`, `examples/` or tests; `REUSE.toml` covers those):
    ```rust
    // SPDX-License-Identifier: MIT
    // SPDX-FileCopyrightText: 2026 AlexanderWagnerDev

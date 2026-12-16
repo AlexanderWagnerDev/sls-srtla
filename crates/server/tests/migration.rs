@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Migration and startup behaviour: the one-way SLS import, fail-closed opening,
 //! the export shape the API returns, and the constraints that must never be
 //! silently weakened.
