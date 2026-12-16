@@ -19,7 +19,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 113 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 115 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
@@ -43,6 +43,9 @@ projects.
 | `sls.conf` translation | implemented | CLI and parser tests; stream creation remains explicit |
 | SRTLA link metrics | done | jitter, relative delay, throughput, RTT, unique bitrate and share; unique bitrate from a group-wide bounded sequence window (first arrival owns the bytes), share over one window common to the group; tested for duplicates across links, retransmissions, late arrivals, mid-window joins, sequence wrap and the window bound |
 | Webhooks | done | delivered to a real endpoint with a verifiable signature |
+| Hook result to accepted socket | fixed | results were queued in handshake order, so a handshake that libsrt refused after the hook (wrong passphrase) gave its stream to the next connection; now kept by the socket id libsrt passes to the hook and returns from `srt_accept`, with expiry and a cap; end-to-end test with a refused and a following publisher |
+| Player and publisher limits | fixed | `egress.max_players_total` counted admissions and never released them (every player refused after that many connections), `ingest.max_streams` was never enforced; both now count the registry's live players or publishers; end-to-end and gate tests |
+| `streams.takeover = 2` | fixed | was reduced to a boolean and acted like `1`; gate test for both policies |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
 | libsrt log bridge | done | the server installs it at startup (before, libsrt wrote straight to stderr); libsrt logs at warning, or debug when tracing is at debug; the idle `srt_accept` poll ("no pending connection") is forwarded at debug, so it no longer floods the server log |

@@ -194,6 +194,30 @@ First working implementation. Pre-release: see
   planning directory that is not in the repository, and `REUSE.toml` still
   called the vendored libsrt a submodule.
 
+- `ingest`/`egress`: the listen hook's result is matched to the accepted
+  socket by its id instead of by order. A handshake that libsrt refused after
+  the hook (a wrong passphrase) left its result in the queue, and the next
+  publisher or player was given that stream.
+- `egress`: `egress.max_players_total` counted every player ever admitted and
+  never gave a slot back, so after that many connections every player was
+  refused with 429. It now counts the live players.
+- `ingest`: `ingest.max_streams` was never enforced (its counter was never
+  increased). It now counts the streams with a live publisher; a reconnect that
+  replaces a live publisher needs no new slot.
+- `ingest`: `streams.takeover = 2` ("always") behaved like `1` ("same
+  address"), so a publisher reconnecting from another address was refused.
+- `srtla`: the 32-byte KEEPALIVE that `SRTLA.md` lists as valid is echoed
+  instead of dropped, and an unimplemented type in the SRTLA range
+  `0x9000..=0x92FF` is dropped instead of forwarded to libsrt as SRT control.
+- `srt-sys`: `SRT_EPOLL_ET` was `1` (the value of `SRT_EPOLL_IN`) instead of
+  `1 << 31`. Unused so far.
+- `server`: an HTTP API port that cannot be bound stops the start with exit 78
+  before the "ready" line; before, the server ran on without an API.
+- `config`: a duration such as `"400000000000000000m"` that overflows is an
+  error instead of a wrapped value (release) or a panic (debug).
+- `worker`: a player that left between accept and hand-off stayed in the
+  registry and kept its slot.
+
 ### Known gaps
 
 - The `srtla.link.up` and `srtla.link.down` webhook events are accepted but not
