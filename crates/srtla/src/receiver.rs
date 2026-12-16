@@ -630,7 +630,9 @@ pub enum Action {
     Forward {
         /// The group the datagram belongs to.
         group: GroupKey,
-        /// The datagram, unchanged.
+        /// The datagram, unchanged except that a header-only KEEPALIVE,
+        /// SHUTDOWN or ACKACK carries the zero word libsrt requires (see
+        /// [`packet::srt_for_libsrt`]).
         datagram: Vec<u8>,
     },
     /// Send these bytes to this address.
@@ -784,6 +786,9 @@ pub struct Counters {
     pub links_removed: u64,
     pub data_forwarded: u64,
     pub control_forwarded: u64,
+    /// Header-only SRT control packets (KEEPALIVE, SHUTDOWN, ACKACK) that got
+    /// the four zero bytes libsrt requires before they were forwarded.
+    pub control_padded: u64,
     pub acks_sent: u64,
     /// ACK batches the throttle held back.
     pub acks_throttled: u64,
@@ -1252,10 +1257,13 @@ impl Receiver {
             self.counters.data_forwarded += 1;
         } else {
             self.counters.control_forwarded += 1;
+            if packet::is_header_only_control(bytes) {
+                self.counters.control_padded += 1;
+            }
         }
         actions.push(Action::Forward {
             group: group_key,
-            datagram: bytes.to_vec(),
+            datagram: packet::srt_for_libsrt(bytes),
         });
     }
 
@@ -2526,6 +2534,25 @@ mod tests {
             Action::Fanout { datagram: sent, .. } => assert_eq!(sent, &datagram),
             other => panic!("expected fanout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ctrl_header_only_ackack_from_a_link_reaches_srt_with_a_zero_word() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        let mut ackack = vec![0u8; packet::SRT_HEADER_LEN];
+        ackack[0..2].copy_from_slice(&0x8006u16.to_be_bytes());
+        ackack[4..8].copy_from_slice(&7u32.to_be_bytes());
+        let forwarded = forwards(&handle(&mut receiver, from, &ackack, now));
+        let mut expected = ackack.clone();
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(forwarded, vec![(group, expected)]);
+        assert_eq!(receiver.counters().control_padded, 1);
+        // A control packet with a payload passes unchanged and is not counted.
+        let forwarded = forwards(&handle(&mut receiver, from, &control_packet(), now));
+        assert_eq!(forwarded, vec![(group, control_packet())]);
+        assert_eq!(receiver.counters().control_padded, 1);
     }
 
     #[test]

@@ -148,6 +148,8 @@ impl Server {
                 bitrate_window: config.limits.bitrate_window,
                 disconnect_on_bitrate: config.limits.bitrate_action
                     == crate::config::BitrateAction::Disconnect,
+                loss_max_ttl: config.ingest.loss_max_ttl,
+                loss_report_max: Duration::from_millis(u64::from(config.ingest.loss_report_max_ms)),
             };
             let (handle, thread) = worker::spawn(cfg, Arc::clone(&registry))
                 .map_err(|e| StartError::Io(e.to_string()))?;
@@ -334,6 +336,11 @@ impl Server {
             || next.ingest.passphrase != before.ingest.passphrase
         {
             needs_restart.push("latency or passphrase");
+        }
+        if next.ingest.loss_max_ttl != before.ingest.loss_max_ttl
+            || next.ingest.loss_report_max_ms != before.ingest.loss_report_max_ms
+        {
+            needs_restart.push("ingest.loss_max_ttl or ingest.loss_report_max_ms");
         }
         if next.server.worker_threads != before.server.worker_threads {
             needs_restart.push("server.worker_threads");

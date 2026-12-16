@@ -296,7 +296,8 @@ written against:
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
  "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
  "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
- "pkt_reorder_distance":2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
+ "pkt_reorder_distance":2,"pkt_reorder_tolerance":2,"pkt_belated_total":1,
+ "belated_avg_ms":14.2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
  "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
  "health":0.99}
 ```

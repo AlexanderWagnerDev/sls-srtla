@@ -598,7 +598,9 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             // this publisher; throughput_kbps the average since it connected.
             let now = Instant::now();
             let rates = publisher.as_ref().map(|p| {
-                let window = p.bitrate.kbps(now);
+                let window =
+                    p.bitrate
+                        .kbps_since(now, p.started, shared.config.limits.bitrate_window);
                 let average = average_kbps(
                     p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
                     p.uptime(),
@@ -645,6 +647,9 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         pkt_dropped_total: dropped,
         pkt_retrans_total: srt.map_or(0, |s| s.sample.retrans_total),
         pkt_reorder_distance: srt.map_or(0, |s| s.sample.reorder_distance),
+        pkt_reorder_tolerance: srt.map_or(0, |s| s.sample.reorder_tolerance),
+        pkt_belated_total: srt.map_or(0, |s| s.sample.belated_total),
+        belated_avg_ms: srt.and_then(|s| s.sample.belated_avg_ms),
         rtt_ms: rtt,
         latency_ms: negotiated_latency.unwrap_or(shared.config.ingest.latency_ms),
         buffer_ms: srt.and_then(|s| s.buffer_ms()),

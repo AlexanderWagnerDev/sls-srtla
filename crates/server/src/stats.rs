@@ -37,6 +37,12 @@ pub struct StreamStats {
     pub pkt_dropped_total: u64,
     pub pkt_retrans_total: u64,
     pub pkt_reorder_distance: u64,
+    /// Reorder tolerance libsrt applies right now, in packets.
+    pub pkt_reorder_tolerance: u64,
+    /// Packets that came too late to be used and were discarded.
+    pub pkt_belated_total: u64,
+    /// Smoothed lateness of those packets, in ms; `null` until one arrived.
+    pub belated_avg_ms: Option<f64>,
     pub rtt_ms: Option<f64>,
     pub latency_ms: u32,
     pub buffer_ms: Option<u32>,
@@ -350,6 +356,17 @@ impl BitrateWindow {
             .store(clock_ms(now), std::sync::atomic::Ordering::Release);
     }
 
+    /// Current bitrate including the initial warm-up of this publisher.
+    /// A session with no closed window expires after three configured windows,
+    /// using the same minimum window length as the existing stale-sample rule.
+    #[must_use]
+    pub fn kbps_since(&self, now: Instant, started: Instant, window: Duration) -> Option<u64> {
+        self.kbps(now).or_else(|| {
+            let limit = window.max(Duration::from_secs(1)).saturating_mul(3);
+            (now.saturating_duration_since(started) > limit).then_some(0)
+        })
+    }
+
     /// kbit/s of the last closed window. `None` before the first one;
     /// `Some(0)` when no window has closed for three window lengths, because
     /// the worker closes windows only when media arrives.
@@ -478,6 +495,17 @@ pub struct SrtSample {
     /// Largest reorder distance libsrt observed, in packets
     /// (`pktReorderDistance`).
     pub reorder_distance: u64,
+    /// Reorder tolerance libsrt currently applies before it reports a gap,
+    /// in packets (`pktReorderTolerance`). It moves between 0 and
+    /// `SRTO_LOSSMAXTTL` as libsrt sees reordered packets.
+    pub reorder_tolerance: u64,
+    /// Packets that arrived after their sequence number was already
+    /// acknowledged or delivered and were discarded (`pktRcvBelated`).
+    pub belated_total: u64,
+    /// libsrt's smoothed lateness of those packets behind their delivery time
+    /// (`pktRcvAvgBelatedTime`), in ms; `None` while no packet was belated,
+    /// because libsrt reports 0 then, which is not a measurement.
+    pub belated_avg_ms: Option<f64>,
     /// Timespan of acknowledged data in the receive buffer (`msRcvBuf`).
     pub buffer_ms: u32,
     /// Missing packets in this window as a percentage of the packets expected
@@ -508,6 +536,11 @@ impl SrtSample {
             loss_total: now.loss,
             retrans_total: n(stats.pkt_rcv_retrans),
             reorder_distance: n(stats.pkt_reorder_distance),
+            reorder_tolerance: n(stats.pkt_reorder_tolerance),
+            belated_total: n(stats.pkt_rcv_belated),
+            belated_avg_ms: (stats.pkt_rcv_belated > 0
+                && stats.ms_rcv_avg_belated_time.is_finite())
+            .then_some(stats.ms_rcv_avg_belated_time),
             buffer_ms: u32::try_from(stats.ms_rcv_buf.max(0)).unwrap_or(u32::MAX),
             loss_rate_pct: pct(loss),
             drop_rate_pct: pct(drop),
@@ -650,6 +683,20 @@ mod tests {
     }
 
     #[test]
+    fn initial_bitrate_expires_using_the_configured_session_window() {
+        let w = BitrateWindow::default();
+        let start = Instant::now();
+        let len = Duration::from_secs(7);
+        assert_eq!(w.kbps_since(start + len * 3, start, len), None);
+        let expired = start + len * 3 + Duration::from_millis(1);
+        assert_eq!(w.kbps_since(expired, start, len), Some(0));
+        w.record(1700, len, expired);
+        assert_eq!(w.kbps_since(expired, start, len), Some(1700));
+        let next = BitrateWindow::default();
+        assert_eq!(next.kbps_since(expired, expired, len), None);
+    }
+
+    #[test]
     fn bitrate_is_zero_when_no_window_closed_for_three_window_lengths() {
         let w = BitrateWindow::default();
         let t0 = Instant::now();
@@ -708,6 +755,9 @@ mod tests {
             pkt_dropped_total: 0,
             pkt_retrans_total: 4,
             pkt_reorder_distance: 0,
+            pkt_reorder_tolerance: 0,
+            pkt_belated_total: 0,
+            belated_avg_ms: None,
             rtt_ms: Some(41.2),
             latency_ms: 2000,
             buffer_ms: Some(120),
@@ -742,6 +792,9 @@ mod tests {
             pkt_dropped_total: 3,
             pkt_retrans_total: 4,
             pkt_reorder_distance: 0,
+            pkt_reorder_tolerance: 0,
+            pkt_belated_total: 0,
+            belated_avg_ms: None,
             rtt_ms: Some(41.2),
             latency_ms: 2000,
             buffer_ms: Some(120),
@@ -799,6 +852,9 @@ mod tests {
             pkt_dropped_total: 0,
             pkt_retrans_total: 0,
             pkt_reorder_distance: 0,
+            pkt_reorder_tolerance: 0,
+            pkt_belated_total: 0,
+            belated_avg_ms: None,
             rtt_ms: None,
             latency_ms: 2000,
             buffer_ms: None,
@@ -828,6 +884,9 @@ mod tests {
             pkt_dropped_total: 0,
             pkt_retrans_total: 0,
             pkt_reorder_distance: 0,
+            pkt_reorder_tolerance: 0,
+            pkt_belated_total: 0,
+            belated_avg_ms: None,
             rtt_ms: None,
             latency_ms: 2000,
             buffer_ms: None,
@@ -870,9 +929,24 @@ mod tests {
             pkt_rcv_drop_total: drop,
             pkt_rcv_retrans: 7,
             pkt_reorder_distance: 3,
+            pkt_reorder_tolerance: 12,
+            pkt_rcv_belated: 4,
+            ms_rcv_avg_belated_time: 35.5,
             ms_rcv_buf: 1980,
             ..srt::Stats::default()
         }
+    }
+
+    #[test]
+    fn belated_average_is_null_until_a_packet_was_belated() {
+        let stats = srt::Stats {
+            pkt_rcv_belated: 0,
+            ms_rcv_avg_belated_time: 0.0,
+            ..srt::Stats::default()
+        };
+        let sample = SrtSample::from_window(&stats, None);
+        assert_eq!(sample.belated_total, 0);
+        assert_eq!(sample.belated_avg_ms, None);
     }
 
     #[test]
@@ -892,6 +966,9 @@ mod tests {
         assert_eq!(second.loss_total, 10);
         assert_eq!(second.retrans_total, 7);
         assert_eq!(second.reorder_distance, 3);
+        assert_eq!(second.reorder_tolerance, 12);
+        assert_eq!(second.belated_total, 4);
+        assert_eq!(second.belated_avg_ms, Some(35.5));
         assert_eq!(second.buffer_ms, 1980);
         assert_eq!(second.health(), Some(1.0));
         assert_eq!(rx.latest(), Some(second));
