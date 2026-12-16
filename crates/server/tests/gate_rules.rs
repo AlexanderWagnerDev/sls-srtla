@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
 //! The internal gate's decision logic, tested directly.
 //!
 //! `srtla_e2e` proves the wiring: a loopback caller from an unknown port is refused.

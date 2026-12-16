@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Print a licence inventory of every crate in the dependency graph, grouped by
 # licence identifier, so a human can eyeball the list against deny.toml.
 #

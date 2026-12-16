@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Epoll: one wait loop for SRT sockets plus a wake pipe.
 //!
 //! libsrt's epoll is not the OS epoll: it also wakes on internal events such as

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Socket address conversion between `std::net` and the C `sockaddr` forms.
 //!
 //! libsrt needs `sockaddr_in`/`sockaddr_in6` with a correctly sized `socklen_t`.

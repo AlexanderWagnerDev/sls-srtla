@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Documentation claims that can be checked mechanically.
 #
 # Docs drift silently: an example config key that no longer exists, a route that was

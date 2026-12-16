@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
 //! The publisher listener's SRT passphrase must actually be enforced.
 //!
 //! A configured passphrase that the server never applies is worse than none: the

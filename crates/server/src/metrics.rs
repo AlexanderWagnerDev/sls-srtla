@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Prometheus text exposition, written by hand.
 //!
 //! The plan explicitly allows this: a metrics dependency would add a tree of

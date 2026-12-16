@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Throughput and latency measurement over real SRT sockets, in one process.
 //!
 //! It answers the questions that matter without needing a second machine:

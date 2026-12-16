@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # HTTP API
 
 Two shapes live side by side:

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Operations
 
 ## Deployment shape

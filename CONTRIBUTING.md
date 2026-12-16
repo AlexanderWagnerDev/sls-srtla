@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Contributing
 
 These rules apply to human contributors and AI agents alike.
@@ -10,8 +9,9 @@ These rules apply to human contributors and AI agents alike.
 - Do **not** add code under an incompatible license to an MIT file. Many SRTLA
   receivers in the wild are AGPL; their code must not influence this project.
 - Changes to Haivision SRT files and `srt-patches/*.patch` stay **MPL-2.0**.
-- Every new file carries an SPDX header, or is covered by an entry in
-  `REUSE.toml`. `reuse lint` must pass.
+- Every new source file carries an SPDX header. Markdown, dotfiles,
+  `.github/`, `scripts/`, `examples/` and tests carry none; `REUSE.toml` covers
+  them. `reuse lint` must pass.
 - New Rust dependencies must be allowed by `deny.toml`
   (`cargo deny check`).
 - Whether a sign-off (DCO) or a contributor agreement is required has not been

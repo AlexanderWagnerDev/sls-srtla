@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! A minimal SRTLA forwarder: listen for bonded SRT, forward to one SRT endpoint.
 //!
 //! Used by the interop test; it is the smallest thing that exercises the real

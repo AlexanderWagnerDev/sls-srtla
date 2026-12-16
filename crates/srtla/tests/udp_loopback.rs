@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
-
 //! End-to-end tests over real UDP loopback sockets.
 //!
 //! Each test drives a [`Driver`] in the test thread and talks to it from plain

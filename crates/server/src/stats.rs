@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! `stats.v1`: honest, versioned statistics.
 //!
 //! Rules from `docs/STATISTICS.md` that the code enforces:

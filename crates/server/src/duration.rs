@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Serde helper for durations written as `"500ms"`, `"10s"`, `"2m"` or `"1h"`.
 //!
 //! A bare number is read as seconds, so `latency = 2000` and

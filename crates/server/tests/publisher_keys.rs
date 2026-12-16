@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
 //! A publisher key is one opaque token, and the handshake must compare it exactly.
 //!
 //! Keys are generated as `live_…` (OpenRTMP, OpenIRL) and compared to one database

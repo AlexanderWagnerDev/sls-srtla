@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Live smoke test: start the release binary with a development configuration,
 # create a stream through the API, verify the stats route and the metrics, and
 # stop the server with SIGTERM.
