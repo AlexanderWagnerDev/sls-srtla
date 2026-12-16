@@ -587,8 +587,8 @@ impl Worker {
         self.bound_loss_reports();
     }
 
-    /// Keep each publisher's loss-report wait within `ingest.loss_report_max_ms`
-    /// by adapting `SRTO_LOSSMAXTTL` to its packet rate, see [`LossTtl`].
+    /// Aim for `ingest.loss_report_max_ms` by adapting each publisher's
+    /// `SRTO_LOSSMAXTTL` to its packet rate, see [`LossTtl`].
     fn bound_loss_reports(&mut self) {
         let now = Instant::now();
         for (stream_id, conn) in &mut self.publishers {
@@ -609,7 +609,10 @@ impl Worker {
                 continue;
             };
             match conn.socket.set_int(srt::ffi::SRTO_LOSSMAXTTL, ttl) {
-                Ok(()) => tracing::debug!(stream = *stream_id, ttl, "loss report wait adapted"),
+                Ok(()) => {
+                    conn.loss_ttl.applied(ttl);
+                    tracing::debug!(stream = *stream_id, ttl, "loss report wait adapted");
+                }
                 Err(e) => {
                     tracing::debug!(stream = *stream_id, error = %e, "cannot set SRTO_LOSSMAXTTL")
                 }

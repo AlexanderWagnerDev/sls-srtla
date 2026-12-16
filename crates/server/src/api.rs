@@ -598,7 +598,9 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             // this publisher; throughput_kbps the average since it connected.
             let now = Instant::now();
             let rates = publisher.as_ref().map(|p| {
-                let window = p.bitrate.kbps(now);
+                let window =
+                    p.bitrate
+                        .kbps_since(now, p.started, shared.config.limits.bitrate_window);
                 let average = average_kbps(
                     p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
                     p.uptime(),

@@ -80,7 +80,8 @@ impl LossTtl {
     /// packets it stores, not for duplicates, so the total including
     /// duplicates would overstate the rate and stretch the wait.
     ///
-    /// Returns the new `SRTO_LOSSMAXTTL` when the socket should change. A
+    /// Returns the proposed `SRTO_LOSSMAXTTL` when the socket should change.
+    /// Call [`Self::applied`] only after the socket accepts it. A
     /// smaller value is applied at once, so a falling rate shortens the wait
     /// immediately. A larger value is applied only when it is at least a
     /// quarter above the current one: libsrt resets its adaptive tolerance
@@ -104,11 +105,16 @@ impl LossTtl {
         let grows_enough = 4 * i64::from(target) >= 5 * i64::from(self.current);
         let change = target < self.current || grows_enough;
         if change && target != self.current {
-            self.current = target;
             Some(target)
         } else {
             None
         }
+    }
+
+    /// Record a successful socket option update. Failed updates leave the
+    /// applied value unchanged, so the next measurement can retry them.
+    pub fn applied(&mut self, ttl: i32) {
+        self.current = ttl;
     }
 
     /// The packets that arrive within the budget at the measured rate, rounded
@@ -135,7 +141,11 @@ mod tests {
     fn second(ttl: &mut LossTtl, total: &mut i64, at: &mut Instant, pps: i64) -> Option<i32> {
         *total += pps;
         *at += Duration::from_secs(1);
-        ttl.observe(*total, *at)
+        let target = ttl.observe(*total, *at);
+        if let Some(value) = target {
+            ttl.applied(value);
+        }
+        target
     }
 
     fn started(cap: i32) -> (LossTtl, i64, Instant) {
@@ -147,6 +157,17 @@ mod tests {
             "the first reading is only a baseline"
         );
         (ttl, 0, at)
+    }
+
+    #[test]
+    fn failed_socket_update_leaves_applied_value_and_can_retry() {
+        let (mut ttl, _, at) = started(30);
+        assert_eq!(ttl.observe(100, at + MEASURE_EVERY), Some(5));
+        assert_eq!(ttl.current(), 30);
+        assert_eq!(ttl.observe(200, at + MEASURE_EVERY * 2), Some(5));
+        ttl.applied(5);
+        assert_eq!(ttl.current(), 5);
+        assert_eq!(ttl.observe(300, at + MEASURE_EVERY * 3), None);
     }
 
     #[test]

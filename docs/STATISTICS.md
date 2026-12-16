@@ -25,7 +25,8 @@ updates. The libsrt values (`rtt_ms`, the `pkt_*` counters except
 socket each time a bitrate window closes (`limits.bitrate_window`, default 5 s),
 so they are `null` or `0` until the first window has closed. The worker closes
 windows only while media arrives: when no window has closed for three window
-lengths, `bitrate_kbps` reads `0` and `pkt_loss_rate`, `buffer_ms` and
+lengths (measured from connection time before the first window),
+`bitrate_kbps` reads `0` and `pkt_loss_rate`, `buffer_ms` and
 `health` read `null` until the next window closes. The `_total` counters keep
 their values. Nothing is cached between requests, and nothing is stored in the
 database.
@@ -56,7 +57,7 @@ database.
 | `schema` | string | | Always `"stats.v1"`. |
 | `publisher` | string | | The stream's publisher key. |
 | `stream_id` | integer | | The stream's database id. |
-| `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` until the first window has closed and while no publisher is connected. `0` when the publisher is connected but no window has closed for three window lengths (at least 3 s), because windows only close when media arrives. |
+| `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` during initial warm-up and while no publisher is connected. `0` when the connected publisher has not closed a window for three configured window lengths (at least 3 s), measured from connection time before the first window and from the last closed window thereafter. |
 | `throughput_kbps` | integer or `null` | kbit/s | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket. |
 | `pkt_loss_total` | integer | packets | Packets libsrt detected as missing since the current publisher connected (`pktRcvLossTotal`). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed. |
 | `pkt_loss_rate` | number or `null` | percent | Missing packets in the **last closed window** as a share of the packets expected in it: lost / (received unique + lost) × 100. `null` before the first window, without a publisher, when the window expected no packets, and when no window has closed for three window lengths. |

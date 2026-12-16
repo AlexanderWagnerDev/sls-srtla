@@ -356,6 +356,17 @@ impl BitrateWindow {
             .store(clock_ms(now), std::sync::atomic::Ordering::Release);
     }
 
+    /// Current bitrate including the initial warm-up of this publisher.
+    /// A session with no closed window expires after three configured windows,
+    /// using the same minimum window length as the existing stale-sample rule.
+    #[must_use]
+    pub fn kbps_since(&self, now: Instant, started: Instant, window: Duration) -> Option<u64> {
+        self.kbps(now).or_else(|| {
+            let limit = window.max(Duration::from_secs(1)).saturating_mul(3);
+            (now.saturating_duration_since(started) > limit).then_some(0)
+        })
+    }
+
     /// kbit/s of the last closed window. `None` before the first one;
     /// `Some(0)` when no window has closed for three window lengths, because
     /// the worker closes windows only when media arrives.
@@ -669,6 +680,20 @@ mod tests {
     fn bitrate_is_unknown_until_a_window_closed() {
         let w = BitrateWindow::default();
         assert_eq!(w.kbps(Instant::now()), None);
+    }
+
+    #[test]
+    fn initial_bitrate_expires_using_the_configured_session_window() {
+        let w = BitrateWindow::default();
+        let start = Instant::now();
+        let len = Duration::from_secs(7);
+        assert_eq!(w.kbps_since(start + len * 3, start, len), None);
+        let expired = start + len * 3 + Duration::from_millis(1);
+        assert_eq!(w.kbps_since(expired, start, len), Some(0));
+        w.record(1700, len, expired);
+        assert_eq!(w.kbps_since(expired, start, len), Some(1700));
+        let next = BitrateWindow::default();
+        assert_eq!(next.kbps_since(expired, expired, len), None);
     }
 
     #[test]
