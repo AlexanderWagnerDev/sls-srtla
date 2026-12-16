@@ -12,13 +12,13 @@
 
 use crate::auth::{Auth, PlayerAuth};
 use crate::db::StreamDef;
+use crate::handshake::Pending;
 use crate::registry::{PlayerSession, Registry, StreamState};
 use crate::worker::WorkerHandle;
 use srt::listener::{Decision, HandshakeInfo, Listener};
 use srt::{RejectReason, Socket};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// A player that passed the gate.
@@ -40,7 +40,6 @@ pub struct PlayerGate {
     min_latency_ms: u32,
     max_latency_ms: u32,
     per_stream_limit: usize,
-    in_flight: AtomicU64,
 }
 
 impl PlayerGate {
@@ -64,7 +63,6 @@ impl PlayerGate {
             min_latency_ms,
             max_latency_ms,
             per_stream_limit,
-            in_flight: AtomicU64::new(0),
         }
     }
 
@@ -86,7 +84,9 @@ impl PlayerGate {
 
         match self.auth.player(key, peer_ip, Instant::now()) {
             PlayerAuth::Accepted { stream_id, .. } => {
-                if self.in_flight.load(Ordering::Relaxed) as usize >= self.max_total {
+                // The live players, not a count of past admissions: a player
+                // that left has given its slot back.
+                if self.registry.player_total() >= self.max_total {
                     return Err(RejectReason::TooManyRequests);
                 }
                 let Some(entry) = self.registry.get(stream_id) else {
@@ -130,30 +130,17 @@ impl PlayerGate {
         }
     }
 
-    /// Total in-flight player handshakes.
-    #[must_use]
-    pub fn in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::Relaxed)
-    }
-
     /// Register the player in the registry and return the session the worker needs.
     pub fn admit(&self, accepted: &AcceptedPlayer, worker: usize) -> Option<Arc<PlayerSession>> {
         let entry = self.registry.get(accepted.stream.id)?;
-        let session = self.registry.add_player(
+        self.registry.add_player(
             &entry,
             &accepted.player_key,
             accepted.peer_ip,
             accepted.latency_ms,
             worker,
             self.per_stream_limit,
-        )?;
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        Some(session)
-    }
-
-    /// Release an in-flight slot after the handshake completed or failed.
-    pub fn release(&self) {
-        let _ = self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        )
     }
 }
 
@@ -175,13 +162,11 @@ pub struct Egress {
     listener: Listener,
     gate: Arc<PlayerGate>,
     default_latency_ms: u32,
-    /// Values the hook authenticated for the last handshake.
+    /// Values the hook authenticated, by the socket id of the handshake.
     ///
     /// libsrt runs the hook on its own thread and `srt_accept` returns afterwards,
-    /// so the accepted values must be carried across. A mutex is correct here
-    /// because accept and hook are serialised per listener by libsrt; the map is
-    /// keyed by handshake order, which libsrt preserves.
-    last: Arc<parking_lot::Mutex<std::collections::VecDeque<AcceptedPlayer>>>,
+    /// so the accepted values must be carried across (see [`Pending`]).
+    pending: Arc<Pending<AcceptedPlayer>>,
 }
 
 impl std::fmt::Debug for Egress {
@@ -211,16 +196,16 @@ impl Egress {
         listener
             .bind_addr_deferred(&addr)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "egress bind failed"))?;
-        // A queue, not a single slot: libsrt may run two hooks before either
-        // accept returns, and a slot would then hand out the wrong player.
-        let last = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
+        // Keyed by socket, not by order: libsrt may run several hooks before an
+        // accept returns, and may refuse a handshake after its hook accepted it.
+        let pending = Arc::new(Pending::default());
         let hook_gate = Arc::clone(&gate);
-        let hook_last = Arc::clone(&last);
+        let hook_pending = Arc::clone(&pending);
         listener
             .set_hook(Arc::new(move |info: &HandshakeInfo| {
                 match hook_gate.authenticate(info) {
                     Ok(accepted) => {
-                        hook_last.lock().push_back(accepted);
+                        hook_pending.insert(info.socket, accepted);
                         Decision::Accept
                     }
                     Err(reason) => Decision::Reject(reason),
@@ -234,7 +219,7 @@ impl Egress {
             listener,
             gate,
             default_latency_ms: opts.latency_ms,
-            last,
+            pending,
         })
     }
 
@@ -261,14 +246,14 @@ impl Egress {
     /// Accept one player.
     ///
     /// The handshake was authenticated by the hook; the values it produced are
-    /// taken from `last`. Re-authenticating here would read a snapshot that may
+    /// taken from `pending`. Re-authenticating here would read a snapshot that may
     /// have been reloaded in between and would reject a valid player.
     ///
     /// # Errors
     /// `SRT_EASYNCRCV` when nothing is pending.
     pub fn accept(&self) -> Result<(Socket, AcceptedPlayer, Option<SocketAddr>), srt::SrtError> {
         let (socket, peer) = self.listener.accept()?;
-        match self.last.lock().pop_front() {
+        match self.pending.take(socket.as_raw()) {
             Some(accepted) => Ok((socket, accepted, peer)),
             None => {
                 // No hook value means the handshake was not authenticated by us.

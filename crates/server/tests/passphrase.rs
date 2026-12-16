@@ -30,12 +30,20 @@ fn free_port() -> u16 {
 
 /// Start a server whose publisher listener requires `passphrase`.
 fn server_with_passphrase(passphrase: &str) -> (Server, SocketAddr) {
+    server_with_streams(passphrase, &["live_pass_test"])
+}
+
+/// Start a server whose publisher listener requires `passphrase`, with one
+/// stream per publisher key.
+fn server_with_streams(passphrase: &str, keys: &[&str]) -> (Server, SocketAddr) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pass.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
-    store
-        .create_stream("live_pass_test", None, None, None, None, 1, None, None)
-        .unwrap();
+    for key in keys {
+        store
+            .create_stream(key, None, None, None, None, 1, None, None)
+            .unwrap();
+    }
 
     let mut config = Config::default();
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -69,12 +77,17 @@ fn server_with_passphrase(passphrase: &str) -> (Server, SocketAddr) {
 }
 
 fn connect(addr: SocketAddr, passphrase: Option<&str>) -> bool {
-    let Ok(s) = Socket::new() else { return false };
+    connect_as(addr, "live_pass_test", passphrase).is_some()
+}
+
+/// Connect with `stream_id`; the socket is returned while it is connected.
+fn connect_as(addr: SocketAddr, stream_id: &str, passphrase: Option<&str>) -> Option<Socket> {
+    let s = Socket::new().ok()?;
     let setup = (|| -> Result<(), srt::SrtError> {
         s.set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)?;
         s.set_int(srt::ffi::SRTO_RCVLATENCY, 200)?;
         s.set_int(srt::ffi::SRTO_PEERLATENCY, 200)?;
-        s.set_string(srt::ffi::SRTO_STREAMID, "live_pass_test")?;
+        s.set_string(srt::ffi::SRTO_STREAMID, stream_id)?;
         if let Some(p) = passphrase {
             s.set_string(srt::ffi::SRTO_PASSPHRASE, p)?;
             s.set_int(srt::ffi::SRTO_PBKEYLEN, 32)?;
@@ -84,22 +97,22 @@ fn connect(addr: SocketAddr, passphrase: Option<&str>) -> bool {
         Ok(())
     })();
     if setup.is_err() {
-        return false;
+        return None;
     }
     let storage = AddrStorage::new(&addr);
     let rc = unsafe { srt::ffi::srt_connect(s.as_raw(), storage.as_ptr(), storage.len()) };
     if rc != 0 {
-        return false;
+        return None;
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         match s.state() {
-            srt::ffi::SRTS_CONNECTED => return true,
-            srt::ffi::SRTS_BROKEN | srt::ffi::SRTS_CLOSED => return false,
+            srt::ffi::SRTS_CONNECTED => return Some(s),
+            srt::ffi::SRTS_BROKEN | srt::ffi::SRTS_CLOSED => return None,
             _ => std::thread::sleep(Duration::from_millis(10)),
         }
     }
-    false
+    None
 }
 
 #[test]
@@ -175,5 +188,34 @@ fn a_listener_without_a_passphrase_accepts_an_unencrypted_caller() {
         connect(addr, None),
         "without a configured passphrase an unencrypted caller must connect"
     );
+    srv.shutdown();
+}
+
+#[test]
+fn a_handshake_refused_after_the_hook_does_not_lend_its_stream_to_the_next_publisher() {
+    // The listen hook authenticates `live_pass_a`, then libsrt refuses the key
+    // exchange because the passphrase is wrong: that handshake never reaches
+    // `accept`. The next publisher, for `live_pass_b`, must still be published
+    // as `live_pass_b`.
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = server_with_streams("correct horse battery", &["live_pass_a", "live_pass_b"]);
+    assert!(
+        connect_as(addr, "live_pass_a", Some("wrong horse battery")).is_none(),
+        "a wrong passphrase must not connect"
+    );
+    let _b = connect_as(addr, "live_pass_b", Some("correct horse battery"))
+        .expect("the correct passphrase must connect");
+    let registry = &srv.shared().registry;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while registry.live_count() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let live: Vec<String> = registry
+        .all()
+        .into_iter()
+        .filter(|e| e.state() == server::registry::StreamState::Live)
+        .map(|e| e.publisher_key.clone())
+        .collect();
+    assert_eq!(live, vec!["live_pass_b".to_string()]);
     srv.shutdown();
 }

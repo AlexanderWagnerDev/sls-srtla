@@ -59,6 +59,7 @@ fn gate(kind: GateKind, real_peer: Arc<RealPeer>) -> PublisherGate {
 
 fn info(peer: &str, stream_id: &str) -> HandshakeInfo {
     HandshakeInfo {
+        socket: 0,
         peer: Some(peer.parse::<SocketAddr>().unwrap()),
         stream_id: stream_id.into(),
         hs_version: 5,
@@ -183,14 +184,114 @@ fn the_publish_mode_from_the_access_control_prefix_is_required() {
     let _ = Permissions::Read;
 }
 
+fn stream_with(id: i64, key: &str, takeover: i32) -> StreamDef {
+    StreamDef {
+        id,
+        publisher_key: key.into(),
+        takeover,
+        player_keys: Vec::new(),
+        ..stream()
+    }
+}
+
+/// A public gate over `streams` with `max_streams` publishers, and its registry.
+fn gate_over(streams: Vec<StreamDef>, max_streams: usize) -> (PublisherGate, Arc<Registry>) {
+    let snapshot = AuthSnapshot::default().with_streams(streams);
+    let auth = Arc::new(Auth::new(
+        Arc::new(snapshot),
+        None,
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+    ));
+    let registry = Arc::new(Registry::new(
+        10,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ));
+    let gate = PublisherGate::new(
+        auth,
+        Arc::clone(&registry),
+        RealPeer::new(),
+        GateKind::Public,
+        max_streams,
+    );
+    (gate, registry)
+}
+
+/// Make the stream of `accepted` live in `registry`, as the accept loop does.
+fn go_live(
+    registry: &Registry,
+    accepted: &server::ingest::AcceptedPublisher,
+) -> Arc<server::registry::StreamEntry> {
+    let entry = registry.entry(accepted.stream.id, &accepted.stream.publisher_key);
+    let counters = Arc::new(server::stats::StreamCounters::default());
+    registry.set_publisher(
+        &entry,
+        server::ingest::publisher_session(accepted, 0, &counters),
+    );
+    entry
+}
+
 #[test]
-fn releasing_without_a_taken_slot_does_not_wrap_the_counter() {
-    let g = gate(GateKind::Public, RealPeer::new());
-    assert_eq!(g.in_flight(), 0);
-    g.release();
-    assert_eq!(
-        g.in_flight(),
-        0,
-        "an underflow to u64::MAX would refuse every publisher"
+fn the_publisher_limit_counts_the_live_publishers_of_the_registry() {
+    let (g, registry) = gate_over(
+        vec![
+            stream_with(1, "live_test_a", 1),
+            stream_with(2, "live_test_b", 1),
+        ],
+        1,
+    );
+    let a = g
+        .authenticate(&info("198.51.100.9:5000", "live_test_a"))
+        .expect("the first publisher is within the limit");
+    let entry = go_live(&registry, &a);
+    assert!(
+        matches!(
+            g.authenticate(&info("198.51.100.10:5000", "live_test_b")),
+            Err(srt::RejectReason::TooManyRequests)
+        ),
+        "a second stream beyond ingest.max_streams must be refused"
+    );
+    // A reconnect of the live stream replaces it and does not need a new slot.
+    assert!(
+        g.authenticate(&info("198.51.100.9:5001", "live_test_a"))
+            .is_ok()
+    );
+    registry.clear_publisher(&entry);
+    assert!(
+        g.authenticate(&info("198.51.100.10:5000", "live_test_b"))
+            .is_ok(),
+        "a publisher that left frees its slot"
+    );
+}
+
+#[test]
+fn the_streams_takeover_policy_is_applied_unchanged() {
+    // 2 = always: a publisher from another address replaces the live one.
+    let (g, registry) = gate_over(vec![stream_with(1, "live_test_a", 2)], 10);
+    let first = g
+        .authenticate(&info("198.51.100.9:5000", "live_test_a"))
+        .unwrap();
+    go_live(&registry, &first);
+    let second = g
+        .authenticate(&info("203.0.113.50:5000", "live_test_a"))
+        .expect("takeover = 2 lets any authenticated publisher in");
+    assert!(second.takeover, "the new publisher replaces the old one");
+
+    // 1 = same address: another address is a conflict.
+    let (g, registry) = gate_over(vec![stream_with(1, "live_test_a", 1)], 10);
+    let first = g
+        .authenticate(&info("198.51.100.9:5000", "live_test_a"))
+        .unwrap();
+    go_live(&registry, &first);
+    assert!(matches!(
+        g.authenticate(&info("203.0.113.50:5000", "live_test_a")),
+        Err(srt::RejectReason::Conflict)
+    ));
+    assert!(
+        g.authenticate(&info("198.51.100.9:5001", "live_test_a"))
+            .unwrap()
+            .takeover
     );
 }

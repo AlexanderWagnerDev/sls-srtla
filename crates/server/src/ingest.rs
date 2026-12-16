@@ -13,6 +13,7 @@
 
 use crate::auth::{Auth, PublisherAuth};
 use crate::db::StreamDef;
+use crate::handshake::Pending;
 use crate::registry::{PublisherSession, Registry, Takeover};
 use crate::srtla_glue::RealPeer;
 use crate::stats::StreamCounters;
@@ -58,8 +59,8 @@ pub struct PublisherGate {
     /// Set for the internal gate: where to record the group-to-stream binding so
     /// `stats.v1` can attribute links to a stream.
     srtla_status: Option<Arc<crate::srtla_glue::SrtlaStatus>>,
-    /// Accepted count, for the stream limit.
-    accepted: AtomicU64,
+    /// `ingest.max_streams`: streams with a live publisher, counted in the
+    /// registry so the public and the internal listener share one limit.
     max_streams: usize,
 }
 
@@ -78,7 +79,6 @@ impl PublisherGate {
             real_peer,
             kind,
             srtla_status: None,
-            accepted: AtomicU64::new(0),
             max_streams,
         }
     }
@@ -135,45 +135,44 @@ impl PublisherGate {
                 takeover,
                 passphrase,
             } => {
-                if self.accepted.load(std::sync::atomic::Ordering::Relaxed) as usize
-                    >= self.max_streams
-                {
-                    return Err(RejectReason::TooManyRequests);
-                }
                 // Re-check against the registry: the snapshot may be older than the
                 // registry state, and a conflict must not be resolved by luck.
                 let entry = self.registry.entry(stream_id, &publisher_key);
-                match self.registry.takeover(&entry, peer_ip, i32::from(takeover)) {
-                    Takeover::Conflict => Err(RejectReason::Conflict),
-                    Takeover::Free | Takeover::Replace => {
-                        let snapshot = self.auth.snapshot();
-                        let stream = snapshot
-                            .stream_by_publisher(&publisher_key)
-                            .cloned()
-                            .ok_or(RejectReason::NotFound)?;
-                        // Bind the group's port to the stream so `stats.v1` can
-                        // report its links. Only the internal gate reaches here with
-                        // `via_srtla`, and only then is the port meaningful.
-                        if via_srtla && let Some(status) = &self.srtla_status {
-                            status.bind_stream(peer.port(), stream.id);
+                let takeover = match self.registry.takeover(&entry, peer_ip, takeover) {
+                    Takeover::Conflict => return Err(RejectReason::Conflict),
+                    Takeover::Replace => true,
+                    Takeover::Free => {
+                        // Only a stream without a publisher needs a new slot; a
+                        // reconnect replaces the one it already holds.
+                        if self.registry.publisher_count() >= self.max_streams {
+                            return Err(RejectReason::TooManyRequests);
                         }
-                        Ok(AcceptedPublisher {
-                            stream,
-                            peer_ip,
-                            takeover: matches!(
-                                self.registry.takeover(&entry, peer_ip, i32::from(takeover)),
-                                Takeover::Replace
-                            ),
-                            passphrase,
-                            display_key: if via_srtla {
-                                format!("srtla:{publisher_key}")
-                            } else {
-                                publisher_key
-                            },
-                            negotiated_latency_ms: None,
-                        })
+                        false
                     }
+                };
+                let snapshot = self.auth.snapshot();
+                let stream = snapshot
+                    .stream_by_publisher(&publisher_key)
+                    .cloned()
+                    .ok_or(RejectReason::NotFound)?;
+                // Bind the group's port to the stream so `stats.v1` can report
+                // its links. Only the internal gate reaches here with `via_srtla`,
+                // and only then is the port meaningful.
+                if via_srtla && let Some(status) = &self.srtla_status {
+                    status.bind_stream(peer.port(), stream.id);
                 }
+                Ok(AcceptedPublisher {
+                    stream,
+                    peer_ip,
+                    takeover,
+                    passphrase,
+                    display_key: if via_srtla {
+                        format!("srtla:{publisher_key}")
+                    } else {
+                        publisher_key
+                    },
+                    negotiated_latency_ms: None,
+                })
             }
             PublisherAuth::UnknownKey => Err(RejectReason::Forbidden),
             PublisherAuth::Inactive => Err(RejectReason::Forbidden),
@@ -181,34 +180,6 @@ impl PublisherGate {
             PublisherAuth::Banned => Err(RejectReason::TooManyRequests),
             PublisherAuth::PassphraseUnavailable => Err(RejectReason::Unavailable),
         }
-    }
-
-    /// Release one of the accepted slots.
-    ///
-    /// Saturating: a connection rejected after accept may already have been
-    /// counted out, and wrapping to `u64::MAX` would refuse every publisher.
-    pub fn release(&self) {
-        // A compare-exchange loop instead of `fetch_update`: that helper is
-        // deprecated on new toolchains and its replacement is younger than the
-        // declared MSRV.
-        let mut current = self.accepted.load(std::sync::atomic::Ordering::Relaxed);
-        while current > 0 {
-            match self.accepted.compare_exchange_weak(
-                current,
-                current - 1,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    /// Current accepted count.
-    #[must_use]
-    pub fn in_flight(&self) -> u64 {
-        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -218,8 +189,8 @@ pub struct Ingest {
     gate: Arc<PublisherGate>,
     /// Reject a publisher whose negotiated latency is above this; 0 = no limit.
     max_latency_ms: u32,
-    /// Set when the last handshake succeeded; the accept loop reads it.
-    last: Arc<parking_lot::Mutex<std::collections::VecDeque<AcceptedPublisher>>>,
+    /// What the hook authenticated, by the socket id of the handshake.
+    pending: Arc<Pending<AcceptedPublisher>>,
 }
 
 impl std::fmt::Debug for Ingest {
@@ -248,17 +219,16 @@ impl Ingest {
             .bind_addr_deferred(&addr)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT bind failed"))?;
 
-        // One slot per handshake, in order: libsrt may run two hooks before either
-        // accept returns, and a single slot would hand one publisher the other's
-        // authentication result.
-        let last = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
+        // Keyed by socket, not by order: libsrt may run several hooks before an
+        // accept returns, and may refuse a handshake after its hook accepted it.
+        let pending = Arc::new(Pending::default());
         let hook_gate = Arc::clone(&gate);
-        let hook_last = Arc::clone(&last);
+        let hook_pending = Arc::clone(&pending);
         listener
             .set_hook(Arc::new(move |info: &HandshakeInfo| {
                 match hook_gate.authenticate(info) {
                     Ok(accepted) => {
-                        hook_last.lock().push_back(accepted);
+                        hook_pending.insert(info.socket, accepted);
                         Decision::Accept
                     }
                     Err(reason) => Decision::Reject(reason),
@@ -272,7 +242,7 @@ impl Ingest {
             listener,
             gate,
             max_latency_ms,
-            last,
+            pending,
         })
     }
 
@@ -306,7 +276,7 @@ impl Ingest {
     pub fn accept(&self) -> Result<(Socket, AcceptedPublisher, Option<SocketAddr>), srt::SrtError> {
         loop {
             let (socket, peer) = self.listener.accept()?;
-            let Some(mut accepted) = self.last.lock().pop_front() else {
+            let Some(mut accepted) = self.pending.take(socket.as_raw()) else {
                 // Cannot happen unless the hook was bypassed; refuse rather than
                 // let an unauthenticated socket into the media path.
                 let _ = socket.close();
@@ -325,7 +295,6 @@ impl Ingest {
                             self.max_latency_ms
                         );
                         let _ = socket.close();
-                        self.gate.release();
                         continue;
                     }
                 }

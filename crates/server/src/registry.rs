@@ -377,6 +377,16 @@ impl Registry {
         entries.iter().map(|e| e.players.read().len()).sum()
     }
 
+    /// Streams that have a publisher right now.
+    #[must_use]
+    pub fn publisher_count(&self) -> usize {
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        entries
+            .iter()
+            .filter(|e| e.publisher.read().is_some())
+            .count()
+    }
+
     /// Live stream count.
     #[must_use]
     pub fn live_count(&self) -> usize {

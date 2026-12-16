@@ -618,7 +618,6 @@ fn spawn_accept_egress(
                                 egress::hand_off(&workers, accepted, session, socket, &registry);
                             }
                             None => {
-                                egress.gate().release();
                                 let _ = socket.close();
                             }
                         }
