@@ -80,10 +80,14 @@ start)
     srt) INGEST_HOST=0.0.0.0 ;;
     *) echo "::error::unknown PROFILE_TRANSPORT=$TRANSPORT (srtla, srt)"; exit 2 ;;
   esac
-  read -r API INGEST EGRESS SRTLA <<< "$(free_ports tcp udp udp udp)"
-  # SRTLA listens on every interface: the Android emulator reaches the host at
-  # 10.0.2.2, the iOS simulator shares the host's loopback.
-  cat > "$WORK/config.toml" <<EOF
+  # The ports are free when they are chosen, but another socket (the server's
+  # own internal SRTLA listener on an ephemeral port, for one) can take one of
+  # them before the server binds it. A start that fails on that gets new ports.
+  for attempt in 1 2 3; do
+    read -r API INGEST EGRESS SRTLA <<< "$(free_ports tcp udp udp udp)"
+    # SRTLA listens on every interface: the Android emulator reaches the host at
+    # 10.0.2.2, the iOS simulator shares the host's loopback.
+    cat > "$WORK/config.toml" <<EOF
 [ingest]
 listen = "$INGEST_HOST:$INGEST"
 latency_ms = $LATENCY
@@ -118,16 +122,26 @@ max_bitrate_kbps = $LIMIT
 bitrate_window = "${WINDOW_S}s"
 bitrate_action = "disconnect"
 EOF
-  # The verdicts read the server log, so its filter is set here and not
-  # inherited: info for the warnings, debug for the worker's removal records.
-  RUST_LOG="info,server::worker=debug" \
-    "$SERVER" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
-  PID=$!
-  # Known to `stop` from now on, whatever fails below.
-  echo "PID=$PID" > "$WORK/env"
-  for _ in $(seq 1 100); do
-    curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 && break
-    sleep 0.1
+    # The verdicts read the server log, so its filter is set here and not
+    # inherited: info for the warnings, debug for the worker's removal records.
+    RUST_LOG="info,server::worker=debug" \
+      "$SERVER" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
+    PID=$!
+    # Known to `stop` from now on, whatever fails below.
+    echo "PID=$PID" > "$WORK/env"
+    for _ in $(seq 1 100); do
+      curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 && break
+      kill -0 "$PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if ! curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1 &&
+      [[ $attempt -lt 3 ]] && grep -q 'Address already in use' "$WORK/server.log"; then
+      echo "server start $attempt: a chosen port was taken in the meantime; retrying with new ports"
+      kill -9 "$PID" 2>/dev/null
+      wait "$PID" 2>/dev/null
+      continue
+    fi
+    break
   done
   if ! curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1; then
     echo "::error::the server did not start"
