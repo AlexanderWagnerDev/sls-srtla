@@ -46,6 +46,19 @@ pub fn init() -> Result<u32, SrtError> {
             // SAFETY: reading the last error immediately after the failed call.
             return Err(SrtError::last().to_string());
         }
+        // libsrt's global state is a function-local C++ static whose destructor
+        // runs at exit and stops the garbage-collector thread, which then frees
+        // the last closed sockets. libsrt's own `cleanup` warns that other
+        // statics, such as its logger, may already be destroyed by then; the
+        // result is a heap corruption at process exit. An `atexit` handler
+        // registered after `srt_startup` constructed that static runs before its
+        // destructor, while every static is still alive, so libsrt is shut
+        // down in order. The destructor then finds the collector stopped.
+        // SAFETY: `cleanup_at_exit` is a plain `extern "C" fn()` without
+        // captured state; `atexit` only stores the pointer.
+        if unsafe { libc::atexit(cleanup_at_exit) } != 0 {
+            tracing::warn!("cannot register the libsrt cleanup at exit");
+        }
         // SAFETY: srt_getversion takes no arguments and returns a plain integer.
         let v = unsafe { srt_sys::srt_getversion() };
         Ok(v)
@@ -55,6 +68,16 @@ pub fn init() -> Result<u32, SrtError> {
         major: crate::error::Major::Unknown,
         message,
     })
+}
+
+/// Shut libsrt down at process exit, see [`init`].
+extern "C" fn cleanup_at_exit() {
+    // SAFETY: called once by the C runtime after `srt_startup` succeeded. It
+    // runs after `main` returned or `exit` was called, when the server has
+    // closed its sockets and joined the threads that used them.
+    unsafe {
+        srt_sys::srt_cleanup();
+    }
 }
 
 /// Version of the linked libsrt, if initialised.

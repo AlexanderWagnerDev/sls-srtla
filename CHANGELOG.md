@@ -33,6 +33,9 @@ First working implementation. Pre-release: see
 - Vendored Haivision libsrt 1.5.7 (MPL-2.0, unmodified) with a CMake build.
 - Hand-written FFI for the subset the server uses; no `bindgen` at build time.
 - A compile-time ABI probe that refuses a fork or a different release.
+- libsrt is shut down by an `atexit` handler registered after `srt_startup`,
+  before its global destructor runs, so the process does not corrupt the heap
+  at exit (seen as `double free or corruption` after a test binary passed).
 - Safe wrapper: RAII sockets, listener with a panic-safe pre-accept hook, epoll
   with a self-pipe wake path, statistics mapping, computed buffers.
 
