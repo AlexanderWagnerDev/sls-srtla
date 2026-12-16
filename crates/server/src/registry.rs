@@ -304,23 +304,45 @@ impl Registry {
             // The stream already holds a slot through its live publisher.
             Takeover::Replace => {}
             Takeover::Free => {
-                // Streams waiting for their publisher, other than this one and
-                // other than those already counted as live.
-                let mut waiting: Vec<i64> = slots
-                    .values()
-                    .map(|(id, _)| *id)
-                    .filter(|id| *id != entry.stream_id)
-                    .filter(|id| self.get(*id).is_none_or(|e| e.publisher.read().is_none()))
-                    .collect();
-                waiting.sort_unstable();
-                waiting.dedup();
-                if self.publisher_count() + waiting.len() >= max_streams {
+                if self.streams_holding_a_slot(&slots, entry.stream_id) >= max_streams {
                     return SlotClaim::Full;
                 }
             }
         }
         slots.insert(socket, (entry.stream_id, now));
         SlotClaim::Granted(takeover)
+    }
+
+    /// Streams other than `except` that hold an `ingest.max_streams` slot: a
+    /// live publisher or a claim of an accepted handshake.
+    ///
+    /// Each stream's publisher is read once, so a publisher that leaves while
+    /// this runs is counted either as live or by its stream's claim, never as
+    /// neither. `clear_publisher` does not take the slot lock.
+    fn streams_holding_a_slot(&self, slots: &HashMap<i32, (i64, Instant)>, except: i64) -> usize {
+        let claimed: std::collections::HashSet<i64> = slots
+            .values()
+            .map(|(id, _)| *id)
+            .filter(|id| *id != except)
+            .collect();
+        let entries: Vec<_> = self
+            .streams
+            .read()
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        let held = entries
+            .iter()
+            .filter(|(id, e)| {
+                *id != except && (claimed.contains(id) || e.publisher.read().is_some())
+            })
+            .count();
+        // A claimed stream whose entry is gone still holds its slot.
+        let gone = claimed
+            .iter()
+            .filter(|id| !entries.iter().any(|(e, _)| e == *id))
+            .count();
+        held + gone
     }
 
     /// Give back the slot of the handshake on `socket`: its publisher is

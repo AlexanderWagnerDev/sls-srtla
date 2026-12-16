@@ -415,3 +415,48 @@ fn a_replacement_keeps_the_slot_when_the_old_publisher_leaves_first() {
         "the replacement holds the stream's slot"
     );
 }
+
+#[test]
+fn a_replacement_keeps_the_slot_while_the_old_publisher_leaves_during_the_check() {
+    // The old publisher drops and comes back on another thread while stream B
+    // is checked: at every moment stream A holds the one slot, either live or
+    // through its replacement's claim.
+    let (g, registry) = gate_over(
+        vec![
+            stream_with(1, "live_test_a", 1),
+            stream_with(2, "live_test_b", 1),
+        ],
+        1,
+    );
+    let a = g
+        .authenticate(&on(1, "198.51.100.9:5000", "live_test_a"))
+        .unwrap();
+    let entry = go_live(&registry, &a);
+    g.release_slot(1);
+    assert!(
+        g.authenticate(&on(2, "198.51.100.9:5001", "live_test_a"))
+            .unwrap()
+            .takeover
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flapper = {
+        let (registry, entry, stop) =
+            (Arc::clone(&registry), Arc::clone(&entry), Arc::clone(&stop));
+        let counters = Arc::new(server::stats::StreamCounters::default());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                registry.clear_publisher(&entry);
+                registry.set_publisher(&entry, server::ingest::publisher_session(&a, 0, &counters));
+            }
+        })
+    };
+    for socket in 3..20_003 {
+        let b = g.authenticate(&on(socket, "198.51.100.10:5000", "live_test_b"));
+        assert!(
+            matches!(b, Err(srt::RejectReason::TooManyRequests)),
+            "stream B got the slot that stream A holds"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flapper.join().unwrap();
+}
