@@ -1,5 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
-<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # srtla
 
 An independent SRTLA receiver in Rust, written from the SRTLA wire

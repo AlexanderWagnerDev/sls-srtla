@@ -1,5 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
-<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # Licensing
 
 Own code is **MIT** (`LICENSE`).

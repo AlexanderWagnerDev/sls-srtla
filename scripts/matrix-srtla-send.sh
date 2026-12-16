@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # Interop matrix and soak test for the command-line senders: a real SRTLA
 # sender over two uplinks, or a plain SRT sender straight to the ingest port,
 # at the profile's bitrate and latency. The same run, samples and verdicts

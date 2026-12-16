@@ -1,5 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
-<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # SRTLA: what this receiver implements
 
 This page describes the protocol as implemented: which rules are enforced,

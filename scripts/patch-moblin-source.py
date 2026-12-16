@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 """Apply the source patches the pinned Moblin needs on the runner's Swift.
 
 Every patch is a literal replacement: the Moblin commit is pinned, so the text

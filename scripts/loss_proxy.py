@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 """A UDP proxy that drops, duplicates and reorders, for resilience tests.
 
 `tc netem` needs root; this needs none and is reproducible. It is not netem: it

@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //
 // Minimal obs-websocket v5 mock for the NOALBS live check: answers the
 // handshake, Identify/Reidentify and the few OBS requests NOALBS needs before

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Agent rules for this repository
 
 Applies to every AI agent.
@@ -30,7 +29,8 @@ in `docs/IMPLEMENTATION-STATUS.md` before proposing new functionality.
 3. `unsafe` only in `crates/srt-sys` and `crates/srt`, every block with a
    `// SAFETY:` comment.
 4. No `unwrap`/`expect` on paths that process external input.
-5. SPDX header on every new file:
+5. SPDX header on every new source file (not on Markdown, dotfiles,
+   `.github/`, `scripts/` or `examples/`; `REUSE.toml` covers those):
    ```rust
    // SPDX-License-Identifier: MIT
    // SPDX-FileCopyrightText: 2026 AlexanderWagnerDev

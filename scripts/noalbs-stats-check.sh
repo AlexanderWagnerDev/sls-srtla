@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # NOALBS stats compatibility: the three shapes NOALBS's adapters read must stay
 # parseable. This starts the server, publishes media, fetches /stats in the
 # default, SLS and OpenIRL shapes and checks the field types the adapters

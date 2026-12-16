@@ -5,21 +5,19 @@ version = 1
 # Own code is MIT. third_party/srt is MPL-2.0 (Haivision, unmodified).
 # See LICENSING.md.
 
-# MIT: own code, documentation and tooling.
+# MIT: own code, documentation and tooling. Markdown, dotfiles, workflows,
+# scripts and examples carry no inline SPDX header; this entry covers them.
 [[annotations]]
 path = [
-  "README.md",
-  ".gitignore",
+  "**/*.md",
+  "**/.gitignore",
   ".gitattributes",
   ".dockerignore",
+  ".github/**",
+  "examples/**",
   "Cargo.lock",
   "deny.toml",
   "REUSE.toml",
-  "LICENSING.md",
-  "CONTRIBUTING.md",
-  "SECURITY.md",
-  "CHANGELOG.md",
-  "VERSIONING.md",
   "renovate.json",
   "docs/**",
   "scripts/**",

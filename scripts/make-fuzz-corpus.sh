@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # Regenerate the fuzz seed corpus.
 #
 # libFuzzer finds nothing in the registration path from random bytes: a valid REG1

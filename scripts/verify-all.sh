@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # Run every gate that CI runs, locally, in the same order. One command to answer
 # "is this branch shippable" without waiting for a runner.
 set -uo pipefail

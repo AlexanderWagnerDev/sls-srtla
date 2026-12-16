@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # End-to-end: a real Android streaming app publishes to this server, through
 # SRTLA or plain SRT (PROFILE_TRANSPORT, default srtla).
 #

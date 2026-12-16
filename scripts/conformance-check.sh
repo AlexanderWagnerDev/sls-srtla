@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
-#
 # Protocol conformance: start the server, probe it over real UDP, assert the
 # rules. This is the black-box evidence turned into a regression gate.
 #

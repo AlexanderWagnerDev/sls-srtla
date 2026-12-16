@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 """Black-box probe of an SRTLA receiver.
 
 Speaks the protocol from the wire only and prints what comes back. Every line is

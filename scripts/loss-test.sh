@@ -1,6 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 # Resilience: the whole chain at several loss/reorder levels. Reports the bytes
 # the player received.
 #   TRANSPORT=srtla (default): encoder -> srtla_send -> lossy proxy -> SRTLA
