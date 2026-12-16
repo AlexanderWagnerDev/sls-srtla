@@ -138,7 +138,7 @@ pub const SRT_EPOLL_IN: SRT_EPOLL_T = 0x1;
 pub const SRT_EPOLL_OUT: SRT_EPOLL_T = 0x4;
 pub const SRT_EPOLL_ERR: SRT_EPOLL_T = 0x8;
 pub const SRT_EPOLL_UPDATE: SRT_EPOLL_T = 0x10;
-pub const SRT_EPOLL_ET: SRT_EPOLL_T = 1u32 as i32;
+pub const SRT_EPOLL_ET: SRT_EPOLL_T = (1u32 << 31) as i32;
 pub const SRT_EPOLL_ENABLE_EMPTY: i32 = 1;
 
 srt_epoll_event_fields!(define_ffi_struct);
@@ -392,4 +392,28 @@ unsafe extern "C" {
     pub fn srt_time_now() -> i64;
     pub fn srt_connection_time(sock: SRTSOCKET) -> i64;
     pub fn srt_clock_type() -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_epoll_flags_match_srt_h() {
+        // `srt.h`: IN = 0x1, OUT = 0x4, ERR = 0x8, UPDATE = 0x10, ET = 1u << 31.
+        assert_eq!(SRT_EPOLL_ET as u32, 1u32 << 31);
+        let flags = [
+            SRT_EPOLL_IN,
+            SRT_EPOLL_OUT,
+            SRT_EPOLL_ERR,
+            SRT_EPOLL_UPDATE,
+            SRT_EPOLL_ET,
+        ];
+        for (i, a) in flags.iter().enumerate() {
+            assert_eq!(a.count_ones(), 1, "{a:#x} must be a single bit");
+            for b in &flags[i + 1..] {
+                assert_eq!(a & b, 0, "{a:#x} and {b:#x} must not overlap");
+            }
+        }
+    }
 }
