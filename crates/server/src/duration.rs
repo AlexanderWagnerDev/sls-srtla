@@ -67,12 +67,18 @@ fn parse(text: &str) -> Result<Duration, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{text}` is not a duration (try `500ms`, `10s`, `2m`, `1h`)"))?;
-    Ok(match unit {
-        "ms" => Duration::from_millis(value),
-        "s" => Duration::from_secs(value),
-        "m" => Duration::from_secs(value * 60),
-        _ => Duration::from_secs(value * 3600),
-    })
+    let seconds = |factor: u64| {
+        value
+            .checked_mul(factor)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("`{text}` is too large for a duration"))
+    };
+    match unit {
+        "ms" => Ok(Duration::from_millis(value)),
+        "s" => Ok(Duration::from_secs(value)),
+        "m" => seconds(60),
+        _ => seconds(3600),
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +118,19 @@ mod tests {
         let err = toml::from_str::<Holder>("value = \"soon\"").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("500ms"), "{msg}");
+    }
+
+    #[test]
+    fn an_overflowing_value_is_an_error_not_a_wrapped_duration() {
+        for text in ["\"18446744073709551615m\"", "\"5124095576030432h\""] {
+            let err = toml::from_str::<Holder>(&format!("value = {text}")).unwrap_err();
+            assert!(err.to_string().contains("too large"), "{text}: {err}");
+        }
+        // The largest values that still fit are read exactly.
+        assert_eq!(
+            parse("307445734561825860m").unwrap(),
+            Duration::from_secs(307_445_734_561_825_860 * 60)
+        );
     }
 
     #[test]
