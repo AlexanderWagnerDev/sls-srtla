@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Run the throughput benchmark across payload sizes and player counts, and print
 # only the result lines.
 #

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Measured performance
 
 What was measured, how, and what the numbers actually mean. Every figure here came

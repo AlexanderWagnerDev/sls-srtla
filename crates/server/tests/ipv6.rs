@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
 //! IPv6 listeners (FR-11).
 //!
 //! `crates/srt` proves the address conversion and a v6 accept in isolation. The

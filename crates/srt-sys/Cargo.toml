@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 [package]
 name = "srt-sys"
 description = "Raw, hand-written FFI bindings and the CMake build for Haivision libsrt 1.5.x"

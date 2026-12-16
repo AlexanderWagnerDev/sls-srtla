@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Stream registry: the control-plane view of who is publishing what.
 //!
 //! The media path never touches this. Each worker keeps its own local map, and the

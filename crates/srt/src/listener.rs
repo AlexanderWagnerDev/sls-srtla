@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Listener with an early-authentication callback.
 //!
 //! libsrt calls the hook *before* the connection is accepted, on an internal

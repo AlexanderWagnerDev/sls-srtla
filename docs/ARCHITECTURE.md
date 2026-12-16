@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Architecture
 
 This document describes what the code actually does.

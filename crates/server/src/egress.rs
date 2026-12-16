@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Player egress: the SRT listener players connect to.
 //!
 //! A player key maps to exactly one publisher (SLS semantics: `stream_ids.player

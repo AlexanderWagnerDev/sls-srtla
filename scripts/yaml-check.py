@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
 """Validate every workflow and YAML file in the repository.
 
 A broken workflow file is invisible until it is pushed: GitHub shows a red X with a

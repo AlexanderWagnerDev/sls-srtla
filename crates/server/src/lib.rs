@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! `sls-srtla`: SRT ingest and egress with SRTLA link aggregation.
 //!
 //! The crate is one binary. Internally it keeps the two planes apart as the

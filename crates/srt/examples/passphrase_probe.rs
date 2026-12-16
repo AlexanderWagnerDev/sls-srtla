@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Probe: can a listener without a passphrase accept a caller that sends one,
 //! and does a listener-wide passphrase reject wrong/none? This decides whether
 //! per-stream passphrases are implementable with vanilla libsrt.

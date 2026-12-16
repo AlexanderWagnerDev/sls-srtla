@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! A time target for libsrt's loss report on a publisher socket.
 //!
 //! libsrt waits for `SRTO_LOSSMAXTTL` further packets before it reports a gap

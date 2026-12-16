@@ -1,7 +1,4 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Server side of the interop matrix: start sls-srtla with one profile, then
 # decide whether the client did what the profile expects.
 #

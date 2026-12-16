@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Migrating from srt-live-server
 
 The server is **migratable, not drop-in**. Ports stay the same, an existing

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Publisher ingest: the SRT listener and its pre-accept authentication.
 //!
 //! The listen callback runs on a libsrt thread and must be fast. It reads the

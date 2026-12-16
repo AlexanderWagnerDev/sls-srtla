@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
 # Version updates are handled by Renovate (renovate.json); Dependabot runs security updates only.
 # Directories follow docs/planning/REPOSITORY-STRUCTURE.md; entries for directories that do not exist yet
 # only log "dependency file not found" until the files are added.

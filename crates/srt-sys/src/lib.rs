@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Raw FFI bindings for the subset of the Haivision SRT C API that the server
 //! uses (see the SRT API documentation in `third_party/srt/docs`).
 //!

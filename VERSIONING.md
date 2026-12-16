@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Versioning and releases
 
 How versions are numbered, what a version number promises, and how a release

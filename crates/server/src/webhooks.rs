@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Webhooks: HMAC-signed event delivery with bounded retries.
 //!
 //! Delivery is best effort but never unbounded: the queue has a fixed capacity and

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
 """Drive a streaming app on an Android emulator without knowing its layout.
 
 The app is closed source, so the script follows the wizard it shows: it

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! `Socket`: an owned SRT handle with typed option access.
 //!
 //! `Socket` is `Send` but not `Sync`: libsrt serialises per socket internally,

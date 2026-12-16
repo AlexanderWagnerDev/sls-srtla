@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest

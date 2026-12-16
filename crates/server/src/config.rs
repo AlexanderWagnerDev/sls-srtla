@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Server configuration: TOML file, validation, and safe defaults.
 //!
 //! Every default is the safe one (`NFR-04`): the database is not created

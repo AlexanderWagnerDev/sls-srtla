@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! A paced SRT encoder for the interop matrix (`scripts/matrix-srtla-send.sh`).
 //!
 //! Connects to an SRT listener (normally the local port of `srtla_send`) with a

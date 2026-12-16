@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 [workspace]
 resolver = "3"
 members = [
@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-authors = ["Alexander Wagner"]
+authors = ["AlexanderWagnerDev"]
 repository = "https://github.com/AlexanderWagnerDev/sls-srtla"
 # Releases are GitHub Releases of the binary only; see VERSIONING.md.
 publish = false

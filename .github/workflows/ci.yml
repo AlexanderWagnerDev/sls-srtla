@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
-#
 # Build, test, lint and cross-platform checks.
 #
 # Every third-party action is pinned to a commit, never a tag: a tag can move.

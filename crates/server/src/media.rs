@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Media buffers: a per-worker packet pool and the slow-player policy.
 //!
 //! The plan forbids a per-stream ring buffer and per-packet allocation

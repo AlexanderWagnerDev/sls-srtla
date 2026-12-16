@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! SQLite storage: own schema, one-time SLS import, fail-closed startup.
 //!
 //! `DATABASE-AUTH-API.md` §1 is the contract. Three rules drive the design:

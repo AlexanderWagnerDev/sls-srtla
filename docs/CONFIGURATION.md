@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Configuration reference
 
 One TOML file. Every key is optional; the defaults below are the safe ones.

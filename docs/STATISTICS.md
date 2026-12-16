@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: MIT -->
 # Statistics
 
 How the stats are built: where each value comes from, its unit, when it is
