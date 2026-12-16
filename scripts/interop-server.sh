@@ -139,6 +139,10 @@ EOF
       echo "server start $attempt: a chosen port was taken in the meantime; retrying with new ports"
       kill -9 "$PID" 2>/dev/null
       wait "$PID" 2>/dev/null
+      # The failed start created the database and printed its admin key only to
+      # this log, which the next start overwrites. Start from an empty database
+      # so the next server prints a new key.
+      rm -f "$WORK"/streams.db "$WORK"/streams.db-*
       continue
     fi
     break

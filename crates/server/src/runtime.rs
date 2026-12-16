@@ -582,11 +582,11 @@ fn spawn_accept_ingest(
             while !stop.load(Ordering::Relaxed) {
                 match ingest.accept() {
                     Ok((socket, accepted, _peer)) => {
-                        let stream_id = accepted.stream.id;
-                        let stream_counters = counters.get_or_create(stream_id);
+                        let handshake = socket.as_raw();
+                        let stream_counters = counters.get_or_create(accepted.stream.id);
                         ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
                         // Registered now: the publisher holds the slot from here on.
-                        ingest.gate().release_slot(stream_id);
+                        ingest.gate().release_slot(handshake);
                     }
                     Err(e) if e.is(srt::ffi::SRT_EASYNCRCV) => {
                         std::thread::sleep(Duration::from_millis(5));

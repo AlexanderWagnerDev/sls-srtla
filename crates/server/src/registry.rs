@@ -139,6 +139,17 @@ pub enum Takeover {
     Conflict,
 }
 
+/// Outcome of [`Registry::claim_publisher_slot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotClaim {
+    /// The takeover check passed; the handshake holds a slot from now on.
+    Granted(Takeover),
+    /// The stream's takeover policy refuses this publisher.
+    Conflict,
+    /// Every `ingest.max_streams` slot is live or held by another handshake.
+    Full,
+}
+
 /// The registry.
 pub struct Registry {
     streams: RwLock<HashMap<i64, Arc<StreamEntry>>>,
@@ -152,6 +163,11 @@ pub struct Registry {
     /// Keeping the hook here rather than in the accept loops means a transition
     /// caused by a timeout is published exactly like one caused by a handshake.
     on_transition: parking_lot::Mutex<Option<Arc<dyn Fn(Transition) + Send + Sync>>>,
+    /// `ingest.max_streams` slots held by handshakes the hook accepted and whose
+    /// publisher is not registered yet: socket id of the handshake to its stream
+    /// and the time of the claim. Kept here, not in a gate, so the public and the
+    /// internal listener share one limit.
+    slots: parking_lot::Mutex<HashMap<i32, (i64, Instant)>>,
 }
 
 /// A state transition worth a webhook.
@@ -188,6 +204,7 @@ impl Registry {
             publisher_exit_delay,
             idle_timeout,
             on_transition: parking_lot::Mutex::new(None),
+            slots: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -259,6 +276,58 @@ impl Registry {
                 }
             }
         }
+    }
+
+    /// Run the takeover check for the handshake on `socket` and, if it passes,
+    /// hold an `ingest.max_streams` slot for it, in one step.
+    ///
+    /// The check and the claim happen under one lock, so two handshakes cannot
+    /// both see the last slot free. A replacement holds a slot too: if the old
+    /// publisher leaves before the new one is registered, the stream keeps its
+    /// slot. A slot is given back with [`Self::release_publisher_slot`]; one whose
+    /// handshake libsrt refused after the hook expires after `ttl`.
+    pub fn claim_publisher_slot(
+        &self,
+        entry: &StreamEntry,
+        socket: i32,
+        peer_ip: IpAddr,
+        policy: i32,
+        max_streams: usize,
+        ttl: Duration,
+    ) -> SlotClaim {
+        let now = Instant::now();
+        let mut slots = self.slots.lock();
+        slots.retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+        let takeover = self.takeover(entry, peer_ip, policy);
+        match takeover {
+            Takeover::Conflict => return SlotClaim::Conflict,
+            // The stream already holds a slot through its live publisher.
+            Takeover::Replace => {}
+            Takeover::Free => {
+                // Streams waiting for their publisher, other than this one and
+                // other than those already counted as live.
+                let mut waiting: Vec<i64> = slots
+                    .values()
+                    .map(|(id, _)| *id)
+                    .filter(|id| *id != entry.stream_id)
+                    .filter(|id| self.get(*id).is_none_or(|e| e.publisher.read().is_none()))
+                    .collect();
+                waiting.sort_unstable();
+                waiting.dedup();
+                if self.publisher_count() + waiting.len() >= max_streams {
+                    return SlotClaim::Full;
+                }
+            }
+        }
+        slots.insert(socket, (entry.stream_id, now));
+        SlotClaim::Granted(takeover)
+    }
+
+    /// Give back the slot of the handshake on `socket`: its publisher is
+    /// registered (and counts as live) or its connection was closed. Other
+    /// handshakes of the same stream keep theirs.
+    pub fn release_publisher_slot(&self, socket: i32) {
+        self.slots.lock().remove(&socket);
     }
 
     /// Mark a publisher as live and return the previous session, if it is being

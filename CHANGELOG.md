@@ -202,8 +202,9 @@ First working implementation. Pre-release: see
   never gave a slot back, so after that many connections every player was
   refused with 429. It now counts the live players.
 - `ingest`: `ingest.max_streams` was never enforced (its counter was never
-  increased). It now counts the streams with a live publisher; a reconnect that
-  replaces a live publisher needs no new slot.
+  increased). It now counts the streams with a live publisher or an accepted
+  handshake, shared by the public and the SRTLA listener; a reconnect that
+  replaces a live publisher needs no new slot but keeps the stream's one.
 - `ingest`: `streams.takeover = 2` ("always") behaved like `1` ("same
   address"), so a publisher reconnecting from another address was refused.
 - `srtla`: the 32-byte KEEPALIVE that `SRTLA.md` lists as valid is echoed
