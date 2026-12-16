@@ -32,7 +32,7 @@ pub const MEASURE_EVERY: Duration = Duration::from_secs(1);
 pub struct LossTtl {
     /// The configured upper bound (`ingest.loss_max_ttl`).
     cap: i32,
-    /// The time a gap should wait for reordered packets, at most.
+    /// The target time a gap waits for reordered packets.
     budget: Duration,
     /// The value set on the socket now.
     current: i32,
