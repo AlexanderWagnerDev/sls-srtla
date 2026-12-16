@@ -1,4 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # Contributing
 
 These rules apply to human contributors and AI agents alike.

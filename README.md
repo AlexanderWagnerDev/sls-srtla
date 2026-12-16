@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # sls-srtla
 
 SRT Live Server with integrated SRT Link Aggregation: a single Rust binary that

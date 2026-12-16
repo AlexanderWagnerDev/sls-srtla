@@ -1,4 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # Configuration reference
 
 One TOML file. Every key is optional; the defaults below are the safe ones.

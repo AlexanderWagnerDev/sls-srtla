@@ -1,4 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # Versioning and releases
 
 How versions are numbered, what a version number promises, and how a release
