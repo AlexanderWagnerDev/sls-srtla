@@ -69,7 +69,7 @@ pub struct WorkerConfig {
     pub disconnect_on_bitrate: bool,
     /// `ingest.loss_max_ttl`, the value publisher sockets start with.
     pub loss_max_ttl: i32,
-    /// `ingest.loss_report_max_ms`: the time bound [`LossTtl`] keeps.
+    /// `ingest.loss_report_max_ms`: the time target [`LossTtl`] aims for.
     pub loss_report_max: Duration,
 }
 

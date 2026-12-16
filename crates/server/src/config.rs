@@ -90,8 +90,9 @@ pub struct IngestConfig {
     /// `SRTO_LOSSMAXTTL`: how many reordered packets SRT tolerates before NAK.
     /// BELABOX calls 10..50 a reasonable start; 30 is the default here.
     pub loss_max_ttl: i32,
-    /// Longest time a gap waits for reordered packets before libsrt reports it,
-    /// in milliseconds. `loss_max_ttl` counts packets, so at a low packet rate
+    /// Target time a gap waits for reordered packets before libsrt reports it,
+    /// in milliseconds. It is a target, not a deadline: the rate is sampled
+    /// once per second and the packet count is rounded up to at least one. `loss_max_ttl` counts packets, so at a low packet rate
     /// the wait would grow with it; the worker lowers `SRTO_LOSSMAXTTL` of a
     /// publisher socket to the packets that arrive in this time (never above
     /// `loss_max_ttl`). 0 keeps `loss_max_ttl` fixed.

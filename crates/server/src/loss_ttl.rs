@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Alexander Wagner
-//! A time bound for libsrt's loss report on a publisher socket.
+//! A time target for libsrt's loss report on a publisher socket.
 //!
 //! libsrt waits for `SRTO_LOSSMAXTTL` further packets before it reports a gap
 //! as lost, so a packet that merely took a slower bonded link is not requested
@@ -15,6 +15,11 @@
 //! packets that arrive within the budget, never above the configured
 //! `ingest.loss_max_ttl`. libsrt accepts this option on a connected socket.
 //! Nothing in libsrt is changed; the server only adjusts a public option.
+//!
+//! The budget is a target, not a deadline: the rate is sampled once per
+//! second, the count is rounded up and is at least one packet, so at a very
+//! low rate one packet's spacing can exceed it. libsrt's separate periodic NAK
+//! timer is not affected.
 
 use std::time::{Duration, Instant};
 
@@ -27,7 +32,7 @@ pub const MEASURE_EVERY: Duration = Duration::from_secs(1);
 pub struct LossTtl {
     /// The configured upper bound (`ingest.loss_max_ttl`).
     cap: i32,
-    /// The longest time a gap may wait for reordered packets.
+    /// The time a gap should wait for reordered packets, at most.
     budget: Duration,
     /// The value set on the socket now.
     current: i32,
@@ -94,8 +99,10 @@ impl LossTtl {
             return None;
         }
         let target = self.target(packets, elapsed);
-        let step_up = (self.current / 4).max(1);
-        let change = target < self.current || target >= self.current.saturating_add(step_up);
+        // At least a quarter more: 4 * target >= 5 * current, in i64 so the
+        // products cannot overflow.
+        let grows_enough = 4 * i64::from(target) >= 5 * i64::from(self.current);
+        let change = target < self.current || grows_enough;
         if change && target != self.current {
             self.current = target;
             Some(target)
@@ -171,12 +178,24 @@ mod tests {
     fn loss_ttl_grows_back_only_by_a_clear_step() {
         let (mut ttl, mut total, mut at) = started(30);
         assert_eq!(second(&mut ttl, &mut total, &mut at, 200), Some(10));
-        // 220/s asks for 11: within a quarter of 10, so nothing is set.
-        assert_eq!(second(&mut ttl, &mut total, &mut at, 220), None);
-        // 260/s asks for 13: at least a quarter more, so it is set.
+        // 240/s asks for 12: 20 % more, under a quarter, so nothing is set.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 240), None);
+        // 260/s asks for 13: 30 % more, so it is set.
         assert_eq!(second(&mut ttl, &mut total, &mut at, 260), Some(13));
         // Back at full rate the cap returns.
         assert_eq!(second(&mut ttl, &mut total, &mut at, 2000), Some(30));
+    }
+
+    #[test]
+    fn loss_ttl_does_not_grow_by_one_packet_from_a_small_value() {
+        // 5 -> 6 is 20 %: one packet more must not reset libsrt's tolerance.
+        let (mut ttl, mut total, mut at) = started(30);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 100), Some(5));
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 120), None);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 100), None);
+        assert_eq!(ttl.current(), 5);
+        // 5 -> 7 is 40 %, so it is set.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 140), Some(7));
     }
 
     #[test]

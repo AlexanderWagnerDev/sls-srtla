@@ -88,8 +88,8 @@ First working implementation. Pre-release: see
 - Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
 - `stats.v1` reports `pkt_reorder_tolerance`, `pkt_belated_total` and
   `belated_avg_ms` from libsrt's reorder tolerance and belated-packet counters.
-- `ingest.loss_report_max_ms` (default 50 ms) caps how long a gap waits for
-  reordered packets: at low packet rates the worker lowers a publisher's
+- `ingest.loss_report_max_ms` (default 50 ms) sets a target for how long a gap
+  waits for reordered packets: at low packet rates the worker lowers a publisher's
   `SRTO_LOSSMAXTTL` to the packets that arrive in that time, never above
   `ingest.loss_max_ttl`.
 - Player-level stats keys: every player has its own `sts_` key, stored as HMAC

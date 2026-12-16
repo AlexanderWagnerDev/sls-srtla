@@ -18,9 +18,10 @@ peer_latency_ms = 200
 # BELABOX calls 10..50 a reasonable start; lower values bias traffic to the
 # fastest link, higher values retransmit later.
 loss_max_ttl = 30
-# Longest wait before a gap counts as lost, in ms. At low bitrates the server
+# Target wait before a gap counts as lost, in ms. At low bitrates the server
 # lowers SRTO_LOSSMAXTTL of a publisher to the packets that arrive in this
-# time, so a retransmission is not requested too late. 0 keeps loss_max_ttl.
+# time, so a retransmission is not requested too late. A target from the
+# sampled packet rate, not a hard deadline. 0 keeps loss_max_ttl.
 loss_report_max_ms = 50
 payload_size = 1316
 # Sizes the receive buffers. Set to your highest expected stream bitrate.
