@@ -237,6 +237,7 @@ fn the_publisher_limit_counts_the_live_publishers_of_the_registry() {
         .authenticate(&info("198.51.100.9:5000", "live_test_a"))
         .expect("the first publisher is within the limit");
     let entry = go_live(&registry, &a);
+    g.release_slot(a.stream.id);
     assert!(
         matches!(
             g.authenticate(&info("198.51.100.10:5000", "live_test_b")),
@@ -284,5 +285,37 @@ fn the_streams_takeover_policy_is_applied_unchanged() {
         g.authenticate(&info("198.51.100.9:5001", "live_test_a"))
             .unwrap()
             .takeover
+    );
+}
+
+#[test]
+fn two_handshakes_in_flight_cannot_both_take_the_last_publisher_slot() {
+    // Neither publisher is registered yet when the second hook runs: the first
+    // one's slot must already count.
+    let (g, _registry) = gate_over(
+        vec![
+            stream_with(1, "live_test_a", 1),
+            stream_with(2, "live_test_b", 1),
+        ],
+        1,
+    );
+    assert!(
+        g.authenticate(&info("198.51.100.9:5000", "live_test_a"))
+            .is_ok()
+    );
+    assert!(matches!(
+        g.authenticate(&info("198.51.100.10:5000", "live_test_b")),
+        Err(srt::RejectReason::TooManyRequests)
+    ));
+    // A repeated handshake of the same stream does not take a second slot.
+    assert!(
+        g.authenticate(&info("198.51.100.9:5001", "live_test_a"))
+            .is_ok()
+    );
+    // A connection closed after accept gives its slot back.
+    g.release_slot(1);
+    assert!(
+        g.authenticate(&info("198.51.100.10:5000", "live_test_b"))
+            .is_ok()
     );
 }

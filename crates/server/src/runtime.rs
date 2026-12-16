@@ -583,6 +583,8 @@ fn spawn_accept_ingest(
                         let stream_id = accepted.stream.id;
                         let stream_counters = counters.get_or_create(stream_id);
                         ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
+                        // Registered now: the publisher holds the slot from here on.
+                        ingest.gate().release_slot(stream_id);
                     }
                     Err(e) if e.is(srt::ffi::SRT_EASYNCRCV) => {
                         std::thread::sleep(Duration::from_millis(5));

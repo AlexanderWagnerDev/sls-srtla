@@ -13,7 +13,7 @@
 
 use crate::auth::{Auth, PublisherAuth};
 use crate::db::StreamDef;
-use crate::handshake::Pending;
+use crate::handshake::{PENDING_TTL, Pending};
 use crate::registry::{PublisherSession, Registry, Takeover};
 use crate::srtla_glue::RealPeer;
 use crate::stats::StreamCounters;
@@ -62,6 +62,10 @@ pub struct PublisherGate {
     /// `ingest.max_streams`: streams with a live publisher, counted in the
     /// registry so the public and the internal listener share one limit.
     max_streams: usize,
+    /// Streams whose handshake the hook accepted and that are not live yet.
+    /// Counted against `max_streams` until their publisher is registered, so
+    /// two hooks running at the same time cannot both take the last slot.
+    reserved: parking_lot::Mutex<std::collections::HashMap<i64, Instant>>,
 }
 
 impl PublisherGate {
@@ -80,6 +84,7 @@ impl PublisherGate {
             kind,
             srtla_status: None,
             max_streams,
+            reserved: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -141,12 +146,10 @@ impl PublisherGate {
                 let takeover = match self.registry.takeover(&entry, peer_ip, takeover) {
                     Takeover::Conflict => return Err(RejectReason::Conflict),
                     Takeover::Replace => true,
+                    // Only a stream without a publisher needs a new slot; a
+                    // reconnect replaces the one it already holds.
                     Takeover::Free => {
-                        // Only a stream without a publisher needs a new slot; a
-                        // reconnect replaces the one it already holds.
-                        if self.registry.publisher_count() >= self.max_streams {
-                            return Err(RejectReason::TooManyRequests);
-                        }
+                        self.reserve_slot(stream_id)?;
                         false
                     }
                 };
@@ -180,6 +183,37 @@ impl PublisherGate {
             PublisherAuth::Banned => Err(RejectReason::TooManyRequests),
             PublisherAuth::PassphraseUnavailable => Err(RejectReason::Unavailable),
         }
+    }
+}
+
+impl PublisherGate {
+    /// Take a slot of `ingest.max_streams` for `stream_id`.
+    ///
+    /// The slot counts from the hook on. It is held until the stream has a
+    /// publisher in the registry (then that publisher counts) or, for a
+    /// handshake that never completed, until [`PENDING_TTL`] has passed.
+    fn reserve_slot(&self, stream_id: i64) -> Result<(), RejectReason> {
+        let now = Instant::now();
+        let mut reserved = self.reserved.lock();
+        reserved.retain(|id, at| {
+            now.saturating_duration_since(*at) < PENDING_TTL
+                && self
+                    .registry
+                    .get(*id)
+                    .is_none_or(|e| e.publisher.read().is_none())
+        });
+        let waiting = reserved.keys().filter(|id| **id != stream_id).count();
+        if self.registry.publisher_count() + waiting >= self.max_streams {
+            return Err(RejectReason::TooManyRequests);
+        }
+        reserved.insert(stream_id, now);
+        Ok(())
+    }
+
+    /// Give back the slot of `stream_id` once its publisher is registered (it
+    /// then counts as live) or its connection was closed after accept.
+    pub fn release_slot(&self, stream_id: i64) {
+        self.reserved.lock().remove(&stream_id);
     }
 }
 
@@ -285,6 +319,7 @@ impl Ingest {
                             self.max_latency_ms
                         );
                         let _ = socket.close();
+                        self.gate.release_slot(accepted.stream.id);
                         continue;
                     }
                 }
