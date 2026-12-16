@@ -90,6 +90,12 @@ pub struct IngestConfig {
     /// `SRTO_LOSSMAXTTL`: how many reordered packets SRT tolerates before NAK.
     /// BELABOX calls 10..50 a reasonable start; 30 is the default here.
     pub loss_max_ttl: i32,
+    /// Longest time a gap waits for reordered packets before libsrt reports it,
+    /// in milliseconds. `loss_max_ttl` counts packets, so at a low packet rate
+    /// the wait would grow with it; the worker lowers `SRTO_LOSSMAXTTL` of a
+    /// publisher socket to the packets that arrive in this time (never above
+    /// `loss_max_ttl`). 0 keeps `loss_max_ttl` fixed.
+    pub loss_report_max_ms: u32,
     /// `SRTO_PAYLOADSIZE`; 1316 is seven MPEG-TS packets.
     pub payload_size: i32,
     /// Assumed maximum bitrate per publisher; sizes the buffers.
@@ -129,6 +135,7 @@ impl Default for IngestConfig {
             max_latency_ms: 0,
             peer_latency_ms: 200,
             loss_max_ttl: 30,
+            loss_report_max_ms: 50,
             payload_size: 1316,
             max_bitrate_kbps: 20_000,
             allow_unencrypted: true,

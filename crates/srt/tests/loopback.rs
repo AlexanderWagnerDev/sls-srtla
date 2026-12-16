@@ -341,3 +341,15 @@ fn buffer_plan_is_accepted_by_libsrt() {
         plan.recv_buffer
     );
 }
+
+#[test]
+fn lossmaxttl_can_be_changed_on_a_connected_socket() {
+    // The server adapts the loss-report wait of a live publisher socket, so
+    // libsrt must accept SRTO_LOSSMAXTTL after the connection is up and apply
+    // it as the new reorder tolerance.
+    let listener = live_listener();
+    let (accepted, _caller, _) = pair(&listener, "publish/live/ttl");
+    accepted.set_int(srt::ffi::SRTO_LOSSMAXTTL, 7).unwrap();
+    assert_eq!(accepted.get_int(srt::ffi::SRTO_LOSSMAXTTL).unwrap(), 7);
+    assert_eq!(accepted.stats().unwrap().pkt_reorder_tolerance, 7);
+}

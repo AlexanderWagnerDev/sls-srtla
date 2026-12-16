@@ -77,7 +77,11 @@ Two settings matter:
   usual starting point for mobile uplinks.
 
 The server sets `SRTO_LOSSMAXTTL` on its side too (`ingest.loss_max_ttl`), but the
-sender's own setting is what governs its NAK behaviour.
+sender's own setting is what governs its NAK behaviour. Because that value counts
+packets, the server also caps the wait in time (`ingest.loss_report_max_ms`,
+50 ms): when a publisher's packet rate falls, its socket's `SRTO_LOSSMAXTTL` is
+lowered to the packets that arrive in that time. `pkt_reorder_tolerance` and
+`pkt_belated_total` in `stats.v1` show whether the wait fits the links.
 
 ### Kernel buffers
 

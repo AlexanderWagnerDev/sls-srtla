@@ -46,7 +46,8 @@ database.
 {"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
  "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
  "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
- "pkt_reorder_distance":2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
+ "pkt_reorder_distance":2,"pkt_reorder_tolerance":2,"pkt_belated_total":1,
+ "belated_avg_ms":14.2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
  "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
  "health":0.99}
 ```
@@ -63,6 +64,9 @@ database.
 | `pkt_dropped_total` | integer | packets | Packets the server itself dropped because a worker's buffer pool was exhausted (the worker was behind). Counted per stream since the process started, across publisher reconnects. It does not count libsrt's too-late drops or packets dropped for a slow player (those are per player in [`/api/v1/sessions`](API.md#sessions)). |
 | `pkt_retrans_total` | integer | packets | Retransmitted packets received since the current publisher connected (`pktRcvRetrans`). Per-link retransmissions are in `links[].retrans_pkts`. `0` until the first window has closed. |
 | `pkt_reorder_distance` | integer | packets | The largest reorder distance libsrt has seen on the publisher socket (`pktReorderDistance`). `0` until the first window has closed. |
+| `pkt_reorder_tolerance` | integer | packets | How many further packets libsrt currently waits for before it reports a gap as lost (`pktReorderTolerance`). libsrt raises it up to `SRTO_LOSSMAXTTL` when it sees reordered packets and lowers it again when it does not; the server lowers that ceiling at low packet rates, see `ingest.loss_report_max_ms` in [`CONFIGURATION.md`](CONFIGURATION.md#ingest). `0` until the first window has closed. |
+| `pkt_belated_total` | integer | packets | Packets that arrived after libsrt had already acknowledged or delivered their place and were discarded (`pktRcvBelated`), since the current publisher connected. A growing value next to a small `pkt_loss_total` means packets were requested again too early: the reorder wait is shorter than the spread between the links. `0` until the first window has closed. |
+| `belated_avg_ms` | number or `null` | ms | libsrt's smoothed lateness of those packets behind their delivery time (`pktRcvAvgBelatedTime`, IIR with gain 0.2). `null` until the first window has closed and while `pkt_belated_total` is `0`, because libsrt reports `0` then, which is no measurement. |
 | `rtt_ms` | number or `null` | ms | libsrt's smoothed round-trip time (`SRT_TRACEBSTATS.msRTT`) of the publisher's SRT socket, read each time a bitrate window closes. `null` without a publisher and until the first window has closed. See [RTT](#rtt). |
 | `latency_ms` | integer | ms | The receiver latency negotiated with the current publisher (`SRTO_RCVLATENCY`, the larger of `ingest.latency_ms` and the sender's request). The configured `ingest.latency_ms` only when no publisher is connected or the socket did not report a value. |
 | `buffer_ms` | integer or `null` | ms | Timespan of acknowledged data in the receive buffer (`msRcvBuf`). With SRT's timestamp-based delivery this sits near `latency_ms` while the stream is healthy; a value well below it means data arrives late. `null` until the first window has closed, without a publisher, and when no window has closed for three window lengths. |

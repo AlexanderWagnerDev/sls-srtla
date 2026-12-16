@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Alexander Wagner
+//! A time bound for libsrt's loss report on a publisher socket.
+//!
+//! libsrt waits for `SRTO_LOSSMAXTTL` further packets before it reports a gap
+//! as lost, so a packet that merely took a slower bonded link is not requested
+//! again. That wait is counted in **packets**, not time. At a high packet rate
+//! 30 packets pass in a few milliseconds; when the sender's bitrate control has
+//! fallen to its minimum, the same 30 packets can take hundreds of
+//! milliseconds, and the lost packet is requested so late that the
+//! retransmission misses its delivery time.
+//!
+//! [`LossTtl`] turns a time budget into a packet count: it measures the packet
+//! rate arriving on the socket and sets `SRTO_LOSSMAXTTL` to the number of
+//! packets that arrive within the budget, never above the configured
+//! `ingest.loss_max_ttl`. libsrt accepts this option on a connected socket.
+//! Nothing in libsrt is changed; the server only adjusts a public option.
+
+use std::time::{Duration, Instant};
+
+/// Minimum spacing of two rate measurements. Shorter windows hold too few
+/// packets at low rates to give a usable rate.
+pub const MEASURE_EVERY: Duration = Duration::from_secs(1);
+
+/// Adapts `SRTO_LOSSMAXTTL` of one publisher socket to its packet rate.
+#[derive(Debug, Clone)]
+pub struct LossTtl {
+    /// The configured upper bound (`ingest.loss_max_ttl`).
+    cap: i32,
+    /// The longest time a gap may wait for reordered packets.
+    budget: Duration,
+    /// The value set on the socket now.
+    current: i32,
+    /// Cumulative received packets and when they were read.
+    last: Option<(i64, Instant)>,
+}
+
+impl LossTtl {
+    /// A socket that starts with the configured `cap`, which libsrt inherited
+    /// from the listener.
+    #[must_use]
+    pub fn new(cap: i32, budget: Duration) -> Self {
+        Self {
+            cap,
+            budget,
+            current: cap,
+            last: None,
+        }
+    }
+
+    /// Whether this socket needs measurements at all: not when the bound is
+    /// off (`budget` 0) or libsrt does not wait anyway (`cap` 0).
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.cap > 0 && !self.budget.is_zero()
+    }
+
+    /// Whether a measurement is due at `now`.
+    #[must_use]
+    pub fn due(&self, now: Instant) -> bool {
+        self.enabled()
+            && self
+                .last
+                .is_none_or(|(_, at)| now.saturating_duration_since(at) >= MEASURE_EVERY)
+    }
+
+    /// The value set on the socket now.
+    #[must_use]
+    pub fn current(&self) -> i32 {
+        self.current
+    }
+
+    /// Feed libsrt's cumulative received-packet counter (`pktRecvTotal`).
+    ///
+    /// Returns the new `SRTO_LOSSMAXTTL` when the socket should change. A
+    /// smaller value is applied at once, so a falling rate shortens the wait
+    /// immediately. A larger value is applied only when it is at least a
+    /// quarter above the current one: libsrt resets its adaptive tolerance
+    /// whenever the option is set, and a rate that wobbles by a few percent
+    /// must not do that every second.
+    pub fn observe(&mut self, recv_total: i64, now: Instant) -> Option<i32> {
+        if !self.enabled() {
+            return None;
+        }
+        let previous = self.last.replace((recv_total, now));
+        let (before, at) = previous?;
+        let elapsed = now.saturating_duration_since(at);
+        let packets = recv_total.saturating_sub(before);
+        if packets <= 0 || elapsed.is_zero() {
+            // An idle publisher gives no rate; keep what is set.
+            return None;
+        }
+        let target = self.target(packets, elapsed);
+        let step_up = (self.current / 4).max(1);
+        let change = target < self.current || target >= self.current.saturating_add(step_up);
+        if change && target != self.current {
+            self.current = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// The packets that arrive within the budget at the measured rate, rounded
+    /// up and kept within 1..=cap. At least one packet of reordering is always
+    /// tolerated, so two links that swap neighbours do not cause a request.
+    fn target(&self, packets: i64, elapsed: Duration) -> i32 {
+        let per_budget = packets as f64 * self.budget.as_secs_f64() / elapsed.as_secs_f64();
+        let wanted = per_budget.ceil();
+        if wanted >= f64::from(self.cap) {
+            self.cap
+        } else {
+            (wanted as i32).max(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUDGET: Duration = Duration::from_millis(50);
+
+    /// Feed one second at `pps` packets per second, starting from `total`.
+    fn second(ttl: &mut LossTtl, total: &mut i64, at: &mut Instant, pps: i64) -> Option<i32> {
+        *total += pps;
+        *at += Duration::from_secs(1);
+        ttl.observe(*total, *at)
+    }
+
+    fn started(cap: i32) -> (LossTtl, i64, Instant) {
+        let mut ttl = LossTtl::new(cap, BUDGET);
+        let at = Instant::now();
+        assert_eq!(
+            ttl.observe(0, at),
+            None,
+            "the first reading is only a baseline"
+        );
+        (ttl, 0, at)
+    }
+
+    #[test]
+    fn loss_ttl_keeps_the_cap_while_the_cap_fits_in_the_budget() {
+        // 1000 packets/s: 50 ms hold 50 packets, more than the cap of 30.
+        let (mut ttl, mut total, mut at) = started(30);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 1000), None);
+        assert_eq!(ttl.current(), 30);
+    }
+
+    #[test]
+    fn loss_ttl_shrinks_at_once_when_the_rate_falls() {
+        // 100 packets/s: 50 ms hold 5 packets.
+        let (mut ttl, mut total, mut at) = started(30);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 100), Some(5));
+        assert_eq!(ttl.current(), 5);
+    }
+
+    #[test]
+    fn loss_ttl_rounds_up_and_never_goes_below_one_packet() {
+        let (mut ttl, mut total, mut at) = started(30);
+        // 30 packets/s: 1.5 packets in 50 ms, rounded up to 2.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 30), Some(2));
+        // 2 packets/s: 0.1 packets in 50 ms, still 1.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 2), Some(1));
+    }
+
+    #[test]
+    fn loss_ttl_grows_back_only_by_a_clear_step() {
+        let (mut ttl, mut total, mut at) = started(30);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 200), Some(10));
+        // 220/s asks for 11: within a quarter of 10, so nothing is set.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 220), None);
+        // 260/s asks for 13: at least a quarter more, so it is set.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 260), Some(13));
+        // Back at full rate the cap returns.
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 2000), Some(30));
+    }
+
+    #[test]
+    fn loss_ttl_keeps_its_value_while_the_publisher_is_idle() {
+        let (mut ttl, mut total, mut at) = started(30);
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 100), Some(5));
+        assert_eq!(second(&mut ttl, &mut total, &mut at, 0), None);
+        assert_eq!(ttl.current(), 5);
+    }
+
+    #[test]
+    fn loss_ttl_is_off_with_a_zero_budget_or_a_zero_cap() {
+        for (cap, budget) in [(30, Duration::ZERO), (0, BUDGET)] {
+            let mut ttl = LossTtl::new(cap, budget);
+            let at = Instant::now();
+            assert!(!ttl.due(at));
+            assert_eq!(ttl.observe(0, at), None);
+            assert_eq!(ttl.observe(10, at + Duration::from_secs(1)), None);
+        }
+    }
+
+    #[test]
+    fn loss_ttl_measures_at_most_once_per_second() {
+        let mut ttl = LossTtl::new(30, BUDGET);
+        let at = Instant::now();
+        assert!(ttl.due(at));
+        ttl.observe(0, at);
+        assert!(!ttl.due(at + Duration::from_millis(999)));
+        assert!(ttl.due(at + MEASURE_EVERY));
+    }
+}

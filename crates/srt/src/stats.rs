@@ -28,6 +28,12 @@ pub struct Stats {
     pub pkt_rcv_retrans: i64,
     pub pkt_reorder_distance: i64,
     pub pkt_reorder_tolerance: i64,
+    /// Packets that arrived after their slot was already acknowledged or
+    /// delivered and were discarded (`pktRcvBelated`).
+    pub pkt_rcv_belated: i64,
+    /// libsrt's smoothed lateness of those packets behind their delivery time,
+    /// in milliseconds (`pktRcvAvgBelatedTime`).
+    pub ms_rcv_avg_belated_time: f64,
     pub pkt_rcv_buf: i64,
     pub byte_rcv_buf: i64,
     pub ms_rcv_buf: i64,
@@ -68,6 +74,8 @@ impl Stats {
             pkt_rcv_retrans: i64::from(r.pktRcvRetrans),
             pkt_reorder_distance: i64::from(r.pktReorderDistance),
             pkt_reorder_tolerance: i64::from(r.pktReorderTolerance),
+            pkt_rcv_belated: r.pktRcvBelated,
+            ms_rcv_avg_belated_time: r.pktRcvAvgBelatedTime,
             pkt_rcv_buf: i64::from(r.pktRcvBuf),
             byte_rcv_buf: i64::from(r.byteRcvBuf),
             ms_rcv_buf: i64::from(r.msRcvBuf),

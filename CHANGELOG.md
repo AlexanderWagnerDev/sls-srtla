@@ -50,6 +50,9 @@ First working implementation. Pre-release: see
 - Link recovery: a link that resumes after 5 s of silence gets a clean throttle
   window and 10 s at full ACK rate.
 - Exact upstream NAK repeats within 10 ms are forwarded once per group.
+- Header-only SRT KEEPALIVE, SHUTDOWN and ACKACK packets from a sender get the
+  four zero bytes libsrt requires before they are forwarded, so senders that
+  leave the filler out keep their RTT measurement (`control_padded` counter).
 - `srtla_links_throttled` gauge, and `ack_stride` in the per-link statistics.
 - Per-link statistics: state, age, uptime, retransmissions, RTT, throughput,
   inter-arrival jitter, relative one-way delay and duplicates.
@@ -80,6 +83,12 @@ First working implementation. Pre-release: see
   working as a stats key, so existing stats URLs survive a proxy rewrite.
 - Encrypted stream passphrases with a key file next to the database.
 - Per-stream stats keys, SLS-compatible `/stats`, `stats.v1`.
+- `stats.v1` reports `pkt_reorder_tolerance`, `pkt_belated_total` and
+  `belated_avg_ms` from libsrt's reorder tolerance and belated-packet counters.
+- `ingest.loss_report_max_ms` (default 50 ms) caps how long a gap waits for
+  reordered packets: at low packet rates the worker lowers a publisher's
+  `SRTO_LOSSMAXTTL` to the packets that arrive in that time, never above
+  `ingest.loss_max_ttl`.
 - Player-level stats keys: every player has its own `sts_` key, stored as HMAC
   hash plus hint in `player_keys` (added in place; an existing pre-release
   database gets a generated key per player row). It can be supplied or is

@@ -484,6 +484,43 @@ fn array_at<const N: usize>(datagram: &[u8], offset: usize) -> Result<&[u8; N], 
     })
 }
 
+/// SRT control types whose packets carry no control information field.
+///
+/// The SRT specification (draft-sharabayko-srt, section 3.2) defines no
+/// payload for KEEPALIVE (`0x0001`), SHUTDOWN (`0x0005`) and ACKACK
+/// (`0x0006`): everything they say is in the 16-byte header. libsrt, however,
+/// discards any control packet whose payload is empty or not a multiple of
+/// four bytes, because its own sender always adds four zero bytes. A sender
+/// that follows the specification to the letter then loses its ACKACKs, and
+/// with them the RTT measurement.
+const SRT_CTRL_HEADER_ONLY: [u16; 3] = [0x8001, 0x8005, 0x8006];
+
+/// Length of the zero filler that makes a header-only control packet
+/// acceptable to libsrt: one 32-bit word, as libsrt sends it itself.
+pub const SRT_CTRL_FILLER_LEN: usize = 4;
+
+/// Whether a datagram is a header-only SRT KEEPALIVE, SHUTDOWN or ACKACK: an
+/// SRT control packet of exactly one header with one of those types.
+#[must_use]
+pub fn is_header_only_control(datagram: &[u8]) -> bool {
+    datagram.len() == SRT_HEADER_LEN
+        && SRT_CTRL_HEADER_ONLY.contains(&u16::from_be_bytes([datagram[0], datagram[1]]))
+}
+
+/// The datagram as libsrt accepts it: a header-only KEEPALIVE, SHUTDOWN or
+/// ACKACK gets [`SRT_CTRL_FILLER_LEN`] zero bytes appended, anything else is
+/// copied unchanged. The header, and with it every value libsrt reads from
+/// these packets, stays as the sender wrote it.
+#[must_use]
+pub fn srt_for_libsrt(datagram: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(datagram.len() + SRT_CTRL_FILLER_LEN);
+    out.extend_from_slice(datagram);
+    if is_header_only_control(datagram) {
+        out.extend_from_slice(&[0; SRT_CTRL_FILLER_LEN]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,6 +811,43 @@ mod tests {
                 let sequences: Vec<u32> = parsed.sequence_numbers().collect();
                 prop_assert_eq!(ack(&sequences), Some(datagram));
             }
+        }
+    }
+
+    fn srt_control(ty: u16, len: usize) -> Vec<u8> {
+        let mut datagram = vec![0u8; len];
+        datagram[0..2].copy_from_slice(&ty.to_be_bytes());
+        datagram[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        datagram
+    }
+
+    #[test]
+    fn ctrl_01_header_only_keepalive_shutdown_and_ackack_get_one_zero_word() {
+        for ty in [0x8001u16, 0x8005, 0x8006] {
+            let datagram = srt_control(ty, SRT_HEADER_LEN);
+            let fixed = srt_for_libsrt(&datagram);
+            assert_eq!(fixed.len(), SRT_HEADER_LEN + SRT_CTRL_FILLER_LEN);
+            assert_eq!(&fixed[..SRT_HEADER_LEN], datagram.as_slice(), "header kept");
+            assert_eq!(&fixed[SRT_HEADER_LEN..], &[0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn ctrl_02_control_packets_that_already_carry_a_payload_are_unchanged() {
+        for ty in [0x8001u16, 0x8005, 0x8006] {
+            let datagram = srt_control(ty, SRT_HEADER_LEN + 4);
+            assert_eq!(srt_for_libsrt(&datagram), datagram);
+        }
+    }
+
+    #[test]
+    fn ctrl_03_other_header_only_types_and_data_are_unchanged() {
+        // ACK, NAK, handshake and DROPREQ need their payload; an empty one is
+        // a broken packet and libsrt should keep rejecting it.
+        for ty in [0x8000u16, 0x8002, 0x8003, 0x8007, 0x7FFF] {
+            let datagram = srt_control(ty, SRT_HEADER_LEN);
+            assert!(!is_header_only_control(&datagram));
+            assert_eq!(srt_for_libsrt(&datagram), datagram);
         }
     }
 }

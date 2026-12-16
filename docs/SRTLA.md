@@ -88,6 +88,22 @@ statistics and never control input; see "Keepalive" above. This is a heuristic f
 the sender's link choice, not a reliability mechanism: SRT's own ACK/NAK path is
 unaffected. Disable it with `[srtla.receiver] ack_throttle = false`.
 
+## Header-only SRT control packets
+
+The SRT specification (draft-sharabayko-srt, section 3.2) gives KEEPALIVE
+(`0x8001`), SHUTDOWN (`0x8005`) and ACKACK (`0x8006`) no control information
+field: everything they carry is in the 16-byte header. libsrt sends four zero
+bytes after the header anyway and discards any received control packet whose
+payload is empty. A sender that sends these three types as a bare header would
+lose its ACKACKs on the SRT socket, and with them libsrt's RTT measurement.
+
+The receiver therefore appends four zero bytes to a control packet of exactly 16
+bytes with one of these three types before it forwards it upstream. The header is
+not touched, and every other packet, including an empty ACK, NAK, handshake or
+DROPREQ (which need their payload), passes unchanged. The counter
+`control_padded` counts the packets this applied to. This covers publishers that
+come in over SRTLA; a plain SRT publisher talks to libsrt directly.
+
 ## Return path
 
 - An SRT ACK (`0x8002`) from the upstream goes to **every** link, so the

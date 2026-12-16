@@ -11,6 +11,7 @@
 //! an async runtime on top would add wakers and cross-thread wakeups on the hot
 //! path for no benefit (ADR-0005).
 
+use crate::loss_ttl::LossTtl;
 use crate::media::{BitrateMeter, PacketPool, SlowPlayer};
 use crate::registry::{PlayerSession, PublisherSession, Registry, StreamEntry};
 use crate::stats::StreamCounters;
@@ -66,6 +67,10 @@ pub struct WorkerConfig {
     pub bitrate_window: Duration,
     /// Disconnect instead of only warning on a bitrate violation.
     pub disconnect_on_bitrate: bool,
+    /// `ingest.loss_max_ttl`, the value publisher sockets start with.
+    pub loss_max_ttl: i32,
+    /// `ingest.loss_report_max_ms`: the time bound [`LossTtl`] keeps.
+    pub loss_report_max: Duration,
 }
 
 /// Why a socket left the loop.
@@ -83,6 +88,7 @@ struct PublisherConn {
     entry: Arc<StreamEntry>,
     counters: Arc<StreamCounters>,
     meter: BitrateMeter,
+    loss_ttl: LossTtl,
 }
 
 #[derive(Debug)]
@@ -307,6 +313,7 @@ impl Worker {
                 entry,
                 counters,
                 meter: BitrateMeter::new(self.cfg.max_bitrate_kbps, self.cfg.bitrate_window, now),
+                loss_ttl: LossTtl::new(self.cfg.loss_max_ttl, self.cfg.loss_report_max),
             },
         );
         // The wake pipe may still hold the byte written by the accepting thread.
@@ -577,6 +584,34 @@ impl Worker {
         for (stream_id, idx) in dead_players.into_iter().rev() {
             self.remove_player_at(stream_id, idx);
         }
+        self.bound_loss_reports();
+    }
+
+    /// Keep each publisher's loss-report wait within `ingest.loss_report_max_ms`
+    /// by adapting `SRTO_LOSSMAXTTL` to its packet rate, see [`LossTtl`].
+    fn bound_loss_reports(&mut self) {
+        let now = Instant::now();
+        for (stream_id, conn) in &mut self.publishers {
+            if !conn.loss_ttl.due(now) {
+                continue;
+            }
+            let stats = match conn.socket.stats() {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!(stream = *stream_id, error = %e, "cannot read publisher stats");
+                    continue;
+                }
+            };
+            let Some(ttl) = conn.loss_ttl.observe(stats.pkt_recv_total, now) else {
+                continue;
+            };
+            match conn.socket.set_int(srt::ffi::SRTO_LOSSMAXTTL, ttl) {
+                Ok(()) => tracing::debug!(stream = *stream_id, ttl, "loss report wait adapted"),
+                Err(e) => {
+                    tracing::debug!(stream = *stream_id, error = %e, "cannot set SRTO_LOSSMAXTTL")
+                }
+            }
+        }
     }
 
     fn drop_publisher(&mut self, stream_id: i64) {
@@ -671,6 +706,8 @@ mod tests {
             max_bitrate_kbps: 0,
             bitrate_window: Duration::from_secs(5),
             disconnect_on_bitrate: false,
+            loss_max_ttl: 30,
+            loss_report_max: Duration::from_millis(50),
         }
     }
 
