@@ -70,7 +70,10 @@ impl LossTtl {
         self.current
     }
 
-    /// Feed libsrt's cumulative received-packet counter (`pktRecvTotal`).
+    /// Feed libsrt's cumulative counter of unique received packets
+    /// (`pktRecvUniqueTotal`). libsrt counts down a gap's wait only for
+    /// packets it stores, not for duplicates, so the total including
+    /// duplicates would overstate the rate and stretch the wait.
     ///
     /// Returns the new `SRTO_LOSSMAXTTL` when the socket should change. A
     /// smaller value is applied at once, so a falling rate shortens the wait

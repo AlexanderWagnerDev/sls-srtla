@@ -602,7 +602,10 @@ impl Worker {
                     continue;
                 }
             };
-            let Some(ttl) = conn.loss_ttl.observe(stats.pkt_recv_total, now) else {
+            // Only packets libsrt stores move its loss-report countdown; a
+            // duplicate (an SRTLA copy or a repeated retransmission) is
+            // rejected before it, so the unique counter is the right rate.
+            let Some(ttl) = conn.loss_ttl.observe(stats.pkt_recv_unique_total, now) else {
                 continue;
             };
             match conn.socket.set_int(srt::ffi::SRTO_LOSSMAXTTL, ttl) {
