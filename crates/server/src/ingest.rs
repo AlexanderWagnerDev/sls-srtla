@@ -18,7 +18,7 @@ use crate::registry::{PublisherSession, Registry, Takeover};
 use crate::srtla_glue::RealPeer;
 use crate::stats::StreamCounters;
 use crate::worker::WorkerHandle;
-use srt::listener::{Decision, HandshakeInfo, Listener};
+use srt::listener::{HandshakeInfo, Listener};
 use srt::{RejectReason, Socket};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -221,20 +221,10 @@ impl Ingest {
 
         // Keyed by socket, not by order: libsrt may run several hooks before an
         // accept returns, and may refuse a handshake after its hook accepted it.
-        let pending = Arc::new(Pending::default());
         let hook_gate = Arc::clone(&gate);
-        let hook_pending = Arc::clone(&pending);
-        listener
-            .set_hook(Arc::new(move |info: &HandshakeInfo| {
-                match hook_gate.authenticate(info) {
-                    Ok(accepted) => {
-                        hook_pending.insert(info.socket, accepted);
-                        Decision::Accept
-                    }
-                    Err(reason) => Decision::Reject(reason),
-                }
-            }))
-            .inspect_err(|e| tracing::error!(error = %e, "SRT listen callback failed"))?;
+        let pending =
+            crate::handshake::install_hook(&mut listener, move |info| hook_gate.authenticate(info))
+                .inspect_err(|e| tracing::error!(error = %e, "SRT listen callback failed"))?;
         listener
             .listen(backlog)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT listen failed"))?;

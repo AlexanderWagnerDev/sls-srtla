@@ -41,7 +41,17 @@ fn stream() -> StreamDef {
 }
 
 fn gate(kind: GateKind, real_peer: Arc<RealPeer>) -> PublisherGate {
-    let snapshot = AuthSnapshot::default().with_streams(vec![stream()]);
+    gate_with(vec![stream()], 10, kind, real_peer).0
+}
+
+/// A gate of `kind` over `streams` with `max_streams` publishers, and its registry.
+fn gate_with(
+    streams: Vec<StreamDef>,
+    max_streams: usize,
+    kind: GateKind,
+    real_peer: Arc<RealPeer>,
+) -> (PublisherGate, Arc<Registry>) {
+    let snapshot = AuthSnapshot::default().with_streams(streams);
     let auth = Arc::new(Auth::new(
         Arc::new(snapshot),
         None,
@@ -54,7 +64,8 @@ fn gate(kind: GateKind, real_peer: Arc<RealPeer>) -> PublisherGate {
         Duration::from_secs(5),
         Duration::from_secs(30),
     ));
-    PublisherGate::new(auth, registry, real_peer, kind, 10)
+    let gate = PublisherGate::new(auth, Arc::clone(&registry), real_peer, kind, max_streams);
+    (gate, registry)
 }
 
 fn info(peer: &str, stream_id: &str) -> HandshakeInfo {
@@ -196,27 +207,7 @@ fn stream_with(id: i64, key: &str, takeover: i32) -> StreamDef {
 
 /// A public gate over `streams` with `max_streams` publishers, and its registry.
 fn gate_over(streams: Vec<StreamDef>, max_streams: usize) -> (PublisherGate, Arc<Registry>) {
-    let snapshot = AuthSnapshot::default().with_streams(streams);
-    let auth = Arc::new(Auth::new(
-        Arc::new(snapshot),
-        None,
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-    ));
-    let registry = Arc::new(Registry::new(
-        10,
-        Duration::from_secs(5),
-        Duration::from_secs(30),
-    ));
-    let gate = PublisherGate::new(
-        auth,
-        Arc::clone(&registry),
-        RealPeer::new(),
-        GateKind::Public,
-        max_streams,
-    );
-    (gate, registry)
+    gate_with(streams, max_streams, GateKind::Public, RealPeer::new())
 }
 
 /// Make the stream of `accepted` live in `registry`, as the accept loop does.

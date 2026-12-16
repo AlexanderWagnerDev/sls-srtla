@@ -17,7 +17,10 @@
 //! [`PENDING_TTL`], and at most [`PENDING_MAX`] entries are kept.
 
 use parking_lot::Mutex;
+use srt::RejectReason;
+use srt::listener::{Decision, HandshakeInfo, Listener};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long an accepted handshake may wait for `accept`. A connection that
@@ -81,6 +84,33 @@ impl<T> Pending<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Install `authenticate` as the listener's hook and return where its results
+/// wait for `accept`.
+///
+/// # Errors
+/// Fails when libsrt refuses the listen callback.
+pub fn install_hook<T, F>(
+    listener: &mut Listener,
+    authenticate: F,
+) -> Result<Arc<Pending<T>>, srt::SrtError>
+where
+    T: Send + 'static,
+    F: Fn(&HandshakeInfo) -> Result<T, RejectReason> + Send + Sync + 'static,
+{
+    let pending = Arc::new(Pending::default());
+    let hook_pending = Arc::clone(&pending);
+    listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
+        match authenticate(info) {
+            Ok(accepted) => {
+                hook_pending.insert(info.socket, accepted);
+                Decision::Accept
+            }
+            Err(reason) => Decision::Reject(reason),
+        }
+    }))?;
+    Ok(pending)
 }
 
 #[cfg(test)]

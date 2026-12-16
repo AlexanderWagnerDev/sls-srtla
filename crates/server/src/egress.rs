@@ -15,7 +15,7 @@ use crate::db::StreamDef;
 use crate::handshake::Pending;
 use crate::registry::{PlayerSession, Registry, StreamState};
 use crate::worker::WorkerHandle;
-use srt::listener::{Decision, HandshakeInfo, Listener};
+use srt::listener::{HandshakeInfo, Listener};
 use srt::{RejectReason, Socket};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -198,20 +198,10 @@ impl Egress {
             .inspect_err(|e| tracing::error!(%addr, error = %e, "egress bind failed"))?;
         // Keyed by socket, not by order: libsrt may run several hooks before an
         // accept returns, and may refuse a handshake after its hook accepted it.
-        let pending = Arc::new(Pending::default());
         let hook_gate = Arc::clone(&gate);
-        let hook_pending = Arc::clone(&pending);
-        listener
-            .set_hook(Arc::new(move |info: &HandshakeInfo| {
-                match hook_gate.authenticate(info) {
-                    Ok(accepted) => {
-                        hook_pending.insert(info.socket, accepted);
-                        Decision::Accept
-                    }
-                    Err(reason) => Decision::Reject(reason),
-                }
-            }))
-            .inspect_err(|e| tracing::error!(error = %e, "egress listen callback failed"))?;
+        let pending =
+            crate::handshake::install_hook(&mut listener, move |info| hook_gate.authenticate(info))
+                .inspect_err(|e| tracing::error!(error = %e, "egress listen callback failed"))?;
         listener
             .listen(backlog)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "egress listen failed"))?;
