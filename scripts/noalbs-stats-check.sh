@@ -32,9 +32,9 @@ PY
 )"
 
 cleanup() {
-  [ -n "${PUB_PID:-}" ] && kill "$PUB_PID" 2>/dev/null || true
-  [ -n "${SEND_PID:-}" ] && kill "$SEND_PID" 2>/dev/null || true
-  [ -n "${PID:-}" ] && kill -TERM "$PID" 2>/dev/null || true
+  [[ -n "${PUB_PID:-}" ]] && kill "$PUB_PID" 2>/dev/null || true
+  [[ -n "${SEND_PID:-}" ]] && kill "$SEND_PID" 2>/dev/null || true
+  [[ -n "${PID:-}" ]] && kill -TERM "$PID" 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -81,7 +81,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/server.log" | head -1)
-[ -n "$ADMIN" ] || { echo "no admin key in the log"; cat "$WORK/server.log"; exit 1; }
+[[ -n "$ADMIN" ]] || { echo "no admin key in the log"; cat "$WORK/server.log"; exit 1; }
 
 echo "== create a stream"
 curl -fsS -X POST "http://127.0.0.1:$PORT_API/api/v1/streams" \
@@ -92,7 +92,7 @@ PUBLISHER=live_noalbs_test
 STATS=sts_noalbs_test
 
 echo "== publish media"
-if [ -n "$SRTLA_SEND" ]; then
+if [[ -n "$SRTLA_SEND" ]]; then
   # One loopback uplink; the sender registers with the SRTLA receiver first.
   # RUST_LOG=info is what makes it log "connection established".
   printf '127.0.0.1\n' > "$WORK/uplinks.txt"
@@ -107,7 +107,7 @@ if [ -n "$SRTLA_SEND" ]; then
     if ! kill -0 "$SEND_PID" 2>/dev/null; then break; fi
     sleep 0.1
   done
-  if [ "$ESTABLISHED" -ne 1 ]; then
+  if [[ "$ESTABLISHED" -ne 1 ]]; then
     echo "the SRTLA sender never registered"; cat "$WORK/sender.log"; exit 1
   fi
   PUBLISH_URL="srt://127.0.0.1:$PORT_LOCAL?streamid=$PUBLISHER"
@@ -137,7 +137,7 @@ curl -fsS "http://127.0.0.1:$PORT_API/stats?key=$STATS&openirlstats" > "$WORK/op
 
 echo "== a wrong key is 404 (NOALBS reads that as offline)"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/stats?key=wrongkey123")
-test "$code" = "404" || { echo "expected 404, got $code"; exit 1; }
+[[ "$code" = "404" ]] || { echo "expected 404, got $code"; exit 1; }
 
 python3 - "$WORK/default.json" "$WORK/sls.json" "$WORK/openirl.json" "$EXPECT_LINKS" <<'PY'
 import json, sys

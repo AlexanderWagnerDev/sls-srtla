@@ -96,7 +96,10 @@ jobs:
     # Linux cells wait for no macOS build.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # A Moblin cell builds WebDriverAgent, Moblin and VRMKit on a macOS runner
+    # and boots a simulator; single cells have taken ~48 min. 45 cancelled them
+    # mid-run ("The operation was canceled"), which showed as a red cell.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -277,7 +280,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
           fi
-          cargo build --release --bin sls-srtla --example paced_caller
+          cargo build --locked --release --bin sls-srtla --example paced_caller
 
       # --- srtla_send ---------------------------------------------------
       - name: Build srtla_send
@@ -290,7 +293,7 @@ jobs:
           git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
           git -C "$RUNNER_TEMP/srtla_send" checkout -q FETCH_HEAD
           git -C "$RUNNER_TEMP/srtla_send" log --oneline -1
-          cargo build --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/srtla_send/Cargo.toml"
       - name: Run srtla_send against the server
         if: matrix.client == 'srtla_send'
         run: |
@@ -441,7 +444,7 @@ jobs:
           # renovate: datasource=npm depName=appium-xcuitest-driver
           XCUITEST_DRIVER_VERSION: 13.10.1
         run: |
-          npm install -g "appium@$APPIUM_VERSION"
+          npm install -g --ignore-scripts "appium@$APPIUM_VERSION"
           appium driver install "xcuitest@$XCUITEST_DRIVER_VERSION"
           # Build WebDriverAgent now, not inside the first session: on a fresh
           # runner the build outlasts Appium's 60 s launch timeout and the

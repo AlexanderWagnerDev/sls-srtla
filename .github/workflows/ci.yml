@@ -72,7 +72,7 @@ jobs:
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --release --bin sls-srtla
+      - run: cargo build --locked --release --bin sls-srtla
       - name: Run the smoke test
         run: bash scripts/smoke-test.sh target/release/sls-srtla
 
@@ -87,7 +87,7 @@ jobs:
       - run: bash scripts/docs-check.sh
       # A broken workflow is invisible until it is pushed, and a tag-pinned action
       # can move under us. Both are checked here.
-      - run: pip install pyyaml && python3 scripts/yaml-check.py
+      - run: 'pip install --only-binary=:all: pyyaml==6.0.5 && python3 scripts/yaml-check.py'
       # Which uploaded app file the interop matrix picks (plain name, highest
       # version, directory listings).
       - run: python3 scripts/stage-android-app.py --self-test
@@ -107,7 +107,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server
-        run: cargo build --release --bin sls-srtla
+        run: cargo build --locked --release --bin sls-srtla
       # Drives the real server over UDP and asserts the protocol rules, so a
       # change in registration, keepalive or ACK batching fails here and not in
       # an operator's stream.
@@ -124,7 +124,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server
-        run: cargo build --release --bin sls-srtla
+        run: cargo build --locked --release --bin sls-srtla
       # irlserver/srtla_send is MIT and is the sender IRL broadcasters ship. Testing
       # against it is what proves the protocol, not our reading of it: it found a
       # return-path bug that every self-authored test had agreed with.
@@ -136,7 +136,7 @@ jobs:
           git init -q /tmp/srtla_send
           git -C /tmp/srtla_send fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
           git -C /tmp/srtla_send checkout -q FETCH_HEAD
-          cargo build --release --manifest-path /tmp/srtla_send/Cargo.toml
+          cargo build --locked --release --manifest-path /tmp/srtla_send/Cargo.toml
       - name: Run the interop test
         run: |
           bash scripts/interop-srtla-send.sh \
@@ -167,7 +167,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server and the paced encoder
-        run: cargo build --release --bin sls-srtla --example paced_caller
+        run: cargo build --locked --release --bin sls-srtla --example paced_caller
       - name: ffmpeg publishes plain SRT (live, then over the limit)
         run: |
           for expect in live rejected; do
@@ -204,7 +204,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server
-        run: cargo build --release --bin sls-srtla
+        run: cargo build --locked --release --bin sls-srtla
       - name: Build the third-party sender
         env:
           # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
@@ -213,7 +213,7 @@ jobs:
           git init -q /tmp/srtla_send
           git -C /tmp/srtla_send fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
           git -C /tmp/srtla_send checkout -q FETCH_HEAD
-          cargo build --release --manifest-path /tmp/srtla_send/Cargo.toml
+          cargo build --locked --release --manifest-path /tmp/srtla_send/Cargo.toml
       - name: The three NOALBS shapes, plain SRT and SRTLA
         run: |
           bash scripts/noalbs-stats-check.sh target/release/sls-srtla
@@ -234,7 +234,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the server
-        run: cargo build --release --bin sls-srtla
+        run: cargo build --locked --release --bin sls-srtla
       - name: Download the NOALBS release
         env:
           # renovate: datasource=github-releases depName=AlexanderWagnerDev/noalbs-linux
@@ -245,6 +245,7 @@ jobs:
           # Public release assets do not need the rate-limited GitHub REST API.
           for asset in noalbs-linux-amd64.tar.gz noalbs-linux-amd64.tar.gz.sha256; do
             curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+              --proto '=https' --proto-redir '=https' \
               --connect-timeout 15 --max-time 120 \
               --output "$asset" \
               "https://github.com/AlexanderWagnerDev/noalbs-linux/releases/download/$NOALBS_VERSION/$asset"
@@ -263,7 +264,7 @@ jobs:
       - name: Install the OBS mock dependency
         run: |
           mkdir -p /tmp/obs-mock && cd /tmp/obs-mock
-          npm init -y >/dev/null && npm install ws
+          npm init -y >/dev/null && npm install --ignore-scripts ws@8.23.2
       - name: NOALBS really running against the server
         env:
           NODE_PATH: /tmp/obs-mock/node_modules

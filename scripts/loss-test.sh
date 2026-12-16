@@ -19,7 +19,7 @@ PROXY=$ROOT/scripts/loss_proxy.py
 OUT=${OUT:-$ROOT/target/loss-test/LOSS-TEST-RESULTS.md}
 mkdir -p "$(dirname "$OUT")"
 LEVELS=("$@")
-[ ${#LEVELS[@]} -eq 0 ] && LEVELS=(0 5 10 20)
+[[ ${#LEVELS[@]} -eq 0 ]] && LEVELS=(0 5 10 20)
 
 # Allocate every port at once, all sockets held until the ports are printed:
 # bind-close-pick repeatedly can hand out the same port twice.
@@ -79,10 +79,10 @@ EOF
   # The proxy sits in front of whatever the encoder side publishes to: the
   # SRTLA port (behind srtla_send) or the SRT ingest port directly.
   local TARGET=$SRTLA
-  [ "$TRANSPORT" = srt ] && TARGET=$ING
+  [[ "$TRANSPORT" = srt ]] && TARGET=$ING
   python3 "$PROXY" "$PROXY_PORT" 127.0.0.1 "$TARGET" 42 "$loss" 0 "${REORDER:-3}" > "$WORK/proxy.log" 2>&1 & PIDS+=($!); CHILDREN+=($!)
   sleep 0.3
-  if [ "$TRANSPORT" = srt ]; then
+  if [[ "$TRANSPORT" = srt ]]; then
     # No SRTLA sender: ffmpeg publishes plain SRT into the proxy.
     SRT_PORT=$PROXY_PORT
   else
@@ -114,7 +114,9 @@ EOF
   local SIZE
   SIZE=$(stat -c %s "$WORK/received.ts" 2>/dev/null || echo 0)
   echo "$TRANSPORT, loss ${loss}%: player received ${SIZE} bytes"
-  if [ -n "${MIN_BYTES:-}" ] && [ "$SIZE" -lt "$MIN_BYTES" ]; then
+  # 10#: [[ ]] compares arithmetically, where a leading 0 is octal; the sign
+  # is stripped first, since 10#+2000 is an arithmetic error.
+  if [[ -n "${MIN_BYTES:-}" ]] && [[ "$SIZE" -lt $((10#${MIN_BYTES#+})) ]]; then
     echo "FAIL: ${loss}% loss left only ${SIZE} bytes at the player (minimum $MIN_BYTES)"
     echo "--- sender ---"; tail -6 "$WORK/sender.log" 2>/dev/null
     echo "--- encoder ---"; tail -4 "$WORK/ff.log" 2>/dev/null

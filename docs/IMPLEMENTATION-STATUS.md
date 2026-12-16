@@ -133,7 +133,8 @@ projects.
   a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
   the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
   directory URL's listing: HTML index, JSON index or S3 ListBucket, downloaded
-  from the listed href or full S3 key; without a
+  from the listed href or full S3 key; a listed name is reduced to its file
+  name (no path escape) and only http(s) URLs are fetched, redirects included; without a
   listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 - NOALBS stats compatibility (`scripts/noalbs-stats-check.sh`, CI job
@@ -156,7 +157,8 @@ projects.
 - `.github/workflows/release.yml` builds a GitHub Release from a tag (or a
   manual run that creates it): tag, `Cargo.toml`, `Cargo.lock` and
   `CHANGELOG.md` are checked by `scripts/release-check.py` (self-test in the CI
-  `docs` job), then fmt, clippy, tests, the live smoke test and the license
+  `docs` job; a workspace member that resolves outside the repository is
+  rejected), then fmt, clippy, tests, the live smoke test and the license
   gate run on the tagged commit; the source archive, an SBOM and checksums go
   into a draft that is published only when every file is there. No binaries
   or container images are built. Not yet run end to end: no version has been

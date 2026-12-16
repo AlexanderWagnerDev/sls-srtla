@@ -44,6 +44,12 @@ def plain_names(names):
     return [n + e for n in names for e in EXTS]
 
 
+def local_name(name):
+    """The file name of a listing entry or URL tail. The listing is remote
+    input: a name like `..%2F..%2Fevil.apk` must stay a file name, never a path."""
+    return name.replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def choose(files, names, pattern):
     """Pick the package from a list of file names, or None."""
     files = [f for f in files if f.lower().endswith(EXTS)]
@@ -108,7 +114,7 @@ def listing_entries(page):
     out = {}
     for href in hrefs:
         path = urllib.parse.urlsplit(href).path
-        name = urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1])
+        name = local_name(urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1]))
         if name and name not in out:
             out[name] = href
     return out
@@ -122,8 +128,13 @@ def listing_names(page):
 # HTTP goes through curl, the client the earlier staging step used
 # successfully against the app host.
 def _curl(args, timeout):
+    # The URL is configuration, not a command: only http(s) reaches curl, so a
+    # value starting with "-" cannot become an option.
+    if urllib.parse.urlsplit(args[-1]).scheme not in ("http", "https"):
+        raise OSError(f"not an http(s) URL: {args[-1]}")
     return subprocess.run(
-        ["curl", "-fsSL", "--retry", "3", "-A", USER_AGENT, "--max-time", str(timeout), *args],
+        ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
+         "--retry", "3", "-A", USER_AGENT, "--max-time", str(timeout), *args],
         capture_output=True,
         check=False,
     )
@@ -176,8 +187,11 @@ def from_repo(repo, directory, names, pattern):
 
 
 def from_url(url, directory, names, pattern):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        print(f"stage: {url} is not an http(s) URL", file=sys.stderr)
+        return None
     os.makedirs(directory, exist_ok=True)
-    tail = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+    tail = local_name(urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]))
     if tail.lower().endswith(EXTS):
         # Both Android clients share the URL: a direct link is used only for
         # the client whose package it names.
@@ -245,6 +259,16 @@ def self_test():
     assert got == root + "apps/IRL%2BPro_3.6.0.xapk", got
     js = '[{"name":"IRLwhatever-v2-2.0.0-alpha.19.apk","type":"file"},{"name":"IRLwhatever-v2-2.0.0-alpha.21.apk","type":"file"}]'
     assert choose(listing_names(js), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever-v2-2.0.0-alpha.21.apk"
+    # A remote name stays a file name: an encoded separator must not escape
+    # the download directory. Only http(s) reaches curl.
+    assert listing_names('<a href="..%2F..%2Fevil.apk">x</a>') == ["evil.apk"]
+    assert local_name("..\\..\\evil.apk") == "evil.apk"
+    try:
+        _curl(["file:///etc/passwd"], 1)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("a non-http(s) URL reached curl")
     print("stage-android-app: self-test passed")
 
 

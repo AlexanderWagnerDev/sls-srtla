@@ -32,6 +32,7 @@ TAG_RE = re.compile(
     r"(?:-(alpha|beta|rc)\.(0|[1-9]\d*))?"
 )
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+CARGO_TOML = "Cargo.toml"
 
 
 class CheckError(Exception):
@@ -61,8 +62,16 @@ def member_names(root, cargo_toml):
     """Package names of the workspace members; each must inherit the version."""
     doc = tomllib.loads(cargo_toml)
     names = []
+    root = os.path.realpath(root)
     for member in doc.get("workspace", {}).get("members", []):
-        path = os.path.join(root, member, "Cargo.toml")
+        member_dir = os.path.realpath(os.path.join(root, member))
+        try:
+            inside = os.path.commonpath([root, member_dir]) == root
+        except ValueError:  # different drives on Windows
+            inside = False
+        if not inside:
+            raise CheckError(f"workspace member '{member}' points outside {root}")
+        path = os.path.join(member_dir, CARGO_TOML)
         with open(path, "rb") as f:
             pkg = tomllib.load(f).get("package", {})
         version = pkg.get("version")
@@ -125,7 +134,7 @@ def changelog_section(changelog, version):
 def check(root, tag):
     """Run every rule; return (version, prerelease, notes)."""
     version, prerelease = parse_tag(tag)
-    with open(os.path.join(root, "Cargo.toml"), encoding="utf-8") as f:
+    with open(os.path.join(root, CARGO_TOML), encoding="utf-8") as f:
         cargo_toml = f.read()
     cargo_version = workspace_version(cargo_toml)
     if cargo_version != version:
@@ -184,7 +193,7 @@ def self_test():
             with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
                 f.write(text)
 
-        write("Cargo.toml", '[workspace]\nmembers = ["crates/a"]\n'
+        write(CARGO_TOML, '[workspace]\nmembers = ["crates/a"]\n'
                             '[workspace.package]\nversion = "0.2.0"\n')
         write("crates/a/Cargo.toml", '[package]\nname = "a"\nversion.workspace = true\n')
         write("Cargo.lock", 'version = 4\n[[package]]\nname = "a"\nversion = "0.2.0"\n'
@@ -199,6 +208,16 @@ def self_test():
 
         write("crates/a/Cargo.toml", '[package]\nname = "a"\nversion = "0.2.0"\n')
         expect_error(check, root, "v0.2.0", contains="version.workspace = true")
+
+    # A workspace member may not point outside the repository.
+    with tempfile.TemporaryDirectory() as parent:
+        root = os.path.join(parent, "repo")
+        os.makedirs(root)
+        os.makedirs(os.path.join(parent, "outside"))
+        expect_error(
+            member_names, root, '[workspace]\nmembers = ["../outside"]\n',
+            contains="points outside",
+        )
 
     print("release-check: self-test passed")
 

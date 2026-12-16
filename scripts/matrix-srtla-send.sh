@@ -87,40 +87,40 @@ encoder_argv() {
   esac
 }
 
-if [ "${1:-}" = --self-test ]; then
+if [[ "${1:-}" = --self-test ]]; then
   fail=0
   ok() { echo "ok   $1"; }
   bad() { echo "FAIL $1"; fail=1; }
   SENDER=/stub/srtla_send LOCAL=9000 SRTLA_HOST=10.0.0.1 SRTLA=5000 UPLINKS_FILE=/tmp/ips
   SENDER_KIND=irlserver
   sender_argv
-  [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = --listen-addr ] &&
-    [ "${CMD[2]:-}" = 127.0.0.1 ] && [ "${CMD[3]:-}" = "$LOCAL" ] &&
-    [ "${CMD[4]:-}" = "$SRTLA_HOST" ] && [ "${CMD[5]:-}" = "$SRTLA" ] &&
-    [ "${CMD[6]:-}" = "$UPLINKS_FILE" ] &&
+  [[ "${CMD[0]:-}" = "$SENDER" ]] && [[ "${CMD[1]:-}" = --listen-addr ]] &&
+    [[ "${CMD[2]:-}" = 127.0.0.1 ]] && [[ "${CMD[3]:-}" = "$LOCAL" ]] &&
+    [[ "${CMD[4]:-}" = "$SRTLA_HOST" ]] && [[ "${CMD[5]:-}" = "$SRTLA" ]] &&
+    [[ "${CMD[6]:-}" = "$UPLINKS_FILE" ]] &&
     ok sender_kind_default_is_irlserver || bad sender_kind_default_is_irlserver
   SENDER_KIND=belabox
   sender_argv
-  [ "${#CMD[@]}" = 5 ] && [ "${CMD[0]:-}" = "$SENDER" ] && [ "${CMD[1]:-}" = "$LOCAL" ] &&
+  [[ "${#CMD[@]}" = 5 ]] && [[ "${CMD[0]:-}" = "$SENDER" ]] && [[ "${CMD[1]:-}" = "$LOCAL" ]] &&
     ok sender_kind_belabox_has_no_listen_addr || bad sender_kind_belabox_has_no_listen_addr
   for kind in direct ffmpeg; do
     SENDER_KIND=$kind
     sender_argv
-    [ $? -eq 0 ] && [ "${#CMD[@]}" = 0 ] &&
+    [[ $? -eq 0 ]] && [[ "${#CMD[@]}" = 0 ]] &&
       ok "sender_kind_${kind}_starts_no_srtla_sender" || bad "sender_kind_${kind}_starts_no_srtla_sender"
   done
   CALLER=/stub/paced_caller TARGET=4001 KEY=live_x BITRATE=2500 LATENCY=500 DURATION=25
   SENDER_KIND=direct
   encoder_argv
-  [ "${ENC[*]}" = "/stub/paced_caller 4001 live_x 2500 500 25" ] &&
+  [[ "${ENC[*]}" = "/stub/paced_caller 4001 live_x 2500 500 25" ]] &&
     ok encoder_direct_is_paced_caller_to_the_target || bad encoder_direct_is_paced_caller_to_the_target
   SENDER_KIND=ffmpeg
   encoder_argv
-  [ "${ENC[0]}" = ffmpeg ] && [ "${ENC[-1]}" = "srt://127.0.0.1:4001?streamid=live_x&latency=500000&pkt_size=1316" ] &&
+  [[ "${ENC[0]}" = ffmpeg ]] && [[ "${ENC[-1]}" = "srt://127.0.0.1:4001?streamid=live_x&latency=500000&pkt_size=1316" ]] &&
     ok encoder_ffmpeg_publishes_srt_with_latency_in_us || bad encoder_ffmpeg_publishes_srt_with_latency_in_us
   SENDER_KIND=unknown
   sender_argv
-  [ $? -eq 2 ] && ok sender_kind_unknown_exits_2 || bad sender_kind_unknown_exits_2
+  [[ $? -eq 2 ]] && ok sender_kind_unknown_exits_2 || bad sender_kind_unknown_exits_2
   exit "$fail"
 fi
 
@@ -131,31 +131,36 @@ ARTIFACTS=${4:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 DURATION=${DURATION_S:-25}
+# 10#: the values are compared arithmetically in [[ ]], which reads a leading
+# 0 as octal, and 10# rejects a leading +; 0 keeps meaning "disabled".
 FLAP_DOWN=${FLAP_DOWN_S:-0}
+FLAP_DOWN=$((10#${FLAP_DOWN#+}))
 FLAP_UP=${FLAP_UP_S:-$FLAP_DOWN}
+FLAP_UP=$((10#${FLAP_UP#+}))
 SAMPLE=${SAMPLE_S:-5}
 RSS_LIMIT=${MAX_RSS_GROWTH_PCT:-0}
+RSS_LIMIT=$((10#${RSS_LIMIT#+}))
 BITRATE=${PROFILE_BITRATE_KBPS:-2500}
 LATENCY=${PROFILE_LATENCY_MS:-500}
 EXPECT=${PROFILE_EXPECT:-live}
 SUDO=
-[ "$(id -u)" = 0 ] || SUDO="sudo -n"
+[[ "$(id -u)" = 0 ]] || SUDO="sudo -n"
 PIDS=()
 RULES=()
 
 unblock_all() {
   for r in "${RULES[@]:-}"; do
-    [ -n "$r" ] || continue
+    [[ -n "$r" ]] || continue
     # shellcheck disable=SC2086
     $SUDO iptables -D OUTPUT $r 2>/dev/null
   done
   RULES=()
 }
 finish() {
-  for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null; done
+  for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null; done
   unblock_all
   bash "$ROOT/scripts/interop-server.sh" stop "$WORK"
-  if [ -n "$ARTIFACTS" ]; then
+  if [[ -n "$ARTIFACTS" ]]; then
     mkdir -p "$ARTIFACTS"
     cp "$WORK"/*.log "$WORK"/*.csv "$WORK/config.toml" "$ARTIFACTS/" 2>/dev/null
   fi
@@ -168,11 +173,11 @@ case "$SENDER_KIND" in
   direct | ffmpeg) export PROFILE_TRANSPORT=srt ;;
   *) export PROFILE_TRANSPORT=srtla ;;
 esac
-if [ "$PROFILE_TRANSPORT" = srt ] && [ "$FLAP_DOWN" -gt 0 ]; then
+if [[ "$PROFILE_TRANSPORT" = srt ]] && [[ "$FLAP_DOWN" -gt 0 ]]; then
   echo "::error::link drop-outs need SRTLA uplinks; SENDER_KIND=$SENDER_KIND publishes plain SRT"
   exit 2
 fi
-if [ "$SENDER_KIND" = ffmpeg ] && ! ffmpeg -hide_banner -protocols 2>/dev/null | grep -qx ' *srt'; then
+if [[ "$SENDER_KIND" = ffmpeg ]] && ! ffmpeg -hide_banner -protocols 2>/dev/null | grep -qx ' *srt'; then
   echo "::error::this ffmpeg has no SRT protocol (built without libsrt)"
   exit 2
 fi
@@ -192,7 +197,7 @@ need_metric() {
   local v _
   for _ in 1 2 3; do
     v=$(metric "$1")
-    if [ -n "$v" ]; then
+    if [[ -n "$v" ]]; then
       echo "$v"
       return 0
     fi
@@ -214,19 +219,22 @@ LOCAL=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGR
 # Two loopback source addresses make two links. macOS only has 127.0.0.1 unless
 # an alias is added, so the second uplink is added there when possible.
 UPLINKS=(127.0.0.1)
-if [ "$(uname)" = "Darwin" ]; then
+if [[ "$(uname)" = "Darwin" ]]; then
   sudo -n ifconfig lo0 alias 127.0.0.2 up 2>/dev/null && UPLINKS+=(127.0.0.2)
 else
   UPLINKS+=(127.0.0.2)
 fi
 # Every uplink must drop out and come back at least once (MIN_FLAPS lowers
 # that for short custom runs).
+# 10#: [[ ]] compares arithmetically, where a leading 0 is octal; the sign is
+# stripped first, since 10#+2 is an arithmetic error.
 MIN_FLAPS=${MIN_FLAPS:-${#UPLINKS[@]}}
+MIN_FLAPS=$((10#${MIN_FLAPS#+}))
 printf '%s\n' "${UPLINKS[@]}" > "$WORK/uplinks.txt"
 SRTLA_HOST=127.0.0.1
 UPLINKS_FILE=$WORK/uplinks.txt
 sender_argv || { echo "::error::unknown SENDER_KIND=$SENDER_KIND (irlserver, belabox, direct, ffmpeg)"; exit 2; }
-if [ "$PROFILE_TRANSPORT" = srt ]; then
+if [[ "$PROFILE_TRANSPORT" = srt ]]; then
   # Plain SRT: the encoder publishes to the ingest port itself.
   TARGET=$INGEST
   echo "== $SENDER_KIND: plain SRT -> ingest :$INGEST"
@@ -248,8 +256,8 @@ else
   fi
 fi
 
-if [ "$FLAP_DOWN" -gt 0 ]; then
-  if [ "${#UPLINKS[@]}" -lt 2 ]; then
+if [[ "$FLAP_DOWN" -gt 0 ]]; then
+  if [[ "${#UPLINKS[@]}" -lt 2 ]]; then
     echo "::error::link drop-outs need two uplinks"
     exit 1
   fi
@@ -268,7 +276,7 @@ PIDS+=("$ENCODER")
 
 bash "$ROOT/scripts/interop-server.sh" assert "$WORK" 40
 rc=$?
-if [ "$rc" -ne 0 ] || [ "$EXPECT" != live ]; then
+if [[ "$rc" -ne 0 ]] || [[ "$EXPECT" != live ]]; then
   cat "$WORK/encoder.log"
   exit $rc
 fi
@@ -294,12 +302,12 @@ RECOVERED=0
 UNCHECKED=0
 while kill -0 "$ENCODER" 2>/dev/null; do
   now=$(date +%s)
-  if [ "$FLAP_DOWN" -gt 0 ] && [ "$now" -ge "$NEXT_FLAP" ]; then
+  if [[ "$FLAP_DOWN" -gt 0 ]] && [[ "$now" -ge "$NEXT_FLAP" ]]; then
     # A drop-out starts only when its removal and the return can still be
     # judged before the encoder ends: down, back up and 10 s to re-register.
-    if [ -z "$DOWN_IP" ] && [ $((now + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]; then
+    if [[ -z "$DOWN_IP" ]] && [[ $((now + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]]; then
       NEXT_FLAP=$ENCODER_END
-    elif [ -z "$DOWN_IP" ]; then
+    elif [[ -z "$DOWN_IP" ]]; then
       DOWN_IP=${UPLINKS[$((FLAP_I % ${#UPLINKS[@]}))]}
       FLAP_I=$((FLAP_I + 1))
       # The baseline is read before the uplink goes down: a slow read after
@@ -307,7 +315,7 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       REMOVED_BEFORE=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
       # That read can be slow: the remaining time is checked again, and the
       # drop-out is timed from when the rules are in place.
-      if [ $(($(date +%s) + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]; then
+      if [[ $(($(date +%s) + FLAP_DOWN + 10)) -gt $((ENCODER_END - 2)) ]]; then
         DOWN_IP=
         FLAP_I=$((FLAP_I - 1))
         NEXT_FLAP=$ENCODER_END
@@ -323,12 +331,12 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       fi
     else
       removed_now=$(need_metric srtla_links_removed_total) || metric_failed srtla_links_removed_total
-      if [ "$removed_now" -gt "$REMOVED_BEFORE" ]; then
+      if [[ "$removed_now" -gt "$REMOVED_BEFORE" ]]; then
         DROPPED=$((DROPPED + 1))
       else
         echo "$(date -u +%T) uplink $DOWN_IP: the server kept the silent link"
       fi
-      if [ -n "$PENDING_ADDED" ]; then
+      if [[ -n "$PENDING_ADDED" ]]; then
         echo "$(date -u +%T) the previous uplink never came back"
         PENDING_ADDED=
       fi
@@ -341,9 +349,9 @@ while kill -0 "$ENCODER" 2>/dev/null; do
       NEXT_FLAP=$((now + FLAP_UP))
     fi
   fi
-  if [ -n "$PENDING_ADDED" ]; then
+  if [[ -n "$PENDING_ADDED" ]]; then
     added_now=$(metric srtla_links_added_total)
-    if [ -n "$added_now" ] && [ "$added_now" -gt "$PENDING_ADDED" ]; then
+    if [[ -n "$added_now" ]] && [[ "$added_now" -gt "$PENDING_ADDED" ]]; then
       RECOVERED=$((RECOVERED + 1))
       echo "$(date -u +%T) uplink back after $((now - UP_AT)) s"
       PENDING_ADDED=
@@ -353,10 +361,10 @@ while kill -0 "$ENCODER" 2>/dev/null; do
   # exits; samples stop 2 s before that so the planned end is not a failure.
   # The time is read again after the request: a slow answer that arrives
   # after the cutoff is dropped, not counted against the planned end.
-  if [ "$now" -ge "$NEXT_SAMPLE" ] && [ "$now" -lt $((ENCODER_END - 2)) ] &&
-    { s=$(state) || true; } && [ "$(date +%s)" -lt $((ENCODER_END - 2)) ]; then
+  if [[ "$now" -ge "$NEXT_SAMPLE" ]] && [[ "$now" -lt $((ENCODER_END - 2)) ]] &&
+    { s=$(state) || true; } && [[ "$(date +%s)" -lt $((ENCODER_END - 2)) ]]; then
     SAMPLES=$((SAMPLES + 1))
-    if [ "$s" != live ]; then
+    if [[ "$s" != live ]]; then
       NOT_LIVE=$((NOT_LIVE + 1))
       echo "$(date -u +%T) stream state '${s:-unreachable}'"
     fi
@@ -375,13 +383,13 @@ wait "$ENCODER" 2>/dev/null
 ENCODER_RC=$?
 ENCODER_DONE=$(date +%s)
 # A link that returned in the last seconds of the run had no time to register.
-if [ -n "$PENDING_ADDED" ] && [ $((ENCODER_END - UP_AT)) -lt 10 ]; then
+if [[ -n "$PENDING_ADDED" ]] && [[ $((ENCODER_END - UP_AT)) -lt 10 ]]; then
   UNCHECKED=1
 fi
 
 echo "--- encoder ---"
 cat "$WORK/encoder.log"
-if [ -f "$WORK/sender.log" ]; then
+if [[ -f "$WORK/sender.log" ]]; then
   echo "--- srtla_send (tail) ---"
   tail -10 "$WORK/sender.log"
 fi
@@ -390,10 +398,10 @@ head -3 "$WORK/samples.csv"
 tail -2 "$WORK/samples.csv"
 
 fail=0
-if [ "$SENDER_KIND" = ffmpeg ]; then
+if [[ "$SENDER_KIND" = ffmpeg ]]; then
   # ffmpeg ends with 0 after -t; an earlier end or an error status means the
   # connection broke. -re paces it in real time, so it cannot finish early.
-  if [ "$ENCODER_RC" -ne 0 ] || [ "$ENCODER_DONE" -lt $((ENCODER_END - 3)) ]; then
+  if [[ "$ENCODER_RC" -ne 0 ]] || [[ "$ENCODER_DONE" -lt $((ENCODER_END - 3)) ]]; then
     echo "::error::ffmpeg ended before its time was up (exit $ENCODER_RC, $((ENCODER_END - ENCODER_DONE)) s early)"
     fail=1
   fi
@@ -405,14 +413,14 @@ fi
 if ! links=$(need_metric srtla_links_added_total); then
   echo "::error::cannot read srtla_links_added_total to check the whole run's path"
   fail=1
-elif [ "$PROFILE_TRANSPORT" = srt ] && [ "$links" != 0 ]; then
+elif [[ "$PROFILE_TRANSPORT" = srt ]] && [[ "$links" != 0 ]]; then
   echo "::error::a plain SRT run opened ${links} SRTLA link(s)"
   fail=1
 fi
-if [ "$SAMPLES" -lt 1 ]; then
+if [[ "$SAMPLES" -lt 1 ]]; then
   echo "::error::no health sample was taken: the run is too short to judge"
   fail=1
-elif [ "$NOT_LIVE" -gt 0 ]; then
+elif [[ "$NOT_LIVE" -gt 0 ]]; then
   echo "::error::the stream was not live in $NOT_LIVE of $SAMPLES samples"
   fail=1
 fi
@@ -420,39 +428,39 @@ if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
   echo "::error::the publisher exceeded the limit in a profile that must stay under it"
   fail=1
 fi
-if [ "$FLAP_DOWN" -gt 0 ]; then
+if [[ "$FLAP_DOWN" -gt 0 ]]; then
   added=$(metric srtla_links_added_total)
   removed=$(metric srtla_links_removed_total)
   echo "drop-outs: $FLAPS, silent link removed in $DROPPED, back in $RECOVERED (links added $added, removed $removed)"
-  if [ "$FLAPS" -lt "$MIN_FLAPS" ]; then
+  if [[ "$FLAPS" -lt "$MIN_FLAPS" ]]; then
     echo "::error::only $FLAPS drop-outs, $MIN_FLAPS required (the run was too short)"
     fail=1
-  elif [ "$DROPPED" -lt "$FLAPS" ]; then
+  elif [[ "$DROPPED" -lt "$FLAPS" ]]; then
     echo "::error::the server kept a silent link in $((FLAPS - DROPPED)) of $FLAPS drop-outs"
     fail=1
-  elif [ "$RECOVERED" -lt "$MIN_FLAPS" ] || [ "$RECOVERED" -lt $((FLAPS - UNCHECKED)) ]; then
+  elif [[ "$RECOVERED" -lt "$MIN_FLAPS" ]] || [[ "$RECOVERED" -lt $((FLAPS - UNCHECKED)) ]]; then
     echo "::error::a returned uplink was not taken back in $((FLAPS - UNCHECKED - RECOVERED)) of $FLAPS drop-outs"
     fail=1
   fi
 fi
-if [ "$RSS_LIMIT" -gt 0 ]; then
+if [[ "$RSS_LIMIT" -gt 0 ]]; then
   rows=$(($(wc -l < "$WORK/samples.csv") - 1))
   base=$(awk -F, -v n="$((rows / 10 + 1))" 'NR==n+1{print $3}' "$WORK/samples.csv")
   last=$(awk -F, 'END{print $3}' "$WORK/samples.csv")
-  if [ -z "$base" ] || [ -z "$last" ] || ! [ "$base" -gt 0 ] 2>/dev/null || ! [ "$last" -gt 0 ] 2>/dev/null; then
+  if [[ -z "$base" ]] || [[ -z "$last" ]] || ! [[ "$base" -gt 0 ]] 2>/dev/null || ! [[ "$last" -gt 0 ]] 2>/dev/null; then
     echo "::error::no usable RSS samples (warm-up '${base}', end '${last}')"
     fail=1
   else
     growth=$(( (last - base) * 100 / base ))
     echo "server RSS: ${base} kB after warm-up, ${last} kB at the end (${growth} %)"
     # Compared before rounding: 50.5 % is more than a limit of 50.
-    if [ $(( (last - base) * 100 )) -gt $(( RSS_LIMIT * base )) ]; then
+    if [[ $(( (last - base) * 100 )) -gt $(( RSS_LIMIT * base )) ]]; then
       echo "::error::server RSS grew more than ${RSS_LIMIT} % (${growth} % rounded down)"
       fail=1
     fi
   fi
 fi
-if [ "$fail" -eq 0 ]; then
+if [[ "$fail" -eq 0 ]]; then
   echo "ok: live for ${DURATION} s in $SAMPLES samples, $FLAPS drop-outs survived"
 fi
 exit $fail

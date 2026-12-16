@@ -33,7 +33,7 @@ step "release build" cargo build --release --bin sls-srtla
 step "smoke test (real binary)" bash scripts/smoke-test.sh "$CARGO_TARGET_DIR/release/sls-srtla"
 
 echo
-if [ "$fail" -ne 0 ]; then
+if [[ "$fail" -ne 0 ]]; then
   echo "$fail gate(s) failed"
   exit 1
 fi

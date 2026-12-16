@@ -36,9 +36,9 @@ PY
 )"
 
 cleanup() {
-  [ -n "${PUB_PID:-}" ] && kill "$PUB_PID" 2>/dev/null || true
-  [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null || true
-  [ -n "${PID:-}" ] && kill -TERM "$PID" 2>/dev/null || true
+  [[ -n "${PUB_PID:-}" ]] && kill "$PUB_PID" 2>/dev/null || true
+  [[ -n "${MOCK_PID:-}" ]] && kill "$MOCK_PID" 2>/dev/null || true
+  [[ -n "${PID:-}" ]] && kill -TERM "$PID" 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -83,7 +83,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/server.log" | head -1)
-[ -n "$ADMIN" ] || { echo "no admin key in the log"; cat "$WORK/server.log"; exit 1; }
+[[ -n "$ADMIN" ]] || { echo "no admin key in the log"; cat "$WORK/server.log"; exit 1; }
 
 echo "== create a stream"
 curl -fsS -X POST "http://127.0.0.1:$PORT_API/api/v1/streams" \
@@ -156,7 +156,7 @@ cat > "$WORK/config.template.json" <<'JSON'
 JSON
 
 RUNNER=()
-if [ -n "$MUSL_LIB_DIR" ]; then
+if [[ -n "$MUSL_LIB_DIR" ]]; then
   RUNNER=("$MUSL_LIB_DIR/ld-musl-x86_64.so.1" --library-path "$MUSL_LIB_DIR")
 fi
 
@@ -164,7 +164,7 @@ fail=0
 for kind in sls openirl; do
   name="SLS (slsstats)"
   url="http://127.0.0.1:$PORT_API/stats?key=$STATS&slsstats"
-  if [ "$kind" = openirl ]; then
+  if [[ "$kind" = openirl ]]; then
     name="OpenIRL (openirlstats)"
     url="http://127.0.0.1:$PORT_API/stats?key=$STATS&openirlstats"
   fi
@@ -208,7 +208,7 @@ PY
   echo "ok ($kind): NOALBS parsed the $kind stats from $name"
 done
 
-if [ "$fail" -ne 0 ]; then
+if [[ "$fail" -ne 0 ]]; then
   echo "NOALBS LIVE CHECK FAILED"
   exit 1
 fi
