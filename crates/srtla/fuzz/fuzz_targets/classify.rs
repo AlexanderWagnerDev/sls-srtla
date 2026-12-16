@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 #![no_main]
 //! Drives the classifier **and** the receiver state machine with arbitrary bytes.
 //!

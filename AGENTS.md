@@ -33,7 +33,7 @@ in `docs/IMPLEMENTATION-STATUS.md` before proposing new functionality.
 5. SPDX header on every new file:
    ```rust
    // SPDX-License-Identifier: MIT
-   // SPDX-FileCopyrightText: 2026 Alexander Wagner
+   // SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
    ```
 6. Test what you build. A new branch, loop or parser needs a test whose name
    states the rule (`reg_07_reg2_with_known_id_adds_link_and_answers_reg3`).

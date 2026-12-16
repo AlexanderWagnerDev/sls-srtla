@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 #
 # Documentation claims that can be checked mechanically.
 #

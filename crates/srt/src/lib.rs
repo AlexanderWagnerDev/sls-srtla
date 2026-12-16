@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Library lifetime, version checks, and log bridging to `tracing`.
 //!
 //! libsrt keeps process-global state. It is initialised exactly once and the

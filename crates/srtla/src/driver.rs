@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 
 //! The I/O layer: one public UDP socket, one upstream UDP socket per group.
 //!

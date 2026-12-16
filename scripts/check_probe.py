@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 """Assert the protocol rules against probe.py's transcript.
 
 `probe.py` records what a receiver answered; this turns the recording into a

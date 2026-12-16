@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Authentication: publisher and player keys, API keys, stats keys, brute force.
 //!
 //! Everything in the media path answers from an `ArcSwap` snapshot with no DB I/O

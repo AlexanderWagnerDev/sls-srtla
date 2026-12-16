@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 #
 # Real interop: irlserver/srtla_send -> sls-srtla -> SRT player.
 #
@@ -162,7 +162,7 @@ echo "ok: registration established before the encoder starts"
 mkdir -p crates/server/examples
 cat > crates/server/examples/interop_caller.rs <<'RSEOF'
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Throwaway encoder used by `scripts/interop-srtla-send.sh`.
 //!
 //! Connects to an SRT listener, waits for CONNECTED, then sends a fixed number of

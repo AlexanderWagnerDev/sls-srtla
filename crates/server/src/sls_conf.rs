@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Import an `sls.conf` into this server's TOML configuration.
 //!
 //! SLS Configuration is a brace-delimited directive language, not TOML. Only the

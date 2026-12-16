@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Secrets: API key generation, hashing and passphrase encryption.
 //!
 //! Keys never leave the process in clear text except at the moment they are

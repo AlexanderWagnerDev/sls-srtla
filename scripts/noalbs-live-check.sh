@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 #
 # NOALBS live check: run the real NOALBS binary against a real server.
 #

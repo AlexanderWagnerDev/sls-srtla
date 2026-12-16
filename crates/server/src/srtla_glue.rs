@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! The bridge between an SRTLA group and the internal SRT listener.
 //!
 //! Every SRTLA group forwards to the internal SRT listener over its own connected

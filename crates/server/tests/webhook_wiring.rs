@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Webhook events actually leave the process.
 //!
 //! The unit tests prove the signing and the queue. This test proves the wiring: a

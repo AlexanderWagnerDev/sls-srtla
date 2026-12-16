@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-<!-- SPDX-FileCopyrightText: 2026 Alexander Wagner -->
+<!-- SPDX-FileCopyrightText: 2026 AlexanderWagnerDev -->
 # Native NOALBS integration plan
 
 Status: **planned, not implemented or end-to-end verified** (D-4).

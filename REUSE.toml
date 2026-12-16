@@ -29,7 +29,7 @@ path = [
   "crates/srtla/**",
 ]
 precedence = "aggregate"
-SPDX-FileCopyrightText = "2026 Alexander Wagner"
+SPDX-FileCopyrightText = "2026 AlexanderWagnerDev"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]

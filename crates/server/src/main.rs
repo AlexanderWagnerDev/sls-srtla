@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! The binary: argument parsing, startup sequence and signal handling.
 //!
 //! Startup order matters and is the same in every mode:

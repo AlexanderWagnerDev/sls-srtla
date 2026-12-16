@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! End-to-end SRTLA: a real SRTLA sender registers two links over UDP, sends SRT
 //! payloads, receives SRTLA ACKs and keepalive echoes, and a real SRT player pulls
 //! the merged stream from the egress port.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 """Find the newest package of an Android app and copy it into the workspace.
 
 The IRL apps are closed third-party binaries, so they are not in this

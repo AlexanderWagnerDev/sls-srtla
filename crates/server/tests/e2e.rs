@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! End-to-end: a real publisher on the ingest port, a real player on the egress
 //! port, and the media path in between.
 //!

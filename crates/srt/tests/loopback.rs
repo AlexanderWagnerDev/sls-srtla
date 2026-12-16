@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! Loopback tests against the real libsrt: these are the only tests that prove
 //! the FFI layer works, because nothing here is mocked.
 

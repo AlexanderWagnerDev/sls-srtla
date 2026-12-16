@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 Alexander Wagner
+// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 //! HTTP API: `/api/v1`, the `/stats` route, health and metrics.
 //!
 //! Two shapes live here on purpose (`DATABASE-AUTH-API.md` §3):

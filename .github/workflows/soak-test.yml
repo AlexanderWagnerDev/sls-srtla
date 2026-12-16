@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 Alexander Wagner
+# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
 #
 # Soak test: hours of streaming into the server, started by hand only. Each
 # scenario runs as its own matrix cell, once over SRTLA (srtla_send with two
