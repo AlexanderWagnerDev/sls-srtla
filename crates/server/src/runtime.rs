@@ -177,8 +177,32 @@ impl Server {
             .local_addr()
             .map_err(|e| StartError::Srt(format!("ingest local address: {e}")))?;
 
+        // Player listener.
+        let player_gate = Arc::new(PlayerGate::new(
+            Arc::clone(&auth),
+            Arc::clone(&registry),
+            config.egress.max_players_total,
+            config.egress.latency_ms,
+            config.egress.min_latency_ms,
+            config.egress.max_latency_ms,
+            config.egress.max_players_per_stream,
+        ));
+        let egress = Egress::bind(
+            config.egress.listen,
+            &config.ingest_options(),
+            config.egress.backlog,
+            player_gate,
+        )
+        .map_err(|e| StartError::Srt(e.to_string()))?;
+        let egress = Arc::new(egress);
+        let egress_addr = egress
+            .local_addr()
+            .map_err(|e| StartError::Srt(format!("egress local address: {e}")))?;
+
         // Internal listener for SRTLA groups. Loopback only, and every peer must be
         // a known group port: a local process cannot impersonate a publisher.
+        // Bound after the public listeners: on an ephemeral port it could
+        // otherwise take the port configured for one of them.
         let internal = if config.srtla.enabled {
             let port = if config.srtla.internal_port == 0 {
                 0
@@ -216,28 +240,6 @@ impl Server {
         } else {
             None
         };
-
-        // Player listener.
-        let player_gate = Arc::new(PlayerGate::new(
-            Arc::clone(&auth),
-            Arc::clone(&registry),
-            config.egress.max_players_total,
-            config.egress.latency_ms,
-            config.egress.min_latency_ms,
-            config.egress.max_latency_ms,
-            config.egress.max_players_per_stream,
-        ));
-        let egress = Egress::bind(
-            config.egress.listen,
-            &config.ingest_options(),
-            config.egress.backlog,
-            player_gate,
-        )
-        .map_err(|e| StartError::Srt(e.to_string()))?;
-        let egress = Arc::new(egress);
-        let egress_addr = egress
-            .local_addr()
-            .map_err(|e| StartError::Srt(format!("egress local address: {e}")))?;
 
         tracing::info!(
             ingest = %ingest_addr,
