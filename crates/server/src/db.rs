@@ -1197,6 +1197,11 @@ impl Store {
         passphrase: Option<Option<&str>>,
         secrets: Option<&SecretBox>,
     ) -> Result<(), DbError> {
+        // Validate before anything is written: a refused passphrase must not
+        // leave the other fields of the same request applied.
+        let passphrase = passphrase
+            .map(|v| seal_passphrase(v, secrets))
+            .transpose()?;
         let conn = self.conn.lock();
         let mut changed = 0;
         if let Some(v) = name {
@@ -1226,8 +1231,7 @@ impl Store {
                 params![v, id],
             )?;
         }
-        if let Some(v) = passphrase {
-            let enc = seal_passphrase(v, secrets)?;
+        if let Some(enc) = passphrase {
             changed += conn.execute("UPDATE streams SET passphrase_enc = ?1, updated_at = datetime('now') WHERE id = ?2", params![enc, id])?;
         }
         if changed == 0 {

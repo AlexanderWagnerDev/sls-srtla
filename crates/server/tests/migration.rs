@@ -512,6 +512,44 @@ fn a_stream_passphrase_outside_libsrts_length_is_refused() {
 }
 
 #[test]
+fn a_refused_passphrase_leaves_the_rest_of_the_update_unapplied() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("atomic.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let secrets = server::secret::SecretBox::from_bytes(&[3u8; 32]);
+    let (id, _) = store
+        .create_stream(
+            "live_atomic",
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            Some(&secrets),
+        )
+        .unwrap();
+    let refused = store.update_stream(
+        id,
+        None,
+        None,
+        None,
+        None,
+        Some(2),
+        Some(Some("short")),
+        Some(&secrets),
+    );
+    assert!(refused.is_err());
+    let conn = Connection::open(&path).unwrap();
+    let takeover: i32 = conn
+        .query_row("SELECT takeover FROM streams WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(takeover, 1, "the takeover change must not be committed");
+}
+
+#[test]
 fn access_logs_are_written_and_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log.db");

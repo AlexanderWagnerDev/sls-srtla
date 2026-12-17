@@ -143,6 +143,15 @@ const UNIQUE_BACKWARD: usize = DUPLICATE_WINDOW_BITS / 2;
 /// and the new session starts at a random sequence number.
 const UNIQUE_REANCHOR: i64 = DUPLICATE_WINDOW_BITS as i64;
 
+/// Packets after an SRT HANDSHAKE during which a window may re-anchor.
+///
+/// Distance alone does not prove a new session: SRT may retransmit a packet
+/// that lies further back than [`UNIQUE_REANCHOR`]. So a window re-anchors
+/// only shortly after a handshake passed through its group, when the next
+/// packets are expected to start a new sequence space. The span also covers
+/// stragglers of the old session still in flight on slower links.
+const REANCHOR_ARMED: u16 = 1024;
+
 /// The SRT sequence space is 31 bits wide.
 const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
 
@@ -198,6 +207,9 @@ struct SequenceWindow {
     highest: u32,
     words: [u64; DUPLICATE_WINDOW_WORDS],
     initialized: bool,
+    /// Observations left in which a far-behind number re-anchors the window;
+    /// set by [`Self::arm`] when an SRT handshake passes.
+    armed: u16,
 }
 
 impl SequenceWindow {
@@ -207,7 +219,23 @@ impl SequenceWindow {
             highest: 0,
             words: [0; DUPLICATE_WINDOW_WORDS],
             initialized: false,
+            armed: 0,
         }
+    }
+
+    /// An SRT handshake passed: a new session may start a new sequence space.
+    fn arm(&mut self) {
+        self.armed = REANCHOR_ARMED;
+    }
+
+    /// Whether `sequence` starts a new sequence space: far behind the highest
+    /// number, shortly after a handshake. Uses up one armed observation.
+    fn starts_new_space(&mut self, sequence: u32) -> bool {
+        if self.armed == 0 {
+            return false;
+        }
+        self.armed -= 1;
+        sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR
     }
 
     /// Record one sequence number and classify it.
@@ -223,9 +251,9 @@ impl SequenceWindow {
             self.set_bit(0);
             return Arrival::New;
         }
-        // Far behind the highest number it is a new SRT session on a retained
-        // link, not a reorder: start over there, as the unique window does.
-        if sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR {
+        // A new SRT session on a retained link, not a reorder: start over
+        // there, as the unique window does.
+        if self.starts_new_space(sequence) {
             self.anchor(sequence);
             return Arrival::New;
         }
@@ -254,20 +282,22 @@ impl SequenceWindow {
     /// Returns `true` only for the first arrival of a number inside the
     /// window, whether it was in order or late. A number that already left the
     /// window is unknown - unless it lies a whole window behind the highest
-    /// number: then it belongs to a new SRT sequence space on a retained
-    /// group, and the window re-anchors on it instead of staying useless.
+    /// number shortly after an SRT handshake: then it belongs to a new SRT
+    /// sequence space on a retained group, and the window re-anchors on it
+    /// instead of staying useless.
     fn observe_unique(&mut self, sequence: u32) -> bool {
         let sequence = sequence & SRT_SEQUENCE_MASK;
         if !self.initialized {
             self.anchor(sequence);
             return true;
         }
+        let new_space = self.starts_new_space(sequence);
         if sequence_distance(sequence, self.highest) > 0 {
             self.highest = sequence;
         }
         let distance = sequence_distance(sequence, self.base);
         if distance < 0 {
-            if sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR {
+            if new_space {
                 self.anchor(sequence);
                 return true;
             }
@@ -285,6 +315,7 @@ impl SequenceWindow {
         self.base = sequence.wrapping_sub(UNIQUE_BACKWARD as u32) & SRT_SEQUENCE_MASK;
         self.highest = sequence;
         self.words = [0; DUPLICATE_WINDOW_WORDS];
+        self.armed = 0;
         self.set_bit(UNIQUE_BACKWARD);
     }
 
@@ -1230,6 +1261,14 @@ impl Receiver {
         if !group.links.contains_key(&from) {
             return;
         }
+        if !is_data && packet::is_srt_handshake(bytes) {
+            // The caller (re)starts its SRT session; the group and its links
+            // stay, so their windows may meet a new sequence space next.
+            group.unique_window.arm();
+            for link in group.links.values_mut() {
+                link.sequence_window.arm();
+            }
+        }
         // Cross-link deduplication comes before the link is borrowed: the
         // first link to deliver a sequence number owns its bytes.
         let unique = is_data && group.unique_window.observe_unique(srt_sequence(bytes));
@@ -1898,6 +1937,7 @@ mod tests {
         assert!(!window.observe_unique(1_000_000));
         // A reconnected SRT caller starts at a random sequence number, far
         // behind the retained window of the SRTLA group.
+        window.arm();
         assert!(window.observe_unique(5_000), "a new session is credited");
         assert!(!window.observe_unique(5_000), "duplicates still rejected");
         assert!(window.observe_unique(5_001));
@@ -1911,6 +1951,7 @@ mod tests {
         for sequence in 1_000_000..1_000_010 {
             assert_eq!(window.observe(sequence), Arrival::New);
         }
+        window.arm();
         assert_eq!(window.observe(5_000), Arrival::New, "a new session");
         assert_eq!(window.observe(5_001), Arrival::New);
         assert_eq!(window.observe(5_001), Arrival::Duplicate);
@@ -1922,6 +1963,41 @@ mod tests {
         // A reorder within the window is still one.
         assert_eq!(window.observe(5_003), Arrival::New);
         assert_eq!(window.observe(5_002), Arrival::Reordered);
+    }
+
+    #[test]
+    fn an_old_retransmission_does_not_reset_the_windows() {
+        // SRT may retransmit further back than the re-anchor distance; without
+        // a handshake that is a late packet of the same session.
+        let mut link = SequenceWindow::new();
+        let mut unique = SequenceWindow::new();
+        for sequence in 100_000..=104_000 {
+            link.observe(sequence);
+            unique.observe_unique(sequence);
+        }
+        assert_eq!(link.observe(101_500), Arrival::Reordered);
+        assert_eq!(link.observe(104_000), Arrival::Duplicate);
+        assert!(!unique.observe_unique(101_500));
+        assert!(!unique.observe_unique(104_000), "still a duplicate");
+    }
+
+    #[test]
+    fn a_handshake_arms_every_window_of_its_group() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let group = one_link(&mut receiver, from, now);
+        for sequence in 1_000_000..1_000_010 {
+            handle(&mut receiver, from, &data_packet(sequence), now);
+        }
+        let mut handshake = vec![0u8; packet::SRT_HEADER_LEN + 48];
+        handshake[0] = 0x80;
+        handle(&mut receiver, from, &handshake, now);
+        handle(&mut receiver, from, &data_packet(5_000), now);
+        handle(&mut receiver, from, &data_packet(5_001), now);
+        let group = &receiver.groups[&group];
+        let link = &group.links[&from];
+        assert_eq!(link.reordered, 0, "the new session is not a reorder");
+        assert_eq!(link.duplicates, 0);
     }
 
     #[test]

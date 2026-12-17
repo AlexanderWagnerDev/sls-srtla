@@ -246,7 +246,13 @@ First working implementation. Pre-release: see
   most 5 s.
 - `srtla`: after an SRT reconnect on a retained group, a link's sequence
   window did not move to the new SRT session, so every packet could count as
-  reordered and demote the link. It re-anchors like the group's unique window.
+  reordered and demote the link. Both windows now re-anchor on a far-behind
+  number only shortly after an SRT handshake passed through the group, so an
+  old retransmission no longer resets the group's unique window either.
+- Webhooks: shutdown waits at most 5 s also when an endpoint stalls; a
+  request in flight is cut off at the drain deadline.
+- API: a stream update with a refused passphrase no longer applies the
+  other fields of the same request.
 - `srtla`: the public socket is read in batches of 256 datagrams, so a flood
   cannot starve the timers and the return path.
 - Docs: what happens at `max_groups`, the ACK reserved field and the
