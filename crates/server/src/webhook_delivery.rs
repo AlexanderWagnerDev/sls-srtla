@@ -176,17 +176,10 @@ fn run(
     let mut drain_until: Option<Instant> = None;
     loop {
         let now = Instant::now();
-        if stop.load(Ordering::Relaxed) {
-            let until = *drain_until.get_or_insert(now + SHUTDOWN_DRAIN);
-            if pending.is_empty() && rx.is_empty() {
-                break;
-            }
-            if now >= until {
-                let left = pending.len() + rx.len();
-                counters.dropped.fetch_add(left as u64, Ordering::Relaxed);
-                tracing::warn!(left, "webhooks not delivered before shutdown");
-                break;
-            }
+        if stop.load(Ordering::Relaxed)
+            && drained(&mut drain_until, now, pending.len() + rx.len(), &counters)
+        {
+            break;
         }
         let mut due: Vec<Delivery> = Vec::new();
         pending.retain(|(at, d)| {
@@ -236,6 +229,26 @@ fn run(
             counters.dropped.fetch_add(excess as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether a stopping worker is done: nothing is left, or the drain time is
+/// up, in which case what is left is counted as dropped.
+fn drained(
+    drain_until: &mut Option<Instant>,
+    now: Instant,
+    left: usize,
+    counters: &WebhookCounters,
+) -> bool {
+    let until = *drain_until.get_or_insert(now + SHUTDOWN_DRAIN);
+    if left == 0 {
+        return true;
+    }
+    if now < until {
+        return false;
+    }
+    counters.dropped.fetch_add(left as u64, Ordering::Relaxed);
+    tracing::warn!(left, "webhooks not delivered before shutdown");
+    true
 }
 
 async fn send_once(
