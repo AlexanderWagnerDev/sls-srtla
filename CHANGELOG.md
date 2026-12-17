@@ -30,7 +30,7 @@ First working implementation. Pre-release: see
   contains the key stops the start.
 - A stream's own passphrase is now enforced (see Changed); a stream
   passphrase outside 10..79 bytes is refused by the API. A stream that
-  already stores a shorter one refuses every publisher until it gets a new
+  already stores one outside that range refuses every publisher until it gets a new
   passphrase, or `""` / `null`, through `PATCH /api/v1/streams/{id}`; the API
   never returns the stored value, so set it again rather than look it up.
 
