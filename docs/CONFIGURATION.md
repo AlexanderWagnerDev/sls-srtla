@@ -127,7 +127,7 @@ It is never a partial start.
 |---|---|---|
 | `listen` | `"0.0.0.0:4001"` | Publisher listener. 4001 matches an SLS deployment. |
 | `backlog` | `128` | Listen backlog. |
-| `latency_ms` | `2000` | Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks. It is the floor of the negotiation: a sender asking for more gets more. |
+| `latency_ms` | `120` | Minimum negotiated receiver latency. A sender requesting a higher peer latency gets more; 2000 ms or more is a common starting point for mobile uplinks. |
 | `max_latency_ms` | `0` | Upper bound for the negotiated receiver latency. A publisher above it is closed right after accept, with a warning. `0` disables the check. Mirrors SLS's `latency_max`. |
 | `peer_latency_ms` | `200` | Peer latency offered to senders. |
 | `loss_max_ttl` | `30` | `SRTO_LOSSMAXTTL`: reordered packets tolerated before a NAK. BELABOX calls 10..50 a reasonable start. Lower values bias traffic to the fastest link. |
@@ -268,7 +268,7 @@ that would invalidate them all.
 | `shutdown_grace` | `"10s"` | Time between SIGTERM and closing SRT sockets. Keep below the service manager's stop timeout. Maximum 120 s. |
 | `worker_threads` | `0` | SRT worker threads. `0` means one per CPU, capped at 16. Maximum 64. |
 | `control_threads` | `2` | Tokio worker threads for HTTP, DB and webhooks. |
-| `publisher_exit_delay` | `"10s"` | How long players stay connected after their publisher leaves, so a reconnect is seamless. |
+| `publisher_exit_delay` | `"60s"` | How long players stay connected after their publisher leaves, so a reconnect is seamless. |
 | `idle_streams_timeout` | `"60s"` | Streams without a publisher or player are forgotten after this long. |
 | `webhook_queue` | `10000` | Webhook queue capacity. |
 

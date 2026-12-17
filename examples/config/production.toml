@@ -8,8 +8,9 @@
 # SRT publisher listener. 4001 matches an SLS deployment.
 listen = "0.0.0.0:4001"
 backlog = 128
-# Negotiated receiver latency. 2000 ms is the SLS/BELABOX norm for mobile uplinks.
-latency_ms = 2000
+# Minimum negotiated receiver latency. Mobile senders should request a higher
+# peer latency (typically 2000 ms or more) to tolerate unstable links.
+latency_ms = 120
 peer_latency_ms = 200
 # SRTO_LOSSMAXTTL: reordered packets tolerated before SRT sends a NAK.
 # BELABOX calls 10..50 a reasonable start; lower values bias traffic to the
@@ -83,7 +84,7 @@ shutdown_grace = "10s"
 # 0 means one worker per CPU, capped at 16.
 worker_threads = 0
 control_threads = 2
-publisher_exit_delay = "10s"
+publisher_exit_delay = "60s"
 idle_streams_timeout = "60s"
 webhook_queue = 10000
 

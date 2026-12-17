@@ -76,7 +76,7 @@ SRTLA group counts.
  "draining":false,
  "limits":{"max_streams":256,"max_players_per_stream":16,
            "max_players_total":1024,"max_bitrate_kbps":0},
- "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":2000},
+ "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":120},
  "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"}}
 ```
 

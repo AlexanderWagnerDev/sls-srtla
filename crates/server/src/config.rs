@@ -132,7 +132,7 @@ impl Default for IngestConfig {
         Self {
             listen: "0.0.0.0:4001".parse().expect("static address"),
             backlog: 128,
-            latency_ms: 2000,
+            latency_ms: 120,
             max_latency_ms: 0,
             peer_latency_ms: 200,
             loss_max_ttl: 30,
@@ -370,7 +370,7 @@ impl Default for ServerConfig {
             shutdown_grace: Duration::from_secs(10),
             worker_threads: 0,
             control_threads: 2,
-            publisher_exit_delay: Duration::from_secs(10),
+            publisher_exit_delay: Duration::from_secs(60),
             idle_streams_timeout: Duration::from_secs(60),
             webhook_queue: 10_000,
         }
@@ -588,6 +588,15 @@ mod tests {
         Config::default()
             .validate()
             .expect("defaults must be usable");
+    }
+
+    #[test]
+    fn irl_timing_defaults_are_consistent() {
+        for cfg in [Config::default(), toml::from_str::<Config>("").unwrap()] {
+            assert_eq!(cfg.ingest.latency_ms, 120);
+            assert_eq!(cfg.server.publisher_exit_delay, Duration::from_secs(60));
+            assert_eq!(cfg.server.idle_streams_timeout, Duration::from_secs(60));
+        }
     }
 
     #[test]
