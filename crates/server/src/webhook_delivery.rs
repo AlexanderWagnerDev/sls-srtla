@@ -233,32 +233,14 @@ fn run(
             }
         }
 
-        for mut delivery in due {
+        for delivery in due {
             if drain.expired() {
                 // Left for `drained` to count; no request starts after the deadline.
                 pending.push((now, delivery));
                 continue;
             }
-            match rt.block_on(send_within(&client, &delivery, timeout, &drain)) {
-                Ok(()) => {
-                    counters.delivered.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    delivery.attempts += 1;
-                    if delivery.attempts >= Delivery::MAX_ATTEMPTS {
-                        counters.failed.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            url = %delivery.url,
-                            attempts = delivery.attempts,
-                            error = %e,
-                            "webhook delivery gave up"
-                        );
-                    } else {
-                        let at = Instant::now() + delivery.backoff();
-                        pending.push((at, delivery));
-                    }
-                }
-            }
+            let result = rt.block_on(send_within(&client, &delivery, timeout, &drain));
+            settle(result, delivery, &drain, &mut pending, &counters);
         }
         // Bound the pending set: an endpoint that never recovers must not grow it.
         if pending.len() > 10_000 {
@@ -266,6 +248,42 @@ fn run(
             pending.drain(..excess);
             counters.dropped.fetch_add(excess as u64, Ordering::Relaxed);
         }
+    }
+}
+
+/// Account the outcome of one attempt. A failure that the drain deadline cut
+/// short is not an attempt: the delivery stays pending, and `drained` counts
+/// it as dropped rather than failed.
+fn settle(
+    result: Result<(), String>,
+    mut delivery: Delivery,
+    drain: &Drain,
+    pending: &mut Vec<(Instant, Delivery)>,
+    counters: &WebhookCounters,
+) {
+    let error = match result {
+        Ok(()) => {
+            counters.delivered.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Err(e) => e,
+    };
+    if drain.expired() {
+        pending.push((Instant::now(), delivery));
+        return;
+    }
+    delivery.attempts += 1;
+    if delivery.attempts >= Delivery::MAX_ATTEMPTS {
+        counters.failed.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            url = %delivery.url,
+            attempts = delivery.attempts,
+            error = %error,
+            "webhook delivery gave up"
+        );
+    } else {
+        let at = Instant::now() + delivery.backoff();
+        pending.push((at, delivery));
     }
 }
 
@@ -465,6 +483,35 @@ mod tests {
         );
         assert!(server.join().unwrap().contains("server.shutdown"));
         drop(other_owner);
+    }
+
+    #[test]
+    fn a_last_attempt_cut_short_by_the_drain_counts_as_dropped_not_failed() {
+        let counters = WebhookCounters::default();
+        let drain = Drain {
+            stop: Arc::new(AtomicBool::new(true)),
+            until: Cell::new(Some(Instant::now())),
+        };
+        let event = Event::new(webhooks::EventKind::ServerShutdown, None, None);
+        let delivery = Delivery {
+            body: Vec::new(),
+            event,
+            url: "http://127.0.0.1:1/hook".into(),
+            secret: None,
+            attempts: Delivery::MAX_ATTEMPTS - 1,
+        };
+        let mut pending = Vec::new();
+        settle(
+            Err("shutdown drain time is up".into()),
+            delivery,
+            &drain,
+            &mut pending,
+            &counters,
+        );
+        assert_eq!(counters.snapshot().2, 0, "not failed");
+        assert_eq!(pending.len(), 1);
+        assert!(drained(&drain, Instant::now(), pending.len(), &counters));
+        assert_eq!(counters.snapshot().3, 1, "dropped");
     }
 
     #[test]
