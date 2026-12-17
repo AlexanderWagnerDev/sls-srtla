@@ -1,21 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended",
-    "helpers:pinGitHubActionDigests"
+    "github>OpenRTMP/.github:renovate-preset"
   ],
-  "ignorePresets": [
-    "group:monorepos",
-    "group:recommended"
-  ],
-  "dependencyDashboard": {
-    "enabled": true
-  },
-  "dependencyDashboardApproval": false,
-  "vulnerabilityAlerts": {
-    "enabled": true
-  },
-  "osvVulnerabilityAlerts": true,
   "baseBranchPatterns": [
     "$default",
     "/^release\\//",
@@ -23,12 +10,6 @@
     "/^stable\\//",
     "/^feature\\//"
   ],
-  "minimumReleaseAge": null,
-  "prCreation": "immediate",
-  "prHourlyLimit": 0,
-  "lockFileMaintenance": {
-    "enabled": true
-  },
   "git-submodules": {
     "enabled": true
   },
@@ -83,7 +64,7 @@
   ],
   "customManagers": [
     {
-      "description": "Git commits pinned in workflows (Moblin, srtla_send): # renovate: datasource=git-refs depName=\u2026 packageName=<repo URL> branch=<branch> above a key holding the 40-hex commit",
+      "description": "Git commits pinned in workflows (Moblin, srtla_send): # renovate: datasource=git-refs depName=… packageName=<repo URL> branch=<branch> above a key holding the 40-hex commit",
       "customType": "regex",
       "managerFilePatterns": [
         "/^\\.github/workflows/.+\\.ya?ml$/"
@@ -93,7 +74,7 @@
       ]
     },
     {
-      "description": "npm tools installed in workflows (Appium): # renovate: datasource=npm depName=\u2026 above a key holding the version",
+      "description": "npm tools installed in workflows (Appium): # renovate: datasource=npm depName=… above a key holding the version",
       "customType": "regex",
       "managerFilePatterns": [
         "/^\\.github/workflows/.+\\.ya?ml$/"
