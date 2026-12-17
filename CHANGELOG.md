@@ -172,6 +172,13 @@ First working implementation. Pre-release: see
 
 ### Fixed
 
+- `api`: `POST /api/v1/streams` with the publisher key of a deleted stream
+  answered 409, because `DELETE` only deactivates the row and the key stays
+  UNIQUE. The inactive row is now reused: it is activated again, name,
+  description, limits, passphrase and stats key are replaced, and the given
+  player keys (with their stats keys) are recreated. The response is the same
+  as for a new stream. An active publisher key still answers 409.
+
 - CI: the NOALBS checks (`noalbs-stats`, `noalbs-live`) read the SLS body under
   the publisher name `live`. After the switch to `live` they still used the
   stream's publisher key, so the stats check failed and NOALBS read the stream

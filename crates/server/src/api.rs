@@ -1844,6 +1844,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deleted_streams_publisher_player_and_stats_keys_can_be_created_again() {
+        let (app, _, admin, _dir) = app();
+        let create = r#"{"publisher_key":"live_again","stats_key":"sts_again123","player_keys":[{"player_key":"play_again","stats_key":"sts_player123"}]}"#;
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", create).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        let uri = format!("/api/v1/streams/{id}");
+        let (status, body) = send_json(&app, &admin, "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", create).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "a deleted stream's keys must be usable again: {body}"
+        );
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            created["id"].as_i64(),
+            Some(id),
+            "the inactive row is reused: {body}"
+        );
+        assert_eq!(created["publisher_key"], "live_again", "{body}");
+        assert_eq!(created["stats_key"], "sts_again123", "{body}");
+        assert_eq!(created["player_keys"], serde_json::json!(["play_again"]));
+        assert_eq!(created["player_stats_keys"]["play_again"], "sts_player123");
+    }
+
+    #[tokio::test]
     async fn stats_without_a_key_is_404_not_401() {
         let (app, _, _, _dir) = app();
         let (status, _) = call(&app, with_conn(Request::builder().uri("/stats"))).await;

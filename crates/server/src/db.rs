@@ -839,9 +839,11 @@ impl Store {
     /// by the operator (see [`secret::supplied_stats_key`]).
     ///
     /// # Errors
-    /// Fails for a duplicate publisher key, a stats key another active stream
-    /// already uses, a player key another stream owns, or a database error.
-    /// Nothing is written when it fails.
+    /// Fails for a publisher key that an active stream already uses, a stats
+    /// key another active stream already uses, a player key another stream
+    /// owns, or a database error. Nothing is written when it fails. An
+    /// inactive stream with the same publisher key is reactivated and
+    /// overwritten instead of failing.
     #[allow(clippy::too_many_arguments)]
     pub fn create_stream_with_stats_key(
         &self,
@@ -864,24 +866,61 @@ impl Store {
         // rolls the stream back instead of leaving it behind without players.
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A deleted stream keeps its publisher key (UNIQUE even when inactive),
+        // so a POST with the same key reuses that row instead of a 409. Its old
+        // players go first: they would otherwise block their own stats keys.
+        let inactive: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM streams WHERE publisher_key = ?1 AND active = 0",
+                params![publisher_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = inactive {
+            tx.execute("DELETE FROM player_keys WHERE stream_id = ?1", params![id])?;
+        }
         ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
-        tx.execute(
-            "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
-             passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
-            params![
-                publisher_key,
-                name,
-                description,
-                stats.hash_hex,
-                stats.hint,
-                passphrase_enc,
-                max_bitrate_kbps.map(i64::from),
-                max_players.map(|v| v as i64),
-                takeover
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
+        let id = match inactive {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE streams SET name = ?1, description = ?2, stats_key_hash = ?3, \
+                     stats_key_hint = ?4, passphrase_enc = ?5, max_bitrate_kbps = ?6, \
+                     max_players = ?7, takeover = ?8, active = 1, updated_at = datetime('now') \
+                     WHERE id = ?9",
+                    params![
+                        name,
+                        description,
+                        stats.hash_hex,
+                        stats.hint,
+                        passphrase_enc,
+                        max_bitrate_kbps.map(i64::from),
+                        max_players.map(|v| v as i64),
+                        takeover,
+                        id
+                    ],
+                )?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
+                     passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+                    params![
+                        publisher_key,
+                        name,
+                        description,
+                        stats.hash_hex,
+                        stats.hint,
+                        passphrase_enc,
+                        max_bitrate_kbps.map(i64::from),
+                        max_players.map(|v| v as i64),
+                        takeover
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
         for player in player_keys {
             if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
