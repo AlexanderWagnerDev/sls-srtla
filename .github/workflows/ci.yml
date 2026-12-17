@@ -10,6 +10,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A newer run of this workflow on the same ref supersedes the running one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

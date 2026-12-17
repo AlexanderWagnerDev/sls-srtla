@@ -79,10 +79,11 @@ on:
 permissions:
   contents: read
 
-# A new push to the same pull request supersedes the running matrix.
+# A newer run of the matrix on the same ref supersedes the running one,
+# on main too: only the newest commit's matrix matters.
 concurrency:
-  group: interop-matrix-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   interop:
