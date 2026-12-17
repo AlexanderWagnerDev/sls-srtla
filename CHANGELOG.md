@@ -121,6 +121,12 @@ First working implementation. Pre-release: see
   (before, any string, including a path, was stored), answers 404 for an unknown
   stream and 409 for a key another stream owns. A taken player key on
   `POST /api/v1/streams` no longer leaves a stream behind without its players.
+- Atomic player endpoints: `PUT /api/v1/streams/{id}/players/{player}` adds or
+  updates exactly one player (201 when added or moved, 200 when it already
+  belongs to the stream, 409 for another stream's key unless `?move=1`), and
+  `DELETE /api/v1/streams/{id}/players/{player}` removes exactly one and
+  disconnects its session. Both run in one database transaction, so concurrent
+  requests cannot lose a player like the list replace can.
 - REST API v1 with RFC 9457 errors, ordered permissions and rate limiting.
 - Webhook signing, retry and delivery.
 - Hand-written Prometheus text.

@@ -21,7 +21,7 @@ use crate::stats::{self, SCHEMA};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
@@ -159,6 +159,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(get_stream).patch(patch_stream).delete(delete_stream),
         )
         .route("/api/v1/streams/{id}/players", post(add_players))
+        .route(
+            "/api/v1/streams/{id}/players/{player}",
+            put(put_player).delete(delete_player),
+        )
         .route(
             "/api/v1/streams/{id}/players/{player}/rotate-stats-key",
             post(rotate_player_stats_key),
@@ -983,6 +987,7 @@ fn store_problem(e: crate::db::DbError) -> Problem {
             Problem::new(StatusCode::CONFLICT, "conflict", "the key already exists")
         }
         crate::db::DbError::Invalid(msg) => Problem::bad_request(msg),
+        crate::db::DbError::NotFound(msg) => Problem::not_found(&msg),
         other => Problem::server(other.to_string()),
     }
 }
@@ -1224,6 +1229,94 @@ async fn add_players(
         player_keys,
         player_stats_keys,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutPlayerBody {
+    /// Your own stats key for this player, any token of at least 8 characters.
+    /// Omit it to keep an existing key or to have a new one generated.
+    stats_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MovePlayer {
+    /// `?move=1` takes a player key away from another stream instead of 409.
+    #[serde(rename = "move")]
+    move_player: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct PutPlayerResult {
+    id: i64,
+    player_key: String,
+    /// The stats key this request set or generated; `null` when the player
+    /// kept its own.
+    stats_key: Option<String>,
+}
+
+/// `PUT /api/v1/streams/{id}/players/{player}`.
+///
+/// Adds exactly one player without touching the others: two concurrent
+/// requests cannot overwrite each other like the list replace does.
+async fn put_player(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((id, player)): Path<(i64, String)>,
+    Query(query): Query<MovePlayer>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<PutPlayerResult>), Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    crate::secret::validate_stream_key(&player).map_err(Problem::bad_request)?;
+    let stats = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<PutPlayerBody>(&body)
+            .map_err(|e| Problem::bad_request(format!("invalid JSON body: {e}")))?
+            .stats_key
+            .as_deref()
+            .map(|key| crate::secret::supplied_stats_key(state.shared.store.hasher(), key))
+            .transpose()
+            .map_err(Problem::bad_request)?
+    };
+    let (added, stats) = state
+        .shared
+        .store
+        .put_player(id, &player, stats, query.move_player == Some(1))
+        .map_err(store_problem)?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok((
+        if added {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(PutPlayerResult {
+            id,
+            player_key: player,
+            stats_key: stats.map(|s| s.plaintext),
+        }),
+    ))
+}
+
+/// `DELETE /api/v1/streams/{id}/players/{player}`.
+///
+/// Removes exactly one player and disconnects its running session.
+async fn delete_player(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((id, player)): Path<(i64, String)>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    state
+        .shared
+        .store
+        .delete_player(id, &player)
+        .map_err(store_problem)?;
+    state.shared.registry.kick_player(id, &player);
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2500,6 +2593,201 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn putting_a_player_is_idempotent_and_keeps_its_stats_key() {
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_put"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let uri = format!("/api/v1/streams/{id}/players/play_put");
+
+        let (status, body) = send_json(&app, &admin, "PUT", &uri, "").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let first = field(&body, "stats_key");
+        assert!(first.starts_with("sts_"), "{body}");
+
+        // Again: 200, no new key, the old one still resolves.
+        let (status, body) = send_json(&app, &admin, "PUT", &uri, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"stats_key\":null"), "{body}");
+        for key in [first.as_str(), "play_put"] {
+            let (status, _) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats?key={key}"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{key}");
+        }
+
+        // A supplied key replaces it; the old one stops working.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PUT",
+            &uri,
+            r#"{"stats_key":"sts_putmyown1"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(field(&body, "stats_key"), "sts_putmyown1");
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={first}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_player_of_another_stream_needs_move() {
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_owner","player_keys":[{"player_key":"play_shared","stats_key":"sts_sharedkey1"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let owner = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let (_, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_mover"}"#,
+        )
+        .await;
+        let target = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let uri = format!("/api/v1/streams/{target}/players/play_shared");
+
+        // Without move: 409, nothing changes.
+        let (status, body) = send_json(&app, &admin, "PUT", &uri, "").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // With move=1: moved, keeps its stats key.
+        let (status, body) = send_json(&app, &admin, "PUT", &format!("{uri}?move=1"), "").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("\"stats_key\":null"), "{body}");
+        let header = format!("Bearer {admin}");
+        let (_, view) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri(format!("/api/v1/streams/{owner}"))
+                    .header("authorization", &header),
+            ),
+        )
+        .await;
+        assert!(!view.contains("play_shared"), "{view}");
+        let (_, view) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri(format!("/api/v1/streams/{target}"))
+                    .header("authorization", &header),
+            ),
+        )
+        .await;
+        assert!(view.contains("play_shared"), "{view}");
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=sts_sharedkey1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The move is done; repeating the PUT is the idempotent case.
+        let (status, _) = send_json(&app, &admin, "PUT", &uri, "").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn deleting_one_player_leaves_the_other() {
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_del","player_keys":["play_del1","play_del2"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let uri = format!("/api/v1/streams/{id}/players/play_del1");
+        let (status, body) = send_json(&app, &admin, "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (_, view) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri(format!("/api/v1/streams/{id}"))
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert!(
+            !view.contains("play_del1") && view.contains("play_del2"),
+            "{view}"
+        );
+        let (status, _) = send_json(&app, &admin, "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn two_parallel_player_adds_keep_both() {
+        let (app, _, admin, _dir) = app();
+        let (_, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_par"}"#,
+        )
+        .await;
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let a = format!("/api/v1/streams/{id}/players/play_par_a");
+        let b = format!("/api/v1/streams/{id}/players/play_par_b");
+        let (one, two) = tokio::join!(
+            send_json(&app, &admin, "PUT", &a, ""),
+            send_json(&app, &admin, "PUT", &b, ""),
+        );
+        assert_eq!(one.0, StatusCode::CREATED, "{}", one.1);
+        assert_eq!(two.0, StatusCode::CREATED, "{}", two.1);
+        let (_, view) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri(format!("/api/v1/streams/{id}"))
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert!(
+            view.contains("play_par_a") && view.contains("play_par_b"),
+            "one add must not overwrite the other: {view}"
+        );
     }
 
     #[tokio::test]

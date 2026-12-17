@@ -346,6 +346,8 @@ pub enum DbError {
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
     Conflict(String),
 }
 
@@ -1031,6 +1033,134 @@ impl Store {
         drop(conn);
         self.reload()?;
         Ok(stats)
+    }
+
+    /// Add one player to a stream, or update the stats key of a player that
+    /// already belongs to it.
+    ///
+    /// Returns whether the player was added to the stream (inserted or moved
+    /// from another stream) and the stats key this call set or generated, if
+    /// any. Without `stats`, a new player gets a generated key and an existing
+    /// one keeps its own.
+    ///
+    /// # Errors
+    /// Fails for an unknown stream, a player key owned by another stream
+    /// without `move_player`, a stats key another active stream or player
+    /// already uses, or a database error. Nothing is written when it fails.
+    pub fn put_player(
+        &self,
+        stream_id: i64,
+        player_key: &str,
+        stats: Option<GeneratedKey>,
+        move_player: bool,
+    ) -> Result<(bool, Option<GeneratedKey>), DbError> {
+        if player_key.trim().is_empty() {
+            return Err(DbError::Invalid("a player key must not be empty".into()));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stream: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM streams WHERE id = ?1 AND active = 1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stream.is_none() {
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
+        }
+        let existing: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT id, stream_id, stats_key_hash FROM player_keys WHERE player_key = ?1",
+                params![player_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (added, stats) = match existing {
+            Some((row_id, owner, current_hash)) => {
+                if owner != stream_id && !move_player {
+                    return Err(DbError::Conflict(format!(
+                        "player key `{player_key}` already belongs to another stream"
+                    )));
+                }
+                let stats = match stats {
+                    Some(stats) => {
+                        // Setting the key it already has is a no-op, not a
+                        // collision with itself.
+                        if stats.hash_hex != current_hash {
+                            ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
+                        }
+                        tx.execute(
+                            "UPDATE player_keys SET stream_id = ?1, stats_key_hash = ?2, \
+                             stats_key_hint = ?3 WHERE id = ?4",
+                            params![stream_id, stats.hash_hex, stats.hint, row_id],
+                        )?;
+                        Some(stats)
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE player_keys SET stream_id = ?1 WHERE id = ?2",
+                            params![stream_id, row_id],
+                        )?;
+                        None
+                    }
+                };
+                (owner != stream_id, stats)
+            }
+            None => {
+                let stats = match stats {
+                    Some(stats) => stats,
+                    None => secret::generate_key(&self.hasher, STATS_PREFIX)?,
+                };
+                ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
+                // The player key itself is a stats key, so it must not collide
+                // with another one either.
+                ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(player_key), None)?;
+                tx.execute(
+                    "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![stream_id, player_key, stats.hash_hex, stats.hint],
+                )?;
+                (true, Some(stats))
+            }
+        };
+        tx.commit()?;
+        drop(conn);
+        self.reload()?;
+        Ok((added, stats))
+    }
+
+    /// Remove one player from a stream.
+    ///
+    /// # Errors
+    /// Fails for an unknown stream, a player that is not on that stream, or a
+    /// database error.
+    pub fn delete_player(&self, stream_id: i64, player_key: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stream: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM streams WHERE id = ?1 AND active = 1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stream.is_none() {
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
+        }
+        let changed = tx.execute(
+            "DELETE FROM player_keys WHERE stream_id = ?1 AND player_key = ?2",
+            params![stream_id, player_key],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!(
+                "player `{player_key}` on stream {stream_id}"
+            )));
+        }
+        tx.commit()?;
+        drop(conn);
+        self.reload()?;
+        Ok(())
     }
 
     /// The stream that owns a player key, if any.

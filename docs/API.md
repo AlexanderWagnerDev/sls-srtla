@@ -189,6 +189,32 @@ to replace the list with one generated `play_` key.
  "player_stats_keys":{"play_feed1":"sts_…","play_feed1-low":"sts_myown1"}}
 ```
 
+### `PUT /api/v1/streams/{id}/players/{player}`
+
+Requires `write`. Adds exactly this player without touching the others, so
+concurrent requests cannot overwrite each other like the list replace. The
+optional body sets the player's own stats key; without it a new player gets a
+generated `sts_…` key and an existing one keeps its key. 201 when the player was
+added (or moved into the stream), 200 when it already belonged to it. A key
+owned by another stream answers 409; with `?move=1` it is moved into this
+stream in the same transaction and keeps its stats key. The answer carries the
+stats key only when this request set or generated it (`null` otherwise). A
+player key that contains `/` is addressed with `%2F`.
+
+```json
+{"stats_key":"sts_myown1"}
+```
+
+```json
+{"id":1,"player_key":"play_feed1","stats_key":"sts_…"}
+```
+
+### `DELETE /api/v1/streams/{id}/players/{player}`
+
+Requires `write`. Removes exactly this player, disconnects its running session
+and invalidates its stats key. Answers 204, or 404 when the player is not on
+this stream.
+
 ### `POST /api/v1/streams/{id}/rotate-stats-key`
 
 Requires `write`. The new key is returned once; the old one stops working
