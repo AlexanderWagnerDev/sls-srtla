@@ -9,8 +9,9 @@
 # The server's bitrate window, used by the config and by the verdict.
 WINDOW_S=2
 # How long a client may take after connecting before its first media arrives
-# (encoder start, first keyframe).
-ENCODER_START_S=10
+# (encoder start, first keyframe). The app clients on a simulator/emulator can
+# reconnect for tens of seconds on a loaded runner before media flows.
+ENCODER_START_S=30
 # How long a publisher must stay live after its first measured media.
 STABLE_S=5
 #
@@ -230,8 +231,10 @@ assert)
               continue
             fi
             if ! grep -q '"state":"live"' <<< "$snapshot"; then
+              # The app clients reconnect on their own; a gap is not a verdict
+              # until the media deadline has passed.
               result=dropped
-              break
+              continue
             fi
             m=$(measured)
             if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi

@@ -101,9 +101,10 @@ projects.
   (no secrets for the app packages). macOS runners are used only for
   Moblin. The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
-  for a separate build job. A `live` cell waits up to 10 s for the
+  for a separate build job. A `live` cell waits up to 30 s for the
   client's encoder plus three bitrate windows (2 s each in the matrix
-  config) for the server's first measurement. Verified
+  config) for the server's first measurement; a reconnect in that phase
+  does not end the wait early. Verified
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
