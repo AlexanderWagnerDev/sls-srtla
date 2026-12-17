@@ -518,6 +518,17 @@ pub fn is_header_only_control(datagram: &[u8]) -> bool {
         && SRT_CTRL_HEADER_ONLY.contains(&u16::from_be_bytes([datagram[0], datagram[1]]))
 }
 
+/// SRT control type HANDSHAKE (`0x0000`) with the control bit set.
+const SRT_CTRL_HANDSHAKE: u16 = 0x8000;
+
+/// Whether a datagram is an SRT HANDSHAKE: a caller starts, or restarts, an
+/// SRT session with it, and with a new session come new sequence numbers.
+#[must_use]
+pub fn is_srt_handshake(datagram: &[u8]) -> bool {
+    datagram.len() >= SRT_HEADER_LEN
+        && u16::from_be_bytes([datagram[0], datagram[1]]) == SRT_CTRL_HANDSHAKE
+}
+
 /// The datagram as libsrt accepts it: a header-only KEEPALIVE, SHUTDOWN or
 /// ACKACK gets [`SRT_CTRL_FILLER_LEN`] zero bytes appended, anything else is
 /// copied unchanged. The header, and with it every value libsrt reads from

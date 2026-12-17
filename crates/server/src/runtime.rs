@@ -551,10 +551,10 @@ impl Server {
         // A `server.shutdown` webhook goes out before the queue is closed.
         self.publish(crate::webhooks::EventKind::ServerShutdown, None, None);
         if let Some(queue) = self.webhooks.take() {
-            // The queue drains what it holds, then the thread returns.
-            if let Ok(handle) = Arc::try_unwrap(queue) {
-                handle.shutdown();
-            }
+            // The queue delivers what it holds, then the thread returns. The
+            // handle is shared with the API and the registry's hook, so it is
+            // shut down through this `Arc`, not unwrapped.
+            queue.shutdown();
         }
 
         // 4. Only now may the listeners go: no thread can reach them any more.

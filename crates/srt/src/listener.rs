@@ -70,10 +70,25 @@ fn stream_id_param_from<'a>(list: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// The decision a hook returns.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Decision {
     Accept,
+    /// Accept, and use this passphrase for this connection's key exchange in
+    /// place of the listener's. libsrt runs the key exchange after the hook,
+    /// on the new socket, so a passphrase set here applies to it alone.
+    AcceptWithPassphrase(String),
     Reject(RejectReason),
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept => f.write_str("Accept"),
+            // The secret stays out of logs.
+            Self::AcceptWithPassphrase(_) => f.write_str("AcceptWithPassphrase(..)"),
+            Self::Reject(reason) => f.debug_tuple("Reject").field(reason).finish(),
+        }
+    }
 }
 
 /// Boxed hook. `Fn` rather than `FnMut` so it can be called concurrently for
@@ -269,6 +284,18 @@ unsafe extern "C" fn trampoline(
     let outcome = catch_unwind(AssertUnwindSafe(|| hook(&info)));
     match outcome {
         Ok(Decision::Accept) => 0,
+        Ok(Decision::AcceptWithPassphrase(passphrase)) => {
+            if set_connection_passphrase(ns, &passphrase) {
+                0
+            } else {
+                // A connection that should be encrypted with its own secret
+                // must not fall back to the listener's: refuse it.
+                tracing::error!("cannot set the connection passphrase; rejecting handshake");
+                // SAFETY: as below, ns is the socket of an in-progress handshake.
+                unsafe { srt_sys::srt_setrejectreason(ns, RejectReason::Unavailable.code()) };
+                -1
+            }
+        }
         Ok(Decision::Reject(reason)) => {
             // SAFETY: ns is the socket of an in-progress handshake; setting the
             // reject reason here is what libsrt documents for this hook.
@@ -280,6 +307,40 @@ unsafe extern "C" fn trampoline(
             -1
         }
     }
+}
+
+/// Set `SRTO_PASSPHRASE` on the socket `ns` of a handshake in progress.
+fn set_connection_passphrase(ns: srt_sys::SRTSOCKET, passphrase: &str) -> bool {
+    let Ok(len) = c_int::try_from(passphrase.len()) else {
+        return false;
+    };
+    // SAFETY: ns is the new socket libsrt passed to the hook, still before its
+    // key exchange; the pointer and length describe `passphrase`, which libsrt
+    // copies before returning.
+    let rc = unsafe {
+        srt_sys::srt_setsockflag(
+            ns,
+            srt_sys::SRTO_PASSPHRASE,
+            passphrase.as_ptr().cast(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    // A caller without the passphrase must be refused even where the listener
+    // allows unencrypted connections.
+    let enforce: c_int = 1;
+    // SAFETY: as above; the pointer and length describe `enforce`.
+    let rc = unsafe {
+        srt_sys::srt_setsockflag(
+            ns,
+            srt_sys::SRTO_ENFORCEDENCRYPTION,
+            (&raw const enforce).cast(),
+            c_int::try_from(std::mem::size_of::<c_int>()).unwrap_or(4),
+        )
+    };
+    rc == 0
 }
 
 /// Copy a `sockaddr` from libsrt into `AddrStorage` without knowing its family.

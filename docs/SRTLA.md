@@ -16,8 +16,10 @@ where, and what is measured. The wire format below is the reference.
 | REG_NGP | `0x9211` | 2 | receiver → sender |
 | REG_NAK | `0x9212` | 2 + optional text | parsed, **never sent** |
 
-Bytes 0 and 1 are the big-endian type. For an ACK, bytes 2 and 3 are `Reserved`
-and must be zero; a nonzero value is a malformed packet, not an extension point.
+Bytes 0 and 1 are the big-endian type. For an ACK, bytes 2 and 3 are `Reserved`;
+the receiver always sends zero there. The parser does not check the field, and an
+ACK that reaches the receiver is dropped whatever it holds, since ACKs only go
+from receiver to sender.
 
 The SRTLA range is `0x9000..=0x92FF`. A type in that range that the receiver does
 not implement is counted and dropped, never forwarded as an SRT packet.
@@ -124,7 +126,7 @@ reports must not steer the receiver.
 | Limit | Default | Enforced as |
 |---|---|---|
 | Links per group | 32 | A REG2 beyond it gets REG_ERR. |
-| Groups | 1024 | A REG1 beyond it gets REG_ERR. |
+| Groups | 1024 | A REG1 beyond it replaces a group that is still pending; when every group is established, it is dropped without an answer. |
 | Pending groups per IP | 1 | A new REG1 replaces the pending group of that source. |
 | Registrations per IP per second | 8, burst 16 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). |
 | Link timeout | 10 s | Minimum 4 s; a lower value is rejected at startup. |
@@ -167,7 +169,7 @@ delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (106 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/src` (115 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
 | `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |

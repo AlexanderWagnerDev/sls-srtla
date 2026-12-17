@@ -19,7 +19,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 115 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 124 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
@@ -49,6 +49,9 @@ projects.
 | Hook result to accepted socket | fixed | results were queued in handshake order, so a handshake that libsrt refused after the hook (wrong passphrase) gave its stream to the next connection; now kept by the socket id libsrt passes to the hook and returns from `srt_accept`, with expiry and a cap; end-to-end test with a refused and a following publisher |
 | Player and publisher limits | fixed | `egress.max_players_total` counted admissions and never released them (every player refused after that many connections), `ingest.max_streams` was never enforced; both now count the registry's live players or publishers (plus, for publishers, handshakes accepted but not yet registered, shared by both listeners); end-to-end and gate tests |
 | `streams.takeover = 2` | fixed | was reduced to a boolean and acted like `1`; gate test for both policies |
+| Per-stream passphrase | done | set on the connection in the listen hook, before libsrt's key exchange; replaces `ingest.passphrase` for that stream and enforces encryption; end-to-end tests with real handshakes |
+| `server.shutdown` webhook | fixed | was never sent; shutdown now delivers the queue (at most 5 s); test against a slow endpoint |
+| SRTLA link window after an SRT reconnect | fixed | re-anchors on a new sequence space shortly after an SRT handshake, so a link is not judged by the old session and an old retransmission does not reset it; unit tests |
 | Protocol conformance | done | scripted probe with assertions |
 | macOS build and listeners | fixed | `sockaddr` is read with the platform layout (`sa_len` + 8-bit family, `AF_INET6 = 30`); before, every `local_addr()` failed with SRT error 5003 |
 | libsrt log bridge | done | the server installs it at startup (before, libsrt wrote straight to stderr); libsrt logs at warning, or debug when tracing is at debug; the idle `srt_accept` poll ("no pending connection") is forwarded at debug, so it no longer floods the server log |

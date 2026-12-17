@@ -92,6 +92,3 @@ webhook_queue = 10000
 max_bitrate_kbps = 0
 bitrate_window = "5s"
 bitrate_action = "warn"
-# never | same_ip | always. same_ip lets a reconnect after a network change
-# through while a different source cannot hijack a live stream.
-takeover = "same_ip"

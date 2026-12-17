@@ -36,10 +36,14 @@ server_keys="listen backlog latency_ms peer_latency_ms loss_max_ttl payload_size
   max_body_bytes create_if_missing import_sls backup_before_import \
   access_log_retention_days admin_key_file shutdown_grace worker_threads \
   control_threads publisher_exit_delay idle_streams_timeout webhook_queue \
-  bitrate_window bitrate_action takeover"
+  bitrate_window bitrate_action"
 for key in $server_keys; do
   check "key server.$key" grep -qF "pub $key:" crates/server/src/config.rs
 done
+
+# limits.takeover was removed: the policy is per stream, set through the API.
+check "removed key limits.takeover has no table row" \
+  bash -c "! grep -qE '^\| \`takeover\`' docs/CONFIGURATION.md"
 
 # The SRTLA limits live in the server's own configuration schema now: the
 # receiver crate is a library, the TOML format belongs to the server.

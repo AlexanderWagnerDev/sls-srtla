@@ -38,6 +38,14 @@ pub struct AcceptedPublisher {
     pub negotiated_latency_ms: Option<u32>,
 }
 
+impl crate::handshake::Admitted for AcceptedPublisher {
+    /// The stream's own passphrase, if it has one, replaces the listener's
+    /// (`ingest.passphrase`) for this publisher's key exchange.
+    fn passphrase(&self) -> Option<&str> {
+        self.passphrase.as_deref()
+    }
+}
+
 /// Which listener a gate protects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateKind {

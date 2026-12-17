@@ -22,8 +22,9 @@ use hyper::Request;
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Counters for `/metrics`.
@@ -52,8 +53,10 @@ impl WebhookCounters {
 pub struct WebhookHandle {
     tx: Sender<Delivery>,
     counters: Arc<WebhookCounters>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    /// Taken by the first `shutdown`; the handle is shared, so it may be
+    /// called through any of its `Arc`s.
+    thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl WebhookHandle {
@@ -110,11 +113,12 @@ impl WebhookHandle {
     }
 
     /// Stop the delivery thread, draining what is already queued.
-    pub fn shutdown(mut self) {
+    pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Dropping the sender closes the channel once the queue is drained by the
-        // worker's loop.
-        if let Some(thread) = self.thread.take() {
+        // The worker delivers what is queued, for at most `SHUTDOWN_DRAIN`,
+        // then returns.
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
     }
@@ -127,7 +131,7 @@ impl WebhookHandle {
 pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> {
     let (tx, rx) = crossbeam_channel::bounded(queue.max(16));
     let counters = Arc::new(WebhookCounters::default());
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let worker_counters = Arc::clone(&counters);
     let worker_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
@@ -137,14 +141,48 @@ pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> 
         tx,
         counters,
         stop,
-        thread: Some(thread),
+        thread: parking_lot::Mutex::new(Some(thread)),
     })
+}
+
+/// How long a shutdown waits for queued webhooks, such as `server.shutdown`.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
+/// How often a request in flight looks for a shutdown.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// The shutdown drain: the time by which a stopping worker must be done.
+///
+/// The deadline starts the first time `stop` is seen, whether between
+/// deliveries or while a request is in flight, and bounds both.
+struct Drain {
+    stop: Arc<AtomicBool>,
+    until: Cell<Option<Instant>>,
+}
+
+impl Drain {
+    /// The drain deadline, or `None` while the worker is not stopping.
+    fn deadline(&self) -> Option<Instant> {
+        if let Some(until) = self.until.get() {
+            return Some(until);
+        }
+        if !self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let until = Instant::now() + SHUTDOWN_DRAIN;
+        self.until.set(Some(until));
+        Some(until)
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline().is_some_and(|until| Instant::now() >= until)
+    }
 }
 
 fn run(
     rx: Receiver<Delivery>,
     counters: Arc<WebhookCounters>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     timeout: Duration,
 ) {
     // One small runtime for the HTTP client. It never enters the media path.
@@ -165,8 +203,17 @@ fn run(
     // delivery waits in this vector with its next attempt time.
     let mut pending: Vec<(Instant, Delivery)> = Vec::new();
 
-    while !stop.load(Ordering::Relaxed) || !pending.is_empty() {
+    // Once `stop` is seen, what is queued or waiting for a retry by then is
+    // still delivered, until the drain deadline.
+    let drain = Drain {
+        stop,
+        until: Cell::new(None),
+    };
+    loop {
         let now = Instant::now();
+        if drained(&drain, now, pending.len() + rx.len(), &counters) {
+            break;
+        }
         let mut due: Vec<Delivery> = Vec::new();
         pending.retain(|(at, d)| {
             if *at <= now {
@@ -186,33 +233,95 @@ fn run(
             }
         }
 
-        for mut delivery in due {
-            match rt.block_on(send_once(&client, &delivery, timeout)) {
-                Ok(()) => {
-                    counters.delivered.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    delivery.attempts += 1;
-                    if delivery.attempts >= Delivery::MAX_ATTEMPTS {
-                        counters.failed.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            url = %delivery.url,
-                            attempts = delivery.attempts,
-                            error = %e,
-                            "webhook delivery gave up"
-                        );
-                    } else {
-                        let at = Instant::now() + delivery.backoff();
-                        pending.push((at, delivery));
-                    }
-                }
+        for delivery in due {
+            if drain.expired() {
+                // Left for `drained` to count; no request starts after the deadline.
+                pending.push((now, delivery));
+                continue;
             }
+            let result = rt.block_on(send_within(&client, &delivery, timeout, &drain));
+            settle(result, delivery, &drain, &mut pending, &counters);
         }
         // Bound the pending set: an endpoint that never recovers must not grow it.
         if pending.len() > 10_000 {
             let excess = pending.len() - 10_000;
             pending.drain(..excess);
             counters.dropped.fetch_add(excess as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Account the outcome of one attempt. A failure that the drain deadline cut
+/// short is not an attempt: the delivery stays pending, and `drained` counts
+/// it as dropped rather than failed.
+fn settle(
+    result: Result<(), String>,
+    mut delivery: Delivery,
+    drain: &Drain,
+    pending: &mut Vec<(Instant, Delivery)>,
+    counters: &WebhookCounters,
+) {
+    let error = match result {
+        Ok(()) => {
+            counters.delivered.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Err(e) => e,
+    };
+    if drain.expired() {
+        pending.push((Instant::now(), delivery));
+        return;
+    }
+    delivery.attempts += 1;
+    if delivery.attempts >= Delivery::MAX_ATTEMPTS {
+        counters.failed.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            url = %delivery.url,
+            attempts = delivery.attempts,
+            error = %error,
+            "webhook delivery gave up"
+        );
+    } else {
+        let at = Instant::now() + delivery.backoff();
+        pending.push((at, delivery));
+    }
+}
+
+/// Whether a stopping worker is done: nothing is left, or the drain time is
+/// up, in which case what is left is counted as dropped.
+fn drained(drain: &Drain, now: Instant, left: usize, counters: &WebhookCounters) -> bool {
+    let Some(until) = drain.deadline() else {
+        return false;
+    };
+    if left == 0 {
+        return true;
+    }
+    if now < until {
+        return false;
+    }
+    counters.dropped.fetch_add(left as u64, Ordering::Relaxed);
+    tracing::warn!(left, "webhooks not delivered before shutdown");
+    true
+}
+
+/// Send one delivery, cut short at the drain deadline once the worker stops,
+/// also when the stop comes while the request is in flight.
+async fn send_within(
+    client: &Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+    delivery: &Delivery,
+    timeout: Duration,
+    drain: &Drain,
+) -> Result<(), String> {
+    let send = send_once(client, delivery, timeout);
+    tokio::pin!(send);
+    loop {
+        if let Some(until) = drain.deadline() {
+            return tokio::time::timeout_at(until.into(), send)
+                .await
+                .map_err(|_| "shutdown drain time is up".to_string())?;
+        }
+        if let Ok(result) = tokio::time::timeout(STOP_POLL, &mut send).await {
+            return result;
         }
     }
 }
@@ -335,6 +444,109 @@ mod tests {
         }
         assert_eq!(delivered, 1);
         handle.shutdown();
+    }
+
+    #[test]
+    fn an_event_queued_right_before_shutdown_is_still_delivered() {
+        // `server.shutdown` is published just before the queue shuts down, and
+        // the handle is shared: shutting down through one `Arc` must deliver it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let (_dir, store) = store();
+        store
+            .create_webhook(
+                &format!("http://{addr}/hook"),
+                &["server.shutdown".to_string()],
+                None,
+            )
+            .unwrap();
+        let handle = Arc::new(spawn(16, Duration::from_secs(5)).unwrap());
+        let other_owner = Arc::clone(&handle);
+        handle.publish(
+            &store,
+            Event::new(webhooks::EventKind::ServerShutdown, None, None),
+        );
+        handle.shutdown();
+        assert_eq!(
+            handle.counters().snapshot().1,
+            1,
+            "delivered before shutdown returned"
+        );
+        assert!(server.join().unwrap().contains("server.shutdown"));
+        drop(other_owner);
+    }
+
+    #[test]
+    fn a_last_attempt_cut_short_by_the_drain_counts_as_dropped_not_failed() {
+        let counters = WebhookCounters::default();
+        let drain = Drain {
+            stop: Arc::new(AtomicBool::new(true)),
+            until: Cell::new(Some(Instant::now())),
+        };
+        let event = Event::new(webhooks::EventKind::ServerShutdown, None, None);
+        let delivery = Delivery {
+            body: Vec::new(),
+            event,
+            url: "http://127.0.0.1:1/hook".into(),
+            secret: None,
+            attempts: Delivery::MAX_ATTEMPTS - 1,
+        };
+        let mut pending = Vec::new();
+        settle(
+            Err("shutdown drain time is up".into()),
+            delivery,
+            &drain,
+            &mut pending,
+            &counters,
+        );
+        assert_eq!(counters.snapshot().2, 0, "not failed");
+        assert_eq!(pending.len(), 1);
+        assert!(drained(&drain, Instant::now(), pending.len(), &counters));
+        assert_eq!(counters.snapshot().3, 1, "dropped");
+    }
+
+    #[test]
+    fn a_stalled_endpoint_cannot_hold_shutdown_past_the_drain_time() {
+        // The endpoint accepts and never answers; the request timeout is far
+        // longer than the drain, and shutdown comes while it is in flight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).collect();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(held);
+        });
+        let (_dir, store) = store();
+        store
+            .create_webhook(&format!("http://{addr}/hook"), &["*".to_string()], None)
+            .unwrap();
+        let handle = spawn(16, Duration::from_secs(60)).unwrap();
+        for _ in 0..3 {
+            handle.publish(
+                &store,
+                Event::new(webhooks::EventKind::StreamLive, None, None),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        handle.shutdown();
+        let took = started.elapsed();
+        assert!(
+            took < SHUTDOWN_DRAIN + Duration::from_secs(2),
+            "shutdown took {took:?}"
+        );
+        let (_queued, delivered, _failed, dropped) = handle.counters().snapshot();
+        assert_eq!(delivered, 0);
+        assert_eq!(dropped, 3, "what the drain could not deliver is counted");
     }
 
     #[test]

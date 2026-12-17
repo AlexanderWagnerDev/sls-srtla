@@ -140,10 +140,11 @@ before anything is written, so a rejected request creates nothing.
 ```
 
 `passphrase` is stored per stream, encrypted. It is never returned: `GET` does
-not show it. It does **not** configure the listener: the SRT passphrase is one secret per listening port
-(`ingest.passphrase`), because libsrt does the key exchange before a stream is known.
-A value here is stored, but it does not gate the handshake. Use
-`ingest.passphrase` or `SLS_INGEST_PASSPHRASE` for that.
+not show it. A publisher of this stream must use it: the listen hook sets it on
+the connection before libsrt's key exchange, in place of `ingest.passphrase`, and
+refuses an unencrypted caller even where `ingest.allow_unencrypted` is `true`. A
+stream without one uses `ingest.passphrase`. It must be 10..79 bytes (libsrt's
+limit); an empty string or `null` clears it.
 
 ```json
 {"id":1,"publisher_key":"live_hsgif789",

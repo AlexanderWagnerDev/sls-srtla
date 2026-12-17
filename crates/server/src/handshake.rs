@@ -86,6 +86,15 @@ impl<T> Pending<T> {
     }
 }
 
+/// What a hook accepted, and how its connection is to be set up.
+pub trait Admitted {
+    /// The passphrase for this connection's key exchange, in place of the
+    /// listener's; `None` keeps the listener's.
+    fn passphrase(&self) -> Option<&str> {
+        None
+    }
+}
+
 /// Install `authenticate` as the listener's hook and return where its results
 /// wait for `accept`.
 ///
@@ -96,7 +105,7 @@ pub fn install_hook<T, F>(
     authenticate: F,
 ) -> Result<Arc<Pending<T>>, srt::SrtError>
 where
-    T: Send + 'static,
+    T: Admitted + Send + 'static,
     F: Fn(&HandshakeInfo) -> Result<T, RejectReason> + Send + Sync + 'static,
 {
     let pending = Arc::new(Pending::default());
@@ -104,8 +113,12 @@ where
     listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
         match authenticate(info) {
             Ok(accepted) => {
+                let decision = match accepted.passphrase() {
+                    Some(passphrase) => Decision::AcceptWithPassphrase(passphrase.to_owned()),
+                    None => Decision::Accept,
+                };
                 hook_pending.insert(info.socket, accepted);
-                Decision::Accept
+                decision
             }
             Err(reason) => Decision::Reject(reason),
         }

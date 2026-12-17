@@ -27,6 +27,14 @@ struct Received {
 
 /// Accept one HTTP request, answer 200, return the raw request text.
 fn one_shot_server(listener: TcpListener) -> std::thread::JoinHandle<Received> {
+    slow_one_shot_server(listener, Duration::ZERO)
+}
+
+/// Like [`one_shot_server`], but answer only after `delay`.
+fn slow_one_shot_server(
+    listener: TcpListener,
+    delay: Duration,
+) -> std::thread::JoinHandle<Received> {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -35,11 +43,38 @@ fn one_shot_server(listener: TcpListener) -> std::thread::JoinHandle<Received> {
         let mut buf = [0u8; 8192];
         let n = stream.read(&mut buf).unwrap();
         let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+        std::thread::sleep(delay);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
             .unwrap();
         Received { request }
     })
+}
+
+/// Start a server on free loopback ports over `store`.
+fn start_server(store: &Arc<Store>) -> server::runtime::Server {
+    let mut config = Config::default();
+    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.srtla.enabled = false;
+    config.server.worker_threads = 1;
+    config.server.shutdown_grace = Duration::from_millis(50);
+    config.validate().unwrap();
+
+    let auth = Arc::new(Auth::new(
+        store.snapshot(),
+        None,
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
+    ));
+    server::runtime::Server::start(
+        config,
+        Arc::clone(store),
+        auth,
+        server::srtla_glue::RealPeer::new(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -60,28 +95,7 @@ fn a_publisher_transition_reaches_a_real_endpoint() {
         )
         .unwrap();
 
-    let mut config = Config::default();
-    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.srtla.enabled = false;
-    config.server.worker_threads = 1;
-    config.server.shutdown_grace = Duration::from_millis(50);
-    config.validate().unwrap();
-
-    let auth = Arc::new(Auth::new(
-        store.snapshot(),
-        None,
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-    ));
-    let mut server = server::runtime::Server::start(
-        config,
-        Arc::clone(&store),
-        auth,
-        server::srtla_glue::RealPeer::new(),
-    )
-    .unwrap();
+    let mut server = start_server(&store);
     // This installs the registry transition hook.
     let _shared = server.start_webhooks();
 
@@ -157,28 +171,7 @@ fn an_offline_transition_is_published_too() {
         .create_webhook(&hook_url, &["stream.offline".to_string()], None)
         .unwrap();
 
-    let mut config = Config::default();
-    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.srtla.enabled = false;
-    config.server.worker_threads = 1;
-    config.server.shutdown_grace = Duration::from_millis(50);
-    config.validate().unwrap();
-
-    let auth = Arc::new(Auth::new(
-        store.snapshot(),
-        None,
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-    ));
-    let mut server = server::runtime::Server::start(
-        config,
-        Arc::clone(&store),
-        auth,
-        server::srtla_glue::RealPeer::new(),
-    )
-    .unwrap();
+    let mut server = start_server(&store);
     let shared = server.start_webhooks();
 
     // A publisher that arrives and leaves must produce `stream.offline`.
@@ -209,4 +202,36 @@ fn an_offline_transition_is_published_too() {
     let _ = EventKind::StreamOffline;
     let _ = TransitionKind::StreamOffline;
     server.shutdown();
+}
+
+#[test]
+fn the_server_shutdown_event_is_delivered_on_shutdown() {
+    // The webhook handle is shared with the API state and the registry hook,
+    // as in the binary; shutting down must still send `server.shutdown`.
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    // A receiver that takes its time: shutdown must wait for its answer.
+    let received = slow_one_shot_server(listener, Duration::from_millis(500));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("s.db"), true, false, false, None).unwrap();
+    store
+        .create_webhook(&hook_url, &["server.shutdown".to_string()], None)
+        .unwrap();
+    let mut server = start_server(&store);
+    let shared = server.start_webhooks();
+    server.shutdown();
+
+    // The binary exits right after `shutdown` returns: the event must have
+    // been delivered by then, not merely queued.
+    let webhooks = shared.webhooks.as_ref().expect("webhooks started");
+    assert_eq!(
+        webhooks.counters().snapshot().1,
+        1,
+        "server.shutdown was not delivered before shutdown returned"
+    );
+    let request = received.join().unwrap().request;
+    assert!(request.contains("server.shutdown"), "{request}");
+    drop(shared);
 }

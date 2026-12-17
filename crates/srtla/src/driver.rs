@@ -30,6 +30,10 @@ const PUBLIC_TOKEN: Token = Token(0);
 /// Largest UDP payload, used for the receive buffers.
 const MAX_DATAGRAM: usize = 65536;
 
+/// Datagrams read from the public socket before the loop turns to its timers
+/// and upstream sockets again.
+const PUBLIC_BATCH: usize = 256;
+
 /// Requested UDP socket buffer, in bytes.
 ///
 /// A 4 MiB receive buffer absorbs scheduling bursts at bonded-ingest rates.
@@ -121,6 +125,10 @@ pub struct Driver {
     pending_free: Vec<usize>,
     events: Events,
     tokens: Vec<Token>,
+    /// The last `drain_public` stopped at its batch limit, not at an empty
+    /// socket. The poll is edge-triggered and will not report the rest, so the
+    /// next round reads on without waiting.
+    public_backlog: bool,
 }
 
 impl fmt::Debug for Driver {
@@ -155,6 +163,7 @@ impl Driver {
             pending_free: Vec::new(),
             events: Events::with_capacity(1024),
             tokens: Vec::new(),
+            public_backlog: false,
         })
     }
 
@@ -211,12 +220,19 @@ impl Driver {
         self.receiver.tick(now, &mut actions);
         self.dispatch(&mut actions)?;
 
-        let timeout = poll_timeout(timeout, self.receiver.next_deadline(), Instant::now());
+        let timeout = if self.public_backlog {
+            Some(Duration::ZERO)
+        } else {
+            poll_timeout(timeout, self.receiver.next_deadline(), Instant::now())
+        };
 
         self.poll.poll(&mut self.events, timeout)?;
         self.tokens.clear();
         self.tokens
             .extend(self.events.iter().map(mio::event::Event::token));
+        if self.public_backlog && !self.tokens.contains(&PUBLIC_TOKEN) {
+            self.tokens.push(PUBLIC_TOKEN);
+        }
         for index in 0..self.tokens.len() {
             let token = self.tokens[index];
             if token == PUBLIC_TOKEN {
@@ -242,9 +258,12 @@ impl Driver {
         }
     }
 
+    /// Read datagrams from the public socket, at most [`PUBLIC_BATCH`] per
+    /// call, so a flood there cannot starve the timers and the return path.
     fn drain_public(&mut self) -> io::Result<()> {
         let mut buffer = [0u8; MAX_DATAGRAM];
-        loop {
+        self.public_backlog = false;
+        for _ in 0..PUBLIC_BATCH {
             match self.public.recv_from(&mut buffer) {
                 Ok((len, from)) => {
                     let now = Instant::now();
@@ -261,6 +280,8 @@ impl Driver {
                 }
             }
         }
+        self.public_backlog = true;
+        Ok(())
     }
 
     fn drain_upstream(&mut self, token: Token) -> io::Result<()> {
@@ -480,6 +501,47 @@ mod tests {
         big.resize(NAK_DEDUP_MAX_LEN + 1, 0);
         assert!(dedup.allow(&big, now));
         assert!(dedup.allow(&big, now), "not remembered, so forwarded again");
+    }
+
+    #[test]
+    fn a_flood_on_the_public_socket_is_read_in_batches_and_then_finished() {
+        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("upstream");
+        let mut driver = Driver::new(
+            "127.0.0.1:0".parse().expect("listen"),
+            upstream.local_addr().expect("upstream address"),
+            Config::default(),
+        )
+        .expect("driver");
+        let target = driver.public.local_addr().expect("public address");
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        // Not SRTLA: each is read and dropped.
+        for _ in 0..PUBLIC_BATCH * 2 + 10 {
+            sender.send_to(&[0u8; 4], target).expect("send");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        driver
+            .poll_once(Some(Duration::from_secs(1)))
+            .expect("poll");
+        assert!(driver.public_backlog, "one round stops at the batch limit");
+        // No new datagram arrives, so the poll reports nothing new: the rest
+        // must still be read.
+        for _ in 0..3 {
+            driver
+                .poll_once(Some(Duration::from_secs(1)))
+                .expect("poll");
+        }
+        assert!(!driver.public_backlog);
+        let mut buffer = [0u8; 16];
+        assert_eq!(
+            driver
+                .public
+                .recv_from(&mut buffer)
+                .map_err(|e| e.kind())
+                .err(),
+            Some(io::ErrorKind::WouldBlock),
+            "every datagram was read"
+        );
     }
 
     #[test]

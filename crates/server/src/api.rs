@@ -1086,14 +1086,30 @@ async fn get_stream(
     Ok(Json(StreamView::from(&state.shared, stream)))
 }
 
+/// A PATCH body: an omitted field stays as it is, `null` clears it.
 #[derive(Debug, Deserialize)]
 struct PatchStream {
+    #[serde(default, deserialize_with = "present")]
     name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
     description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
     max_bitrate_kbps: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "present")]
     max_players: Option<Option<usize>>,
     takeover: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
     passphrase: Option<Option<String>>,
+}
+
+/// A field that is present in the body, `null` included. Plain serde reads
+/// `null` as an absent field, which would make `null` mean "leave as is".
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn patch_stream(
@@ -1668,6 +1684,18 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn a_patch_tells_null_apart_from_an_omitted_field() {
+        let body: PatchStream =
+            serde_json::from_str(r#"{"passphrase":null,"max_players":null}"#).unwrap();
+        assert_eq!(body.passphrase, Some(None), "null clears");
+        assert_eq!(body.max_players, Some(None), "null clears");
+        assert_eq!(body.name, None, "omitted stays as it is");
+        let body: PatchStream = serde_json::from_str(r#"{"name":"Feed"}"#).unwrap();
+        assert_eq!(body.name, Some(Some("Feed".to_string())));
+        assert_eq!(body.passphrase, None);
+    }
 
     fn app() -> (Router, Arc<Shared>, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
