@@ -135,7 +135,7 @@ It is never a partial start.
 | `payload_size` | `1316` | `SRTO_PAYLOADSIZE`, seven MPEG-TS packets. |
 | `max_bitrate_kbps` | `20000` | Sizes the receive buffers. Set to your highest expected stream bitrate. |
 | `allow_unencrypted` | `true` | When `false`, a publisher without a passphrase is refused. Turn it off only after every stream has one. |
-| `passphrase` | unset | SRT passphrase for the publisher listener. **Listener-wide**, not per stream: libsrt does the key exchange on the listening socket, so one port has one secret. 10–79 bytes. |
+| `passphrase` | unset | SRT passphrase for the publisher listener, for every stream that has no passphrase of its own. 10–79 bytes. |
 | `peer_idle_timeout_ms` | unset | `SRTO_PEERIDLETIMEO`. Unset leaves libsrt's default. |
 | `max_streams` | `256` | Concurrent publishers. |
 
@@ -145,9 +145,11 @@ from the environment instead of the configuration file.
 ### Passphrase scope
 
 `streams.passphrase` is stored per stream, encrypted. The API accepts and changes
-it but never returns it, and it is not applied to the listener: libsrt performs the key exchange on
-the listening socket, before a stream is known. Enforcing a different passphrase per
-stream would need one listener per stream, which is not how this server binds ports.
+it but never returns it. libsrt runs the listen hook before the key exchange, on
+the new connection, so the hook sets the stream's passphrase there: that stream's
+publishers must use it instead of `ingest.passphrase`, and an unencrypted caller is
+refused even where `allow_unencrypted` is `true`. A stream without one uses
+`ingest.passphrase`.
 The SLS 1.5.2 schema has no passphrase column, so an import carries none.
 
 Verified by `crates/server/tests/passphrase.rs`: the configured passphrase accepts a
@@ -277,7 +279,9 @@ that would invalidate them all.
 | `max_bitrate_kbps` | `0` | Per-stream bitrate limit. `0` disables it. |
 | `bitrate_window` | `"5s"` | Measurement window. |
 | `bitrate_action` | `"warn"` | `warn` or `disconnect`. |
-| `takeover` | `"same_ip"` | `never`, `same_ip` or `always`. `same_ip` lets a reconnect after a network change through while a different source cannot hijack a live stream. |
+
+Which publisher may replace a live one is set per stream, through the stream
+API (see `docs/API.md`): never, from the same source address, or always.
 
 ## Validation rules
 

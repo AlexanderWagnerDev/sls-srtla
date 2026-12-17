@@ -5,9 +5,9 @@
 //! against a real listener, so it covers the whole path from configuration to the
 //! key exchange.
 //!
-//! The passphrase is a listener-wide secret, not a per-stream one, because libsrt
-//! performs the key exchange on the listening socket. `passphrase_probe` in
-//! `crates/srt/examples` records that behaviour.
+//! `ingest.passphrase` is the listener's secret. A stream with a passphrase of its
+//! own uses that one instead: the listen hook sets it on the new connection,
+//! before libsrt's key exchange.
 
 use server::auth::{Auth, BruteForce};
 use server::config::Config;
@@ -36,12 +36,24 @@ fn server_with_passphrase(passphrase: &str) -> (Server, SocketAddr) {
 /// Start a server whose publisher listener requires `passphrase`, with one
 /// stream per publisher key.
 fn server_with_streams(passphrase: &str, keys: &[&str]) -> (Server, SocketAddr) {
+    let streams: Vec<(&str, Option<&str>)> = keys.iter().map(|k| (*k, None)).collect();
+    start(Some(passphrase), false, &streams)
+}
+
+/// Start a server with `listener` as `ingest.passphrase` and one stream per
+/// publisher key, each with its own passphrase or none.
+fn start(
+    listener: Option<&str>,
+    allow_unencrypted: bool,
+    streams: &[(&str, Option<&str>)],
+) -> (Server, SocketAddr) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pass.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
-    for key in keys {
+    let secrets = server::secret::SecretBox::from_bytes(&[7u8; 32]);
+    for (key, passphrase) in streams {
         store
-            .create_stream(key, None, None, None, None, 1, None, None)
+            .create_stream(key, None, None, None, None, 1, *passphrase, Some(&secrets))
             .unwrap();
     }
 
@@ -53,13 +65,13 @@ fn server_with_streams(passphrase: &str, keys: &[&str]) -> (Server, SocketAddr) 
     config.server.shutdown_grace = Duration::from_millis(20);
     config.ingest.latency_ms = 200;
     config.ingest.peer_latency_ms = 200;
-    config.ingest.passphrase = Some(passphrase.to_string());
-    config.ingest.allow_unencrypted = false;
+    config.ingest.passphrase = listener.map(str::to_string);
+    config.ingest.allow_unencrypted = allow_unencrypted;
     config.validate().unwrap();
 
     let auth = Arc::new(Auth::new(
         store.snapshot(),
-        None,
+        Some(secrets),
         BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
         BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
         BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
@@ -153,37 +165,7 @@ fn a_caller_without_a_passphrase_is_refused() {
 #[test]
 fn a_listener_without_a_passphrase_accepts_an_unencrypted_caller() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("open.db");
-    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
-    store
-        .create_stream("live_pass_test", None, None, None, None, 1, None, None)
-        .unwrap();
-    let mut config = Config::default();
-    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    config.srtla.enabled = false;
-    config.server.worker_threads = 1;
-    config.server.shutdown_grace = Duration::from_millis(20);
-    config.ingest.latency_ms = 200;
-    config.validate().unwrap();
-    let auth = Arc::new(Auth::new(
-        store.snapshot(),
-        None,
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60)),
-    ));
-    let srv = Server::start(
-        config,
-        Arc::clone(&store),
-        auth,
-        server::srtla_glue::RealPeer::new(),
-    )
-    .unwrap();
-    let (ingest, _) = srv.listen_addrs();
-    let addr = ingest.unwrap();
-    std::mem::forget(dir);
+    let (srv, addr) = start(None, true, &[("live_pass_test", None)]);
     assert!(
         connect(addr, None),
         "without a configured passphrase an unencrypted caller must connect"
@@ -217,5 +199,61 @@ fn a_handshake_refused_after_the_hook_does_not_lend_its_stream_to_the_next_publi
         .map(|e| e.publisher_key.clone())
         .collect();
     assert_eq!(live, vec!["live_pass_b".to_string()]);
+    srv.shutdown();
+}
+
+#[test]
+fn a_streams_own_passphrase_replaces_the_listeners_for_that_stream() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = start(
+        Some("listener secret pass"),
+        false,
+        &[
+            ("live_pass_own", Some("stream secret pass")),
+            ("live_pass_shared", None),
+        ],
+    );
+    assert!(
+        connect_as(addr, "live_pass_own", Some("stream secret pass")).is_some(),
+        "the stream's passphrase must connect to that stream"
+    );
+    assert!(
+        connect_as(addr, "live_pass_own", Some("listener secret pass")).is_none(),
+        "the listener's passphrase must not open a stream that has its own"
+    );
+    assert!(
+        connect_as(addr, "live_pass_shared", Some("stream secret pass")).is_none(),
+        "one stream's passphrase must not open another stream"
+    );
+    assert!(
+        connect_as(addr, "live_pass_shared", Some("listener secret pass")).is_some(),
+        "a stream without its own passphrase keeps the listener's"
+    );
+    srv.shutdown();
+}
+
+#[test]
+fn a_streams_passphrase_is_required_even_where_unencrypted_publishers_are_allowed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = start(
+        None,
+        true,
+        &[
+            ("live_pass_own", Some("stream secret pass")),
+            ("live_pass_open", None),
+        ],
+    );
+    assert!(
+        connect_as(addr, "live_pass_own", None).is_none(),
+        "an unencrypted caller must not reach a stream with a passphrase"
+    );
+    assert!(
+        connect_as(addr, "live_pass_own", Some("stream secret pass")).is_some(),
+        "the stream's passphrase must connect"
+    );
+    assert!(
+        connect_as(addr, "live_pass_open", None).is_some(),
+        "a stream without a passphrase stays open on an open listener"
+    );
     srv.shutdown();
 }

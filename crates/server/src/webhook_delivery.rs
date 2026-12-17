@@ -53,7 +53,9 @@ pub struct WebhookHandle {
     tx: Sender<Delivery>,
     counters: Arc<WebhookCounters>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Taken by the first `shutdown`; the handle is shared, so it may be
+    /// called through any of its `Arc`s.
+    thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl WebhookHandle {
@@ -110,11 +112,12 @@ impl WebhookHandle {
     }
 
     /// Stop the delivery thread, draining what is already queued.
-    pub fn shutdown(mut self) {
+    pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Dropping the sender closes the channel once the queue is drained by the
-        // worker's loop.
-        if let Some(thread) = self.thread.take() {
+        // The worker delivers what is queued, for at most `SHUTDOWN_DRAIN`,
+        // then returns.
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
     }
@@ -137,9 +140,12 @@ pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> 
         tx,
         counters,
         stop,
-        thread: Some(thread),
+        thread: parking_lot::Mutex::new(Some(thread)),
     })
 }
+
+/// How long a shutdown waits for queued webhooks, such as `server.shutdown`.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 fn run(
     rx: Receiver<Delivery>,
@@ -165,8 +171,23 @@ fn run(
     // delivery waits in this vector with its next attempt time.
     let mut pending: Vec<(Instant, Delivery)> = Vec::new();
 
-    while !stop.load(Ordering::Relaxed) || !pending.is_empty() {
+    // Set once `stop` is seen: what is queued or waiting for a retry by then
+    // is still delivered, until this deadline.
+    let mut drain_until: Option<Instant> = None;
+    loop {
         let now = Instant::now();
+        if stop.load(Ordering::Relaxed) {
+            let until = *drain_until.get_or_insert(now + SHUTDOWN_DRAIN);
+            if pending.is_empty() && rx.is_empty() {
+                break;
+            }
+            if now >= until {
+                let left = pending.len() + rx.len();
+                counters.dropped.fetch_add(left as u64, Ordering::Relaxed);
+                tracing::warn!(left, "webhooks not delivered before shutdown");
+                break;
+            }
+        }
         let mut due: Vec<Delivery> = Vec::new();
         pending.retain(|(at, d)| {
             if *at <= now {
@@ -335,6 +356,45 @@ mod tests {
         }
         assert_eq!(delivered, 1);
         handle.shutdown();
+    }
+
+    #[test]
+    fn an_event_queued_right_before_shutdown_is_still_delivered() {
+        // `server.shutdown` is published just before the queue shuts down, and
+        // the handle is shared: shutting down through one `Arc` must deliver it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let (_dir, store) = store();
+        store
+            .create_webhook(
+                &format!("http://{addr}/hook"),
+                &["server.shutdown".to_string()],
+                None,
+            )
+            .unwrap();
+        let handle = Arc::new(spawn(16, Duration::from_secs(5)).unwrap());
+        let other_owner = Arc::clone(&handle);
+        handle.publish(
+            &store,
+            Event::new(webhooks::EventKind::ServerShutdown, None, None),
+        );
+        handle.shutdown();
+        assert_eq!(
+            handle.counters().snapshot().1,
+            1,
+            "delivered before shutdown returned"
+        );
+        assert!(server.join().unwrap().contains("server.shutdown"));
+        drop(other_owner);
     }
 
     #[test]

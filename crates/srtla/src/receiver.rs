@@ -136,7 +136,7 @@ const DUPLICATE_WINDOW_WORDS: usize = DUPLICATE_WINDOW_BITS / 64;
 /// observation, so a packet arriving just before it is still credited.
 const UNIQUE_BACKWARD: usize = DUPLICATE_WINDOW_BITS / 2;
 
-/// Distance behind the highest number at which the unique window re-anchors.
+/// Distance behind the highest number at which a window re-anchors.
 ///
 /// That far back the number cannot be a reorder of the current SRT session:
 /// a sender keeps its SRTLA group and links when its SRT caller reconnects,
@@ -221,6 +221,12 @@ impl SequenceWindow {
             self.base = sequence;
             self.highest = sequence;
             self.set_bit(0);
+            return Arrival::New;
+        }
+        // Far behind the highest number it is a new SRT session on a retained
+        // link, not a reorder: start over there, as the unique window does.
+        if sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR {
+            self.anchor(sequence);
             return Arrival::New;
         }
         let late = sequence_distance(sequence, self.highest) < 0;
@@ -710,10 +716,11 @@ impl IntoIterator for Actions {
 
 /// A direct-mapped token bucket per source IP.
 ///
-/// The table is fixed-size: colliding addresses share a bucket, which can only
-/// make limiting stricter for one of them, and the table cannot be grown by an
-/// attacker. The table index comes from a randomly keyed hash, so an attacker
-/// cannot aim at a victim's bucket.
+/// The table is fixed-size, so an attacker cannot grow it. Two addresses that
+/// map to the same slot evict each other, and the newcomer starts with a full
+/// burst: alternating between them gets more than one address's budget. The
+/// index comes from a randomly keyed hash, so such a pair cannot be chosen on
+/// purpose, and an attacker cannot aim at a victim's bucket either.
 #[derive(Debug)]
 struct RateLimiter {
     slots: Vec<Option<RateSlot>>,
@@ -1894,6 +1901,27 @@ mod tests {
         assert!(window.observe_unique(5_000), "a new session is credited");
         assert!(!window.observe_unique(5_000), "duplicates still rejected");
         assert!(window.observe_unique(5_001));
+    }
+
+    #[test]
+    fn link_window_reanchors_on_a_new_sequence_space() {
+        // The SRTLA group and its links outlive an SRT reconnect; the new SRT
+        // session's numbers must not all count as reordered on the link.
+        let mut window = SequenceWindow::new();
+        for sequence in 1_000_000..1_000_010 {
+            assert_eq!(window.observe(sequence), Arrival::New);
+        }
+        assert_eq!(window.observe(5_000), Arrival::New, "a new session");
+        assert_eq!(window.observe(5_001), Arrival::New);
+        assert_eq!(window.observe(5_001), Arrival::Duplicate);
+        assert_eq!(
+            window.observe(4_990),
+            Arrival::Reordered,
+            "late in the new session"
+        );
+        // A reorder within the window is still one.
+        assert_eq!(window.observe(5_003), Arrival::New);
+        assert_eq!(window.observe(5_002), Arrival::Reordered);
     }
 
     #[test]

@@ -859,15 +859,7 @@ impl Store {
         if publisher_key.trim().is_empty() {
             return Err(DbError::Invalid("publisher_key must not be empty".into()));
         }
-        let passphrase_enc = match (passphrase, secrets) {
-            (Some(p), Some(s)) if !p.is_empty() => Some(s.seal(p)?),
-            (Some(_), None) => {
-                return Err(DbError::Invalid(
-                    "a passphrase needs an encryption key (secret.key_file)".into(),
-                ));
-            }
-            _ => None,
-        };
+        let passphrase_enc = seal_passphrase(passphrase, secrets)?;
         // One transaction for the stream and its player keys: a taken player key
         // rolls the stream back instead of leaving it behind without players.
         let mut conn = self.conn.lock();
@@ -1235,15 +1227,7 @@ impl Store {
             )?;
         }
         if let Some(v) = passphrase {
-            let enc = match (v, secrets) {
-                (Some(p), Some(s)) if !p.is_empty() => Some(s.seal(p)?),
-                (Some(_), None) => {
-                    return Err(DbError::Invalid(
-                        "a passphrase needs an encryption key (secret.key_file)".into(),
-                    ));
-                }
-                _ => None,
-            };
+            let enc = seal_passphrase(v, secrets)?;
             changed += conn.execute("UPDATE streams SET passphrase_enc = ?1, updated_at = datetime('now') WHERE id = ?2", params![enc, id])?;
         }
         if changed == 0 {
@@ -1409,6 +1393,31 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Encrypt a stream passphrase for storage; an empty one clears it.
+///
+/// The listen hook sets it on the publisher's connection, so it must be one
+/// libsrt accepts (10..79 bytes): a stream with another length could never
+/// connect.
+fn seal_passphrase(
+    passphrase: Option<&str>,
+    secrets: Option<&SecretBox>,
+) -> Result<Option<Vec<u8>>, DbError> {
+    let Some(p) = passphrase.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if !(10..=79).contains(&p.len()) {
+        return Err(DbError::Invalid(
+            "passphrase must be 10..79 bytes (libsrt's limit)".into(),
+        ));
+    }
+    let Some(s) = secrets else {
+        return Err(DbError::Invalid(
+            "a passphrase needs an encryption key (secret.key_file)".into(),
+        ));
+    };
+    Ok(Some(s.seal(p)?))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> {

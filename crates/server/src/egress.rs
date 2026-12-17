@@ -30,6 +30,9 @@ pub struct AcceptedPlayer {
     pub latency_ms: u32,
 }
 
+/// A player connects with the egress listener's own settings.
+impl crate::handshake::Admitted for AcceptedPlayer {}
+
 /// Admission for players.
 #[derive(Debug)]
 pub struct PlayerGate {

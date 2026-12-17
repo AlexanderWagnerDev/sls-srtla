@@ -25,6 +25,11 @@ First working implementation. Pre-release: see
   name `live`, not by the stream's publisher key. A NOALBS instance must use
   `live` as its publisher name; the publisher key stays in `stats.v1` and in
   the API routes.
+- `limits.takeover` is gone. It was never read: the takeover policy is the
+  stream's own (`takeover` in the stream API). A config file that still
+  contains the key stops the start.
+- A stream's own passphrase is now enforced (see Changed); a stream
+  passphrase outside 10..79 bytes is refused by the API.
 
 ### Added
 
@@ -156,6 +161,11 @@ First working implementation. Pre-release: see
   and there are no container images. A GitHub Release carries the source
   tarball, the SBOM, SHA-256 checksums and the CHANGELOG section; operators
   build `sls-srtla` from source.
+- `ingest`: a stream's passphrase is applied. The listen hook sets it on the
+  publisher's connection before libsrt's key exchange, in place of
+  `ingest.passphrase`, and an unencrypted caller is refused for that stream
+  even where `allow_unencrypted` is `true`. Before, it was stored but never
+  used.
 
 ### Fixed
 
@@ -230,6 +240,17 @@ First working implementation. Pre-release: see
   error instead of a wrapped value (release) or a panic (debug).
 - `worker`: a player that left between accept and hand-off stayed in the
   registry and kept its slot.
+- Webhooks: `server.shutdown` was lost. The queue was shut down only if its
+  `Arc` could be unwrapped, which never happened, so the process exited
+  before the event was sent. Shutdown now delivers what is queued, for at
+  most 5 s.
+- `srtla`: after an SRT reconnect on a retained group, a link's sequence
+  window did not move to the new SRT session, so every packet could count as
+  reordered and demote the link. It re-anchors like the group's unique window.
+- `srtla`: the public socket is read in batches of 256 datagrams, so a flood
+  cannot starve the timers and the return path.
+- Docs: what happens at `max_groups`, the ACK reserved field and the
+  registration rate limiter's collision behaviour now match the code.
 
 ### Known gaps
 

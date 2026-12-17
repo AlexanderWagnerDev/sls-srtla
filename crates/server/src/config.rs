@@ -105,8 +105,8 @@ pub struct IngestConfig {
     pub allow_unencrypted: bool,
     /// SRT passphrase for the publisher listener.
     ///
-    /// This is a **listener-wide** secret, because libsrt performs the key
-    /// exchange on the listening socket: every stream on this port shares it. The
+    /// It applies to every stream that has no passphrase of its own; a stream's
+    /// own passphrase replaces it for that stream's publishers. The
     /// environment variable `SLS_INGEST_PASSPHRASE` overrides it, which keeps
     /// the secret out of the configuration file.
     pub passphrase: Option<String>,
@@ -388,8 +388,6 @@ pub struct LimitsConfig {
     pub bitrate_window: Duration,
     /// What to do when the limit is exceeded.
     pub bitrate_action: BitrateAction,
-    /// Takeover policy for a second publisher with the same key.
-    pub takeover: TakeoverPolicy,
 }
 
 impl Default for LimitsConfig {
@@ -398,7 +396,6 @@ impl Default for LimitsConfig {
             max_bitrate_kbps: 0,
             bitrate_window: Duration::from_secs(5),
             bitrate_action: BitrateAction::Warn,
-            takeover: TakeoverPolicy::SameIp,
         }
     }
 }
@@ -409,19 +406,6 @@ impl Default for LimitsConfig {
 pub enum BitrateAction {
     Warn,
     Disconnect,
-}
-
-/// Publisher takeover policy (`SERVER-ARCHITECTURE` §6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TakeoverPolicy {
-    /// A second publisher is refused while the first is live.
-    Never,
-    /// A publisher from the same source IP may take over: a reconnect after a
-    /// network change must not be blocked by a dead session.
-    SameIp,
-    /// Any authenticated publisher may take over.
-    Always,
 }
 
 /// A configuration problem.
@@ -682,6 +666,5 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.ingest.listen, cfg.ingest.listen);
         assert_eq!(back.server.shutdown_grace, cfg.server.shutdown_grace);
-        assert_eq!(back.limits.takeover, cfg.limits.takeover);
     }
 }

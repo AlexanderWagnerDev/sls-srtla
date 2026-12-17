@@ -476,7 +476,7 @@ fn a_passphrase_is_required_to_be_encrypted_not_plaintext() {
         None,
         None,
         1,
-        Some("hunter2"),
+        Some("hunter2 hunter2"),
         None,
     );
     assert!(
@@ -492,6 +492,23 @@ fn a_passphrase_is_required_to_be_encrypted_not_plaintext() {
         )
         .ok();
     assert!(plain.is_none(), "no row should have been written");
+}
+
+#[test]
+fn a_stream_passphrase_outside_libsrts_length_is_refused() {
+    // The listen hook sets the stream's passphrase on the connection; one that
+    // libsrt refuses would leave the stream unable to ever connect.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("len.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let secrets = server::secret::SecretBox::from_bytes(&[3u8; 32]);
+    let create = |key: &str, pass: &str| {
+        store.create_stream(key, None, None, None, None, 1, Some(pass), Some(&secrets))
+    };
+    assert!(create("live_short", "too short").is_err(), "9 bytes");
+    assert!(create("live_long", &"x".repeat(80)).is_err(), "80 bytes");
+    assert!(create("live_min", "ten bytes!").is_ok(), "10 bytes");
+    assert!(create("live_max", &"x".repeat(79)).is_ok(), "79 bytes");
 }
 
 #[test]

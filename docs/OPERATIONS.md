@@ -214,7 +214,7 @@ The SRT rejection reason carries an HTTP-like status:
 | 401 | No stream id. |
 | 403 | Unknown publisher key, inactive stream, or a player key used on the ingest port. |
 | 404 | A player asked for a stream that is not live. |
-| 409 | A second publisher with the same key from a different IP, with `takeover = never` or `same_ip`. |
+| 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
 | 429 | The stream limit, the player limit or the brute-force ban. |
 | 503 | A passphrase is configured but the encryption key is missing. |
 
