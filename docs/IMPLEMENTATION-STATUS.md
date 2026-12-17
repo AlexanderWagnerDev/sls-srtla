@@ -19,7 +19,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 123 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 124 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |

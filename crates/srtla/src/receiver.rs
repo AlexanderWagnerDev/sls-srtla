@@ -229,20 +229,21 @@ impl SequenceWindow {
     }
 
     /// Whether `sequence` starts a new sequence space: far behind the highest
-    /// number, shortly after a handshake. Uses up one armed observation.
-    fn starts_new_space(&mut self, sequence: u32) -> bool {
+    /// number, shortly after a handshake, and not a retransmission - a new
+    /// session does not open with one. Uses up one armed observation.
+    fn starts_new_space(&mut self, sequence: u32, retransmission: bool) -> bool {
         if self.armed == 0 {
             return false;
         }
         self.armed -= 1;
-        sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR
+        !retransmission && sequence_distance(sequence, self.highest) < -UNIQUE_REANCHOR
     }
 
     /// Record one sequence number and classify it.
     ///
     /// A number older than the window is `Reordered`: with a bounded window it
     /// cannot be classified any more, but it did arrive late.
-    fn observe(&mut self, sequence: u32) -> Arrival {
+    fn observe(&mut self, sequence: u32, retransmission: bool) -> Arrival {
         let sequence = sequence & SRT_SEQUENCE_MASK;
         if !self.initialized {
             self.initialized = true;
@@ -253,7 +254,7 @@ impl SequenceWindow {
         }
         // A new SRT session on a retained link, not a reorder: start over
         // there, as the unique window does.
-        if self.starts_new_space(sequence) {
+        if self.starts_new_space(sequence, retransmission) {
             self.anchor(sequence);
             return Arrival::New;
         }
@@ -285,13 +286,13 @@ impl SequenceWindow {
     /// number shortly after an SRT handshake: then it belongs to a new SRT
     /// sequence space on a retained group, and the window re-anchors on it
     /// instead of staying useless.
-    fn observe_unique(&mut self, sequence: u32) -> bool {
+    fn observe_unique(&mut self, sequence: u32, retransmission: bool) -> bool {
         let sequence = sequence & SRT_SEQUENCE_MASK;
         if !self.initialized {
             self.anchor(sequence);
             return true;
         }
-        let new_space = self.starts_new_space(sequence);
+        let new_space = self.starts_new_space(sequence, retransmission);
         if sequence_distance(sequence, self.highest) > 0 {
             self.highest = sequence;
         }
@@ -497,7 +498,7 @@ impl Link {
             self.close_quality_window(now);
         }
         self.packets += 1;
-        let arrival = self.sequence_window.observe(sequence);
+        let arrival = self.sequence_window.observe(sequence, retransmission);
         match arrival {
             Arrival::Duplicate => self.duplicates += 1,
             Arrival::Reordered => self.reordered += 1,
@@ -1271,15 +1272,18 @@ impl Receiver {
         }
         // Cross-link deduplication comes before the link is borrowed: the
         // first link to deliver a sequence number owns its bytes.
-        let unique = is_data && group.unique_window.observe_unique(srt_sequence(bytes));
+        // SRT marks a retransmitted packet with bit 26 of the message-number
+        // word, which is bit 2 of byte 4 (third_party/srt/srtcore/packet.h).
+        let retransmission = is_data && bytes.get(4).is_some_and(|b| b & 0x04 != 0);
+        let unique = is_data
+            && group
+                .unique_window
+                .observe_unique(srt_sequence(bytes), retransmission);
         let Some(link) = group.links.get_mut(&from) else {
             return;
         };
         link.last_seen = now;
         if is_data {
-            // SRT marks a retransmitted packet with bit 26 of the message-number
-            // word, which is bit 2 of byte 4 (third_party/srt/srtcore/packet.h).
-            let retransmission = bytes.get(4).is_some_and(|b| b & 0x04 != 0);
             if retransmission {
                 link.retrans += 1;
             }
@@ -1851,32 +1855,32 @@ mod tests {
     #[test]
     fn duplicate_window_is_bounded_and_slides() {
         let mut window = SequenceWindow::new();
-        assert_eq!(window.observe(100), Arrival::New);
-        assert_eq!(window.observe(100), Arrival::Duplicate);
+        assert_eq!(window.observe(100, false), Arrival::New);
+        assert_eq!(window.observe(100, false), Arrival::Duplicate);
         let ahead = 100 + DUPLICATE_WINDOW_BITS as u32;
         assert_eq!(
-            window.observe(ahead),
+            window.observe(ahead, false),
             Arrival::New,
             "a new number ahead of the window"
         );
         assert_eq!(
-            window.observe(100),
+            window.observe(100, false),
             Arrival::Reordered,
             "a number that left the window is late, not a claimed duplicate"
         );
-        assert_eq!(window.observe(ahead), Arrival::Duplicate);
+        assert_eq!(window.observe(ahead, false), Arrival::Duplicate);
     }
 
     #[test]
     fn duplicate_window_handles_sequence_wraparound() {
         let mut window = SequenceWindow::new();
         for sequence in [0x7FFF_FFFE, 0x7FFF_FFFF, 0, 1, 2] {
-            assert_eq!(window.observe(sequence), Arrival::New);
+            assert_eq!(window.observe(sequence, false), Arrival::New);
         }
-        assert_eq!(window.observe(0x7FFF_FFFF), Arrival::Duplicate);
-        assert_eq!(window.observe(0), Arrival::Duplicate);
+        assert_eq!(window.observe(0x7FFF_FFFF, false), Arrival::Duplicate);
+        assert_eq!(window.observe(0, false), Arrival::Duplicate);
         assert_eq!(
-            window.observe(0x7FFF_FFFD),
+            window.observe(0x7FFF_FFFD, false),
             Arrival::Reordered,
             "older than the window"
         );
@@ -1885,62 +1889,74 @@ mod tests {
     #[test]
     fn unique_window_counts_each_number_once() {
         let mut window = SequenceWindow::new();
-        assert!(window.observe_unique(100));
-        assert!(!window.observe_unique(100), "a repeat is not unique");
-        assert!(window.observe_unique(105));
+        assert!(window.observe_unique(100, false));
+        assert!(!window.observe_unique(100, false), "a repeat is not unique");
+        assert!(window.observe_unique(105, false));
         assert!(
-            window.observe_unique(102),
+            window.observe_unique(102, false),
             "a late but unseen number is still the first delivery"
         );
-        assert!(!window.observe_unique(102));
+        assert!(!window.observe_unique(102, false));
     }
 
     #[test]
     fn unique_window_handles_sequence_wraparound() {
         let mut window = SequenceWindow::new();
         for sequence in [0x7FFF_FFFE, 0x7FFF_FFFF, 0, 1] {
-            assert!(window.observe_unique(sequence), "{sequence} is new");
+            assert!(window.observe_unique(sequence, false), "{sequence} is new");
         }
-        assert!(!window.observe_unique(0), "0 was delivered before the wrap");
-        assert!(!window.observe_unique(0x7FFF_FFFF));
-        assert!(window.observe_unique(2));
+        assert!(
+            !window.observe_unique(0, false),
+            "0 was delivered before the wrap"
+        );
+        assert!(!window.observe_unique(0x7FFF_FFFF, false));
+        assert!(window.observe_unique(2, false));
     }
 
     #[test]
     fn unique_window_is_bounded_and_claims_nothing_it_cannot_prove() {
         let mut window = SequenceWindow::new();
-        assert!(window.observe_unique(10));
+        assert!(window.observe_unique(10, false));
         let ahead = 10 + DUPLICATE_WINDOW_BITS as u32 + 5;
-        assert!(window.observe_unique(ahead));
+        assert!(window.observe_unique(ahead, false));
         assert!(
-            !window.observe_unique(15),
+            !window.observe_unique(15, false),
             "a number that left the window is unknown, not claimed"
         );
-        assert!(!window.observe_unique(ahead), "the window still remembers");
+        assert!(
+            !window.observe_unique(ahead, false),
+            "the window still remembers"
+        );
     }
 
     #[test]
     fn unique_window_keeps_room_behind_the_first_sequence() {
         let mut window = SequenceWindow::new();
-        assert!(window.observe_unique(100));
+        assert!(window.observe_unique(100, false));
         assert!(
-            window.observe_unique(99),
+            window.observe_unique(99, false),
             "a late number behind the first is still the first delivery"
         );
-        assert!(!window.observe_unique(99), "its repeat is not");
+        assert!(!window.observe_unique(99, false), "its repeat is not");
     }
 
     #[test]
     fn unique_window_reanchors_on_a_new_sequence_space() {
         let mut window = SequenceWindow::new();
-        assert!(window.observe_unique(1_000_000));
-        assert!(!window.observe_unique(1_000_000));
+        assert!(window.observe_unique(1_000_000, false));
+        assert!(!window.observe_unique(1_000_000, false));
         // A reconnected SRT caller starts at a random sequence number, far
         // behind the retained window of the SRTLA group.
         window.arm();
-        assert!(window.observe_unique(5_000), "a new session is credited");
-        assert!(!window.observe_unique(5_000), "duplicates still rejected");
-        assert!(window.observe_unique(5_001));
+        assert!(
+            window.observe_unique(5_000, false),
+            "a new session is credited"
+        );
+        assert!(
+            !window.observe_unique(5_000, false),
+            "duplicates still rejected"
+        );
+        assert!(window.observe_unique(5_001, false));
     }
 
     #[test]
@@ -1949,20 +1965,20 @@ mod tests {
         // session's numbers must not all count as reordered on the link.
         let mut window = SequenceWindow::new();
         for sequence in 1_000_000..1_000_010 {
-            assert_eq!(window.observe(sequence), Arrival::New);
+            assert_eq!(window.observe(sequence, false), Arrival::New);
         }
         window.arm();
-        assert_eq!(window.observe(5_000), Arrival::New, "a new session");
-        assert_eq!(window.observe(5_001), Arrival::New);
-        assert_eq!(window.observe(5_001), Arrival::Duplicate);
+        assert_eq!(window.observe(5_000, false), Arrival::New, "a new session");
+        assert_eq!(window.observe(5_001, false), Arrival::New);
+        assert_eq!(window.observe(5_001, false), Arrival::Duplicate);
         assert_eq!(
-            window.observe(4_990),
+            window.observe(4_990, false),
             Arrival::Reordered,
             "late in the new session"
         );
         // A reorder within the window is still one.
-        assert_eq!(window.observe(5_003), Arrival::New);
-        assert_eq!(window.observe(5_002), Arrival::Reordered);
+        assert_eq!(window.observe(5_003, false), Arrival::New);
+        assert_eq!(window.observe(5_002, false), Arrival::Reordered);
     }
 
     #[test]
@@ -1972,13 +1988,31 @@ mod tests {
         let mut link = SequenceWindow::new();
         let mut unique = SequenceWindow::new();
         for sequence in 100_000..=104_000 {
-            link.observe(sequence);
-            unique.observe_unique(sequence);
+            link.observe(sequence, false);
+            unique.observe_unique(sequence, false);
         }
-        assert_eq!(link.observe(101_500), Arrival::Reordered);
-        assert_eq!(link.observe(104_000), Arrival::Duplicate);
-        assert!(!unique.observe_unique(101_500));
-        assert!(!unique.observe_unique(104_000), "still a duplicate");
+        assert_eq!(link.observe(101_500, false), Arrival::Reordered);
+        assert_eq!(link.observe(104_000, false), Arrival::Duplicate);
+        assert!(!unique.observe_unique(101_500, false));
+        assert!(!unique.observe_unique(104_000, false), "still a duplicate");
+    }
+
+    #[test]
+    fn a_retransmission_does_not_reanchor_an_armed_window() {
+        // Shortly after a handshake, a marked retransmission far behind is
+        // still a late packet: a new session never opens with one.
+        let mut link = SequenceWindow::new();
+        let mut unique = SequenceWindow::new();
+        link.arm();
+        unique.arm();
+        for sequence in [5_000, 6_100] {
+            link.observe(sequence, false);
+            unique.observe_unique(sequence, false);
+        }
+        assert_eq!(link.observe(5_000, true), Arrival::Reordered);
+        assert_eq!(link.observe(6_100, false), Arrival::Duplicate);
+        assert!(!unique.observe_unique(5_000, true));
+        assert!(!unique.observe_unique(6_100, false));
     }
 
     #[test]
