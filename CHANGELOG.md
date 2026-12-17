@@ -29,7 +29,10 @@ First working implementation. Pre-release: see
   stream's own (`takeover` in the stream API). A config file that still
   contains the key stops the start.
 - A stream's own passphrase is now enforced (see Changed); a stream
-  passphrase outside 10..79 bytes is refused by the API.
+  passphrase outside 10..79 bytes is refused by the API. A stream that
+  already stores a shorter one refuses every publisher until it gets a new
+  passphrase, or `""` / `null`, through `PATCH /api/v1/streams/{id}`; the API
+  never returns the stored value, so set it again rather than look it up.
 
 ### Added
 
@@ -253,6 +256,8 @@ First working implementation. Pre-release: see
   request in flight is cut off at the drain deadline.
 - API: a stream update with a refused passphrase no longer applies the
   other fields of the same request.
+- API: `null` in a stream `PATCH` now clears the field, as documented;
+  before, it was read as an omitted field and changed nothing.
 - `srtla`: the public socket is read in batches of 256 datagrams, so a flood
   cannot starve the timers and the return path.
 - Docs: what happens at `max_groups`, the ACK reserved field and the
