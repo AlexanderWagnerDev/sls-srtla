@@ -179,8 +179,32 @@ impl Server {
             .local_addr()
             .map_err(|e| StartError::Srt(format!("ingest local address: {e}")))?;
 
+        // Player listener.
+        let player_gate = Arc::new(PlayerGate::new(
+            Arc::clone(&auth),
+            Arc::clone(&registry),
+            config.egress.max_players_total,
+            config.egress.latency_ms,
+            config.egress.min_latency_ms,
+            config.egress.max_latency_ms,
+            config.egress.max_players_per_stream,
+        ));
+        let egress = Egress::bind(
+            config.egress.listen,
+            &config.ingest_options(),
+            config.egress.backlog,
+            player_gate,
+        )
+        .map_err(|e| StartError::Srt(e.to_string()))?;
+        let egress = Arc::new(egress);
+        let egress_addr = egress
+            .local_addr()
+            .map_err(|e| StartError::Srt(format!("egress local address: {e}")))?;
+
         // Internal listener for SRTLA groups. Loopback only, and every peer must be
         // a known group port: a local process cannot impersonate a publisher.
+        // Bound after the public listeners: on an ephemeral port it could
+        // otherwise take the port configured for one of them.
         let internal = if config.srtla.enabled {
             let port = if config.srtla.internal_port == 0 {
                 0
@@ -218,28 +242,6 @@ impl Server {
         } else {
             None
         };
-
-        // Player listener.
-        let player_gate = Arc::new(PlayerGate::new(
-            Arc::clone(&auth),
-            Arc::clone(&registry),
-            config.egress.max_players_total,
-            config.egress.latency_ms,
-            config.egress.min_latency_ms,
-            config.egress.max_latency_ms,
-            config.egress.max_players_per_stream,
-        ));
-        let egress = Egress::bind(
-            config.egress.listen,
-            &config.ingest_options(),
-            config.egress.backlog,
-            player_gate,
-        )
-        .map_err(|e| StartError::Srt(e.to_string()))?;
-        let egress = Arc::new(egress);
-        let egress_addr = egress
-            .local_addr()
-            .map_err(|e| StartError::Srt(format!("egress local address: {e}")))?;
 
         tracing::info!(
             ingest = %ingest_addr,
@@ -587,9 +589,11 @@ fn spawn_accept_ingest(
             while !stop.load(Ordering::Relaxed) {
                 match ingest.accept() {
                     Ok((socket, accepted, _peer)) => {
-                        let stream_id = accepted.stream.id;
-                        let stream_counters = counters.get_or_create(stream_id);
+                        let handshake = socket.as_raw();
+                        let stream_counters = counters.get_or_create(accepted.stream.id);
                         ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
+                        // Registered now: the publisher holds the slot from here on.
+                        ingest.gate().release_slot(handshake);
                     }
                     Err(e) if e.is(srt::ffi::SRT_EASYNCRCV) => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -625,7 +629,6 @@ fn spawn_accept_egress(
                                 egress::hand_off(&workers, accepted, session, socket, &registry);
                             }
                             None => {
-                                egress.gate().release();
                                 let _ = socket.close();
                             }
                         }

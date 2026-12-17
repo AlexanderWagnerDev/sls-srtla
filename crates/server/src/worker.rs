@@ -328,7 +328,11 @@ impl Worker {
         // inherited by every accepted player; only the send-sync flag can still be
         // changed here.
         if let Err(e) = socket.set_bool(srt::ffi::SRTO_SNDSYN, false) {
+            // Usually a player that left between accept and hand-off. Its slot
+            // was taken at admission and must be given back; the socket closes
+            // when it is dropped here.
             tracing::warn!(error = %e, "cannot make a player socket non-blocking");
+            self.registry.remove_player(&entry, &session);
             return;
         }
         let now = Instant::now();
@@ -822,5 +826,40 @@ mod tests {
         handle.send(Command::DropPublisher { stream_id: 1 });
         std::thread::sleep(Duration::from_millis(100));
         handle.send(Command::Shutdown);
+    }
+
+    #[test]
+    fn a_player_whose_socket_cannot_be_set_up_leaves_the_registry() {
+        let registry = Arc::new(Registry::new(
+            100,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let session = registry
+            .add_player(&entry, "play_x", "127.0.0.1".parse().unwrap(), 120, 0, 10)
+            .unwrap();
+        assert_eq!(registry.player_total(), 1);
+        // A closed socket refuses every option change, like one whose peer left
+        // between accept and hand-off.
+        let socket = Socket::new().unwrap();
+        socket.close();
+        let (handle, thread) = spawn(worker_config(2), Arc::clone(&registry)).unwrap();
+        handle.send(Command::AddPlayer {
+            entry,
+            session,
+            socket,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.player_total() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            registry.player_total(),
+            0,
+            "a player the worker could not take must not stay in the registry"
+        );
+        handle.send(Command::Shutdown);
+        thread.join().unwrap();
     }
 }

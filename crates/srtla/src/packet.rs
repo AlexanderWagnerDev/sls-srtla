@@ -28,6 +28,10 @@ pub const ACK_MAX_LEN: usize = ACK_HEADER_LEN + 4 * ACK_MAX_SEQS;
 /// Length of the timestamped KEEPALIVE.
 pub const KEEPALIVE_TIMESTAMP_LEN: usize = 10;
 
+/// Length of the 32-byte KEEPALIVE form: echoed like the others, but it
+/// carries no statistics that this receiver reads.
+pub const KEEPALIVE_32_LEN: usize = 32;
+
 /// Length of the extended KEEPALIVE.
 pub const KEEPALIVE_EXTENDED_LEN: usize = 38;
 
@@ -36,6 +40,9 @@ pub const KEEPALIVE_EXTENDED_MAGIC: u16 = 0xC01F;
 
 /// Version of the extended KEEPALIVE statistics.
 pub const KEEPALIVE_EXTENDED_VERSION: u16 = 0x0001;
+
+/// Every type in this range belongs to SRTLA, implemented or not.
+pub const SRTLA_TYPE_RANGE: std::ops::RangeInclusive<u16> = 0x9000..=0x92FF;
 
 /// KEEPALIVE: a bare type, an optional timestamp, or extended statistics.
 pub const TYPE_KEEPALIVE: u16 = 0x9000;
@@ -179,6 +186,8 @@ pub fn classify(datagram: &[u8]) -> Datagram<'_> {
             Ok(packet) => Datagram::Srtla(packet),
             Err(_) => Datagram::Drop,
         },
+        // The rest of the SRTLA range: not implemented here, and not SRT either.
+        None if SRTLA_TYPE_RANGE.contains(&ty) => Datagram::Drop,
         None => {
             if datagram.len() >= SRT_HEADER_LEN {
                 Datagram::SrtControl(datagram)
@@ -273,7 +282,9 @@ pub struct Keepalive<'a> {
 impl<'a> Keepalive<'a> {
     fn parse(datagram: &'a [u8]) -> Result<Self, ParseError> {
         match datagram.len() {
-            2 | KEEPALIVE_TIMESTAMP_LEN | KEEPALIVE_EXTENDED_LEN => Ok(Self { raw: datagram }),
+            2 | KEEPALIVE_TIMESTAMP_LEN | KEEPALIVE_32_LEN | KEEPALIVE_EXTENDED_LEN => {
+                Ok(Self { raw: datagram })
+            }
             len => Err(ParseError::BadLength {
                 ty: TYPE_KEEPALIVE,
                 len,
@@ -613,7 +624,7 @@ mod tests {
 
     #[test]
     fn reg_fmt_03_keepalive_wrong_length_is_rejected() {
-        for len in [0, 1, 3, 4, 9, 11, 37, 39, 100] {
+        for len in [0, 1, 3, 4, 9, 11, 31, 33, 37, 39, 100] {
             let mut datagram = vec![0u8; len];
             if len >= 2 {
                 datagram[0..2].copy_from_slice(&TYPE_KEEPALIVE.to_be_bytes());
@@ -621,6 +632,45 @@ mod tests {
             assert!(
                 SrtlaPacket::parse(&datagram).is_err(),
                 "KEEPALIVE of {len} bytes must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn reg_fmt_03_keepalive_32_is_echoed_like_the_other_forms() {
+        // `docs/SRTLA.md` lists 2, 10, 32 and 38 bytes as valid KEEPALIVEs.
+        let mut datagram = [0u8; 32];
+        datagram[0..2].copy_from_slice(&TYPE_KEEPALIVE.to_be_bytes());
+        datagram[2..10].copy_from_slice(&7u64.to_be_bytes());
+        match classify(&datagram) {
+            Datagram::Srtla(SrtlaPacket::Keepalive(keepalive)) => {
+                assert_eq!(keepalive.raw(), &datagram[..], "echoed byte for byte");
+                assert_eq!(keepalive.timestamp(), Some(7));
+                assert_eq!(keepalive.stats(), None, "only the 38-byte form has stats");
+            }
+            other => panic!("a 32-byte KEEPALIVE must be accepted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_type_in_the_srtla_range_is_dropped_not_forwarded() {
+        // `0x9000..=0x92FF` belongs to SRTLA; a type there that the receiver does
+        // not implement is not an SRT control packet.
+        for ty in [0x9001u16, 0x9101, 0x91FF, 0x9203, 0x920F, 0x9213, 0x92FF] {
+            let mut datagram = [0u8; SRT_HEADER_LEN];
+            datagram[0..2].copy_from_slice(&ty.to_be_bytes());
+            assert!(
+                matches!(classify(&datagram), Datagram::Drop),
+                "type {ty:#06x} must be dropped"
+            );
+        }
+        // Real SRT control types around the range still pass.
+        for ty in [0x8002u16, 0x8FFF, 0x9300, 0xFFFF] {
+            let mut datagram = [0u8; SRT_HEADER_LEN];
+            datagram[0..2].copy_from_slice(&ty.to_be_bytes());
+            assert!(
+                matches!(classify(&datagram), Datagram::SrtControl(_)),
+                "type {ty:#06x} must be forwarded"
             );
         }
     }

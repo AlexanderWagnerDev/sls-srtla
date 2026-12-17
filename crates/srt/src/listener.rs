@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// Information libsrt hands to the pre-accept hook.
 #[derive(Debug, Clone)]
 pub struct HandshakeInfo {
+    /// The socket id libsrt gave the new connection. `srt_accept` returns the
+    /// same id, which is how a hook result is matched to its connection.
+    pub socket: srt_sys::SRTSOCKET,
     /// The address libsrt sees. For a SRTLA publisher this is the loopback
     /// socket of the group, not the uplink address; the glue maps it back.
     pub peer: Option<SocketAddr>,
@@ -257,6 +260,7 @@ unsafe extern "C" fn trampoline(
         .into_owned();
 
     let info = HandshakeInfo {
+        socket: ns,
         peer: addr,
         stream_id,
         hs_version,
@@ -318,6 +322,7 @@ mod tests {
     #[test]
     fn mode_is_read_from_prefix() {
         let info = HandshakeInfo {
+            socket: 0,
             peer: None,
             stream_id: "#!::r=abc,m=publish".into(),
             hs_version: 5,
@@ -329,6 +334,7 @@ mod tests {
     #[test]
     fn mode_without_prefix_is_none() {
         let info = HandshakeInfo {
+            socket: 0,
             peer: None,
             stream_id: "abc".into(),
             hs_version: 5,

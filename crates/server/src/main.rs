@@ -219,7 +219,6 @@ fn main() -> std::process::ExitCode {
     let shared = srv.start_webhooks();
     let maintenance = srv.spawn_maintenance();
     let api_listen = cli.api_listen.unwrap_or(config.api.listen);
-    let api = serve_api(Arc::clone(&shared), Some(api_listen));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.server.control_threads)
         .enable_all()
@@ -234,7 +233,19 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let api_handle = rt.spawn(api);
+    // Bind before reporting ready: a port that is taken must stop the start, not
+    // leave a server that looks healthy and has no API.
+    let api_listener = match rt.block_on(bind_api(api_listen)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("sls-srtla: cannot bind the HTTP API on {api_listen}: {e}");
+            srv.request_stop();
+            srv.shutdown();
+            let _ = maintenance.join();
+            return std::process::ExitCode::from(EXIT_CONFIG);
+        }
+    };
+    let api_handle = rt.spawn(serve_api(Arc::clone(&shared), api_listener));
 
     // Signals: SIGTERM and SIGINT both begin the graceful path, SIGHUP reloads the
     // settings that can change without rebinding.
@@ -448,26 +459,33 @@ fn ctrlc_lite(handler: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bind the HTTP API listener.
+async fn bind_api(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await
+}
+
 async fn serve_api(
     shared: Arc<server::runtime::Shared>,
-    addr: Option<SocketAddr>,
+    listener: tokio::net::TcpListener,
 ) -> std::io::Result<()> {
-    let Some(addr) = addr else {
-        return Ok(());
-    };
     let router = server::api::router(shared);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "HTTP API listening");
-    axum::serve(
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(%addr, "HTTP API listening");
+    }
+    let result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
+    .await;
+    if let Err(e) = &result {
+        tracing::error!(error = %e, "HTTP API stopped");
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::libsrt_log_level;
+    use super::{bind_api, libsrt_log_level};
     use tracing::level_filters::LevelFilter;
 
     #[test]
@@ -480,5 +498,18 @@ mod tests {
     fn libsrt_logs_debug_when_tracing_is_debug() {
         assert_eq!(libsrt_log_level(LevelFilter::DEBUG), tracing::Level::DEBUG);
         assert_eq!(libsrt_log_level(LevelFilter::TRACE), tracing::Level::DEBUG);
+    }
+
+    #[test]
+    fn a_taken_api_port_is_a_bind_error_before_the_server_is_ready() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        assert!(rt.block_on(bind_api(addr)).is_err());
+        drop(taken);
+        assert!(rt.block_on(bind_api(addr)).is_ok());
     }
 }

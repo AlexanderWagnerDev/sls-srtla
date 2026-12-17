@@ -49,6 +49,11 @@ struct Harness {
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn harness() -> Harness {
+    harness_with(|_| {})
+}
+
+/// Like [`harness`], with a chance to change the configuration before start.
+fn harness_with(adjust: impl FnOnce(&mut Config)) -> Harness {
     // A tracing subscriber makes a failing test explain itself; without one the
     // server's own diagnostics are swallowed.
     let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -79,6 +84,7 @@ fn harness() -> Harness {
     config.egress.latency_ms = 200;
     config.server.shutdown_grace = Duration::from_millis(100);
     config.server.worker_threads = 1;
+    adjust(&mut config);
     config.validate().unwrap();
 
     let auth = Arc::new(Auth::new(
@@ -272,6 +278,38 @@ fn publisher_and_player_traffic_flows_through_the_server() {
     );
     assert_eq!(received[0][0], 0x47, "the TS sync byte must survive");
 
+    h.server.shutdown();
+}
+
+#[test]
+fn players_that_left_free_their_slots_for_new_players() {
+    // Two slots in total; three players one after the other. Each one leaves
+    // before the next connects, so there is never more than one live player and
+    // every one of them must get in.
+    let h = harness_with(|c| c.egress.max_players_total = 2);
+    let (_publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    for round in 1..=3 {
+        let (player, err) = connect(h.egress, &h.player_key);
+        assert_eq!(err, Ok(()), "player {round} rejected: {err:?}");
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                h.server.shared().registry.player_total() == 1
+            }),
+            "player {round} never appeared in the registry"
+        );
+        player.close();
+        drop(player);
+        assert!(
+            wait_for(Duration::from_secs(30), || {
+                h.server.shared().registry.player_total() == 0
+            }),
+            "player {round} never left the registry"
+        );
+    }
     h.server.shutdown();
 }
 

@@ -21,7 +21,9 @@ pub enum PublisherAuth {
     Accepted {
         stream_id: i64,
         publisher_key: String,
-        takeover: bool,
+        /// The stream's takeover policy, the `streams.takeover` column:
+        /// 0 = never, 1 = same address, 2 = always.
+        takeover: i32,
         /// Passphrase to set on the accepted socket, if the stream requires one.
         passphrase: Option<String>,
     },
@@ -195,7 +197,7 @@ impl Auth {
         PublisherAuth::Accepted {
             stream_id: stream.id,
             publisher_key: stream.publisher_key.clone(),
-            takeover: stream.takeover != 0,
+            takeover: stream.takeover,
             passphrase,
         }
     }
