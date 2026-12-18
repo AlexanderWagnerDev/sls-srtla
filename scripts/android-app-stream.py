@@ -89,16 +89,36 @@ def parse_ui(xml):
     return nodes
 
 
+def fetch_ui():
+    """One uiautomator dump. The old file is removed first, so a dump that
+    fails leaves nothing behind instead of the previous screen."""
+    adb("shell", "rm", "-f", "/sdcard/ui.xml")
+    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+    return adb("shell", "cat", "/sdcard/ui.xml")
+
+
+def read_ui(fetch, attempts=4):
+    """Return (xml, nodes), dumping again while the dump is empty or broken.
+
+    Right after an app starts, the emulator's uiautomator sometimes returns
+    nothing (seen with GPU errors in the emulator log); a moment later it works.
+    """
+    for attempt in range(1, attempts + 1):
+        xml = fetch()
+        try:
+            return xml, parse_ui(xml)
+        except ET.ParseError as e:
+            print(f"UI dump {attempt}/{attempts} unusable ({len(xml)} bytes): {e}", flush=True)
+            if attempt == attempts:
+                print(xml[:2000])
+                raise SystemExit(f"cannot parse the UI dump: {e}")
+            time.sleep(2)
+
+
 def dump(label):
     """Return the UI nodes, printing the tree for the log."""
-    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-    xml = adb("shell", "cat", "/sdcard/ui.xml")
+    xml, nodes = read_ui(fetch_ui)
     print(f"--- {label}: {len(xml)} bytes of UI ---", flush=True)
-    try:
-        nodes = parse_ui(xml)
-    except ET.ParseError as e:
-        print(xml[:2000])
-        raise SystemExit(f"cannot parse the UI dump: {e}")
     for n in nodes:
         if n["text"] or n["desc"] or "EditText" in n["class"]:
             print(
@@ -587,7 +607,37 @@ def test_allow_permissions_stops_after_three_prompts():
     assert ui.taps == ["Allow"] * 3, ui.taps
 
 
+def test_read_ui_dumps_again_after_an_empty_dump():
+    xml = '<hierarchy><node bounds="[0,0][2,2]" text="Start" /></hierarchy>'
+    answers = ["", "<hierarchy", xml]
+    saved = time.sleep
+    time.sleep = lambda _s: None
+    try:
+        got, nodes = read_ui(lambda: answers.pop(0))
+    finally:
+        time.sleep = saved
+    assert got == xml and nodes[0]["text"] == "Start", nodes
+    assert answers == []
+
+
+def test_read_ui_gives_up_after_its_attempts():
+    calls = []
+    saved = time.sleep
+    time.sleep = lambda _s: None
+    try:
+        read_ui(lambda: calls.append(1) or "", attempts=3)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("an always empty dump was accepted")
+    finally:
+        time.sleep = saved
+    assert len(calls) == 3, calls
+
+
 def self_test():
+    test_read_ui_dumps_again_after_an_empty_dump()
+    test_read_ui_gives_up_after_its_attempts()
     test_wait_for_finds_a_dialog_that_appears_late()
     test_wait_for_gives_up_after_its_timeout()
     test_allow_permissions_taps_successive_prompts_then_returns_the_app()
