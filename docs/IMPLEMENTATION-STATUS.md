@@ -110,7 +110,7 @@ projects.
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
 - A `live` cell needs media, not only a connection: the server must measure
-  at least 50 kbit/s from the publisher (20 for Moblin, see below) and the
+  at least 50 kbit/s from the publisher (10 for Moblin, see below) and the
   stream must stay live for 5 s after that first measured window. Before
   this rule Moblin cells were green with 0 kbit/s: the iOS simulator has no
   camera and Moblin connected without sending anything. The pinned test build

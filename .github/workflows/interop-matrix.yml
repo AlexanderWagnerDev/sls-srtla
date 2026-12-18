@@ -143,8 +143,9 @@ jobs:
             runner: macos-latest
             platform: ios
             # The test build's camera is "None": Moblin encodes black frames,
-            # which compress to a few dozen kbit/s whatever the setting.
-            min_kbps: 20
+            # which compress to about 15-25 kbit/s whatever the setting. The
+            # floor only has to prove that media flows (a bare connection is 0).
+            min_kbps: 10
           # What each profile sets and expects. limit is
           # limits.max_bitrate_kbps; bitrate is what the client is asked to
           # send (srtla_send, moblin).
