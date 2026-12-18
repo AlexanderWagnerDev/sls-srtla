@@ -89,12 +89,19 @@ def parse_ui(xml):
     return nodes
 
 
+UI_DUMP = "/sdcard/ui.xml"
+
+
+class UiDumpError(Exception):
+    """uiautomator gave no usable dump, not even after the retries."""
+
+
 def fetch_ui():
     """One uiautomator dump. The old file is removed first, so a dump that
     fails leaves nothing behind instead of the previous screen."""
-    adb("shell", "rm", "-f", "/sdcard/ui.xml")
-    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-    return adb("shell", "cat", "/sdcard/ui.xml")
+    adb("shell", "rm", "-f", UI_DUMP)
+    adb("shell", "uiautomator", "dump", UI_DUMP)
+    return adb("shell", "cat", UI_DUMP)
 
 
 def read_ui(fetch, attempts=4):
@@ -111,13 +118,16 @@ def read_ui(fetch, attempts=4):
             print(f"UI dump {attempt}/{attempts} unusable ({len(xml)} bytes): {e}", flush=True)
             if attempt == attempts:
                 print(xml[:2000])
-                raise SystemExit(f"cannot parse the UI dump: {e}")
+                raise UiDumpError(f"cannot parse the UI dump: {e}") from e
             time.sleep(2)
 
 
 def dump(label):
     """Return the UI nodes, printing the tree for the log."""
-    xml, nodes = read_ui(fetch_ui)
+    try:
+        xml, nodes = read_ui(fetch_ui)
+    except UiDumpError as e:
+        raise SystemExit(str(e)) from e
     print(f"--- {label}: {len(xml)} bytes of UI ---", flush=True)
     for n in nodes:
         if n["text"] or n["desc"] or "EditText" in n["class"]:
@@ -626,8 +636,8 @@ def test_read_ui_gives_up_after_its_attempts():
     time.sleep = lambda _s: None
     try:
         read_ui(lambda: calls.append(1) or "", attempts=3)
-    except SystemExit:
-        pass
+    except UiDumpError as e:
+        assert "cannot parse the UI dump" in str(e), e
     else:
         raise AssertionError("an always empty dump was accepted")
     finally:
