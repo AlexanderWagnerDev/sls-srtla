@@ -22,7 +22,9 @@ workflow publishes exactly that section as the release notes.
 - `api`: the rate limiter keyed on the proxy's address even with
   `api.trust_forwarded_for` on, so all clients behind the proxy shared one
   bucket, while authentication already used `X-Forwarded-For`. Both now use the
-  same client address.
+  same client address, and that address is the rightmost `X-Forwarded-For`
+  entry - the one the trusted proxy appended. The entries left of it are the
+  client's own claim and would let it pick a fresh bucket per request.
 - `runtime`: a write to the database by another process (a panel sharing the
   file) was never picked up, although `PRAGMA data_version` polling is
   documented and the snapshot already carried the version. The auth snapshot is
