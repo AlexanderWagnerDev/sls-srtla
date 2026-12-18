@@ -41,6 +41,7 @@ else:
     PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 TRANSPORT = os.environ.get("TRANSPORT", "srtla")
+LAUNCHER = "android.intent.category.LAUNCHER"
 if TRANSPORT not in ("srtla", "srt"):
     raise SystemExit(f"unknown TRANSPORT={TRANSPORT!r} (srtla, srt)")
 # The relay software and protocol labels the IRLwhatever wizard offers.
@@ -277,7 +278,7 @@ def relaunch(label):
     `monkey` resumes the existing task, so the saved connection stays.
     """
     print(f"irl pro: left the app (now in {label}), bringing {PACKAGE} back", flush=True)
-    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
     time.sleep(3)
     return dump("irl pro: relaunched")
 
@@ -503,7 +504,7 @@ def irl4you():
     # first run recreates its activity right after onCreate, which drops the
     # import dialog (logcat: WindowLeaked in importLink) and the link with it.
     # Sent to the running app, the link arrives through onNewIntent instead.
-    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
     time.sleep(8)
     allow_permissions(dump("irl4you: started"), "irl4you")
 
@@ -687,7 +688,7 @@ def main():
         return
 
     adb("shell", "am", "force-stop", PACKAGE)
-    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
     time.sleep(6)
 
     nodes = dump("home")

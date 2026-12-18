@@ -148,6 +148,11 @@ jobs:
             platform: android
             package_names: "IRL4YOU-Cam,IRL4YOU+Cam,IRL4YOUCam,IRL4YOU"
             package_pattern: "IRL4YOU*"
+            # The app streams only from a rear camera that records 1920x1080
+            # ("No suitable camera found (needs 1080p)"). The emulator has no
+            # rear camera by default; its emulated one offers 1080p. The other
+            # apps keep the default (front camera only).
+            camera_back: emulated
           - client: moblin
             runner: macos-latest
             platform: ios
@@ -380,6 +385,9 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
+          # The action's default options, plus a rear camera where the cell
+          # asks for one (camera_back).
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim ${{ matrix.camera_back && format('-camera-back {0}', matrix.camera_back) || '' }}
           # Runs on the host, with adb available. android-interop.sh starts the
           # server with the profile, installs the app, drives its UI and
           # asserts the profile's expected outcome.
