@@ -7,7 +7,7 @@ and serves the stream to SRT players. Built on Haivision's libsrt.
 It is compatible with an SLS deployment: the same ports, the same
 `streams.db` (imported once), one process instead of a supervisor.
 
-**Status: 0.1.0, alpha.** Ingest, egress, SRTLA, the media path, the
+**Status: 0.1.1, alpha.** Ingest, egress, SRTLA, the media path, the
 database and the API work and are tested against real libsrt sockets and real
 clients. What is missing includes a native NOALBS adapter (NOALBS works today
 through its SLS and OpenIRL adapters) and measurement on real hardware; see
