@@ -1,10 +1,10 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version, as of 0.1.0 (alpha): the server works and is tested on real
+short version, as of 0.1.1 (alpha): the server works and is tested on real
 sockets and with real clients; NOALBS reads it through its existing SLS and
-OpenIRL adapters. A native NOALBS adapter, the first real run of the release
-workflow and dedicated-hardware measurements remain open.
+OpenIRL adapters. A native NOALBS adapter and dedicated-hardware measurements
+remain open.
 
 ## Project scope
 
@@ -28,6 +28,8 @@ projects.
 | Player stats keys | done | every player has its own `sts_` key (hash + hint in `player_keys`, added in place with a backfill for pre-release databases), `/stats?key=` accepts the stream stats key, a player stats key and (by default) the player key, a rotate endpoint per player, and the SLS import gives every player a key; unit, API, migration and end-to-end tests |
 | Atomic player endpoints | added | `PUT`/`DELETE /api/v1/streams/{id}/players/{player}` change exactly one player in one transaction: idempotent add (200/201), 409 for another stream's key unless `?move=1` (moves and keeps the stats key), delete disconnects the player's session; API tests including two parallel adds that keep both players |
 | Publisher latency | fixed | `sls.conf`'s `latency_min` only reached the player clamp, so the publisher kept the 2000 ms default and a sender asking for more was capped by it; no maximum existed. `latency_min`/`latency_max` now also set `ingest.latency_ms`/`ingest.max_latency_ms` (0 = no limit), a publisher above the maximum is closed after accept with a warning, and `stats.v1`, SLS `latency` and OpenIRL `latency` report the negotiated value. Unit and end-to-end tests over plain SRT and the internal SRTLA listener. |
+| SRT buffer sizing | fixed | publisher receive buffers were sized for `ingest.latency_ms` (the minimum, 120 ms), so at 20 Mbit/s they held 1234 packets and a sender at about 1.3 s overflowed them ("No room to store incoming packet"). libsrt allocates them during the handshake, so they are now sized for `ingest.max_latency_ms` (8000 ms when 0); a publisher above that is warned about at accept. Player send buffers follow `egress.max_latency_ms`. Unit tests for both plans; not measured on real uplinks yet |
+| Player rejection for an offline stream | fixed | a stream never published since start (or dropped as idle) answered 503, others 404; now 404 throughout, as documented. libsrt's two warnings per application rejection are lowered to debug, the listener logs `handshake rejected` at debug; gate and log-level tests |
 | Media worker, fan-out, slow player | done | unit and end-to-end |
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
@@ -174,8 +176,7 @@ projects.
   rejected), then fmt, clippy, tests, the live smoke test and the license
   gate run on the tagged commit; the source archive, an SBOM and checksums go
   into a draft that is published only when every file is there. No binaries
-  or container images are built. Not yet run end to end: no version has been
-  tagged.
+  or container images are built. Run end to end for v0.1.0.
 
 ## Open work
 
