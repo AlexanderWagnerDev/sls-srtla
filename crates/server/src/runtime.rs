@@ -499,6 +499,7 @@ impl Server {
                     std::thread::sleep(Duration::from_secs(1));
                     registry.tick();
                     auth.prune(Instant::now());
+                    sync_external_changes(&store, &auth);
                     if last_prune.elapsed() > Duration::from_secs(3600) {
                         last_prune = Instant::now();
                         if let Err(e) = store.prune_access_logs(retention) {
@@ -644,4 +645,72 @@ fn spawn_accept_egress(
             }
         })
         .map_err(|e| StartError::Io(e.to_string()))
+}
+
+/// Reload the auth snapshot when another connection wrote the database.
+///
+/// `PRAGMA data_version` changes only for writes made by another connection (a
+/// panel sharing the SQLite file), never for this process's own, so this cannot
+/// reload in a loop. The media path only ever reads the swapped snapshot.
+fn sync_external_changes(store: &Store, auth: &Auth) {
+    match store.data_version() {
+        Ok(version) => {
+            if version != auth.snapshot().data_version {
+                match store.reload() {
+                    Ok(()) => {
+                        auth.reload(store.snapshot());
+                        tracing::info!("database changed by another process; auth reloaded");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot reload after an external database change");
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::debug!(error = %e, "cannot read the database data version"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force() -> crate::auth::BruteForce {
+        crate::auth::BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60))
+    }
+
+    #[test]
+    fn an_external_database_write_is_picked_up_by_the_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.db");
+        let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+        let auth = Auth::new(
+            store.snapshot(),
+            None,
+            brute_force(),
+            brute_force(),
+            brute_force(),
+        );
+
+        // A second connection on the same file, like a panel.
+        let (panel, _) = Store::open(&path, false, false, false, None).unwrap();
+        panel
+            .create_stream("live_panel", None, None, None, None, 1, None, None)
+            .unwrap();
+        assert!(
+            auth.snapshot().stream_by_publisher("live_panel").is_none(),
+            "not visible before the sync"
+        );
+
+        sync_external_changes(&store, &auth);
+        assert!(
+            auth.snapshot().stream_by_publisher("live_panel").is_some(),
+            "the external write must reach the media path's snapshot"
+        );
+
+        // No change: no new snapshot is built.
+        let before = auth.snapshot();
+        sync_external_changes(&store, &auth);
+        assert!(Arc::ptr_eq(&before, &auth.snapshot()));
+    }
 }
