@@ -399,6 +399,8 @@ IRL4YOU_TARGETS = {"srt": 2, "srtla": 3}
 IRL4YOU_LATENCIES = (120, 250, 500, 1000, 2000, 4000, 6000)
 # The app's latency menu starts at the third entry (500 ms).
 IRL4YOU_LATENCY_MIN_INDEX = 2
+# The import dialog's title ("Add connection sls-srtla?").
+IRL4YOU_IMPORT_DIALOG = IRL4YOU_IMPORT_DIALOG
 
 
 def irl4you_link(transport, host, port, key, latency_ms=None):
@@ -474,7 +476,7 @@ def irl4you():
     # The dialogs are looked up again by wait_for; only the prompts go here.
     allow_permissions(dump("irl4you: opened the link"), "irl4you")
 
-    ask, nodes = wait_for(r"(?i)add connection", "irl4you: import dialog")
+    ask, nodes = wait_for(IRL4YOU_IMPORT_DIALOG, "irl4you: import dialog")
     if ask is None:
         raise SystemExit("irl4you: the app did not offer to add the connection")
     ok = find_text(nodes, r"(?i)^ok$")
@@ -516,7 +518,7 @@ class _FakeUi:
                 "focusable": False, "center": (1, 1), "box": (0, 0, 2, 2),
                 "checkable": False, "checked": False}
 
-    def dump(self, label):
+    def dump(self, _label):
         # The last screen stays on display once the script runs out.
         return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
 
@@ -547,7 +549,7 @@ def _with_fake_ui(screens, run):
 def test_wait_for_finds_a_dialog_that_appears_late():
     found, ui = _with_fake_ui(
         [[{"text": "Loading"}], [{"text": "Loading"}], [{"text": "Add connection sls-srtla?"}]],
-        lambda ui: wait_for(r"(?i)add connection", "test")[0],
+        lambda ui: wait_for(IRL4YOU_IMPORT_DIALOG, "test")[0],
     )
     assert found is not None and found["text"].startswith("Add connection"), found
     assert ui.now < 20, ui.now
@@ -555,7 +557,7 @@ def test_wait_for_finds_a_dialog_that_appears_late():
 
 def test_wait_for_gives_up_after_its_timeout():
     found, ui = _with_fake_ui(
-        [[{"text": "Loading"}]], lambda ui: wait_for(r"(?i)add connection", "test", timeout=5)[0]
+        [[{"text": "Loading"}]], lambda ui: wait_for(IRL4YOU_IMPORT_DIALOG, "test", timeout=5)[0]
     )
     assert found is None
     assert 5 <= ui.now < 5 + 3, ui.now
@@ -571,7 +573,7 @@ def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
 
 
 def test_allow_permissions_ignores_a_label_that_is_not_a_button():
-    nodes, ui = _with_fake_ui(
+    _, ui = _with_fake_ui(
         [[{"text": "Allow", "clickable": False}]],
         lambda ui: allow_permissions(dump("first"), "test"),
     )
