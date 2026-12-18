@@ -246,16 +246,17 @@ def self_test():
         assert got == want, (files, got, want)
     # IRL4YOU Cam shares the directory: its APKPure name must not count as an
     # IRL Pro package ("APKPure" is not "Pro"), and IRL Pro not as IRL4YOU.
+    whatever = ["IRLwhatever"], "IRLwhatever*"
     irl4you = "IRL4YOU+Cam-+IRL+Streaming+App_1.1.53_APKPure.apk"
     assert choose([irl4you], names, pat) is None
     i4_names, i4_pat = ["IRL4YOU-Cam", "IRL4YOU+Cam", "IRL4YOU"], "IRL4YOU*"
     assert choose([irl4you, "IRL+Pro_3.10.1_APKPure.xapk", "IRLwhatever.apk"], i4_names, i4_pat) == irl4you
     assert choose(["IRL4YOU+Cam-+IRL+Streaming+App_1.1.9_APKPure.apk", irl4you], i4_names, i4_pat) == irl4you
     assert choose([irl4you, "IRL4YOU.apk"], i4_names, i4_pat) == "IRL4YOU.apk"
-    assert choose([irl4you], ["IRLwhatever"], "IRLwhatever*") is None
+    assert choose([irl4you], *whatever) is None
     page = '<a href="../">..</a><a href="IRL%2BPro_3.6.0.xapk">x</a><a href="/apps/IRLwhatever.apk">y</a>'
     assert listing_names(page) == ["..", "IRL+Pro_3.6.0.xapk", "IRLwhatever.apk"], listing_names(page)
-    assert choose(listing_names(page), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever.apk"
+    assert choose(listing_names(page), *whatever) == "IRLwhatever.apk"
     s3 = "<ListBucketResult><Contents><Key>apps/IRLwhatever-v2-2.0.0-alpha.21.apk</Key></Contents></ListBucketResult>"
     assert listing_names(s3) == ["IRLwhatever-v2-2.0.0-alpha.21.apk"], listing_names(s3)
     # A key under a prefix is downloaded from that prefix, not the bucket root.
@@ -265,7 +266,7 @@ def self_test():
     got = urllib.parse.urljoin(root + "apps/", listing_entries(page)["IRL+Pro_3.6.0.xapk"])
     assert got == root + "apps/IRL%2BPro_3.6.0.xapk", got
     js = '[{"name":"IRLwhatever-v2-2.0.0-alpha.19.apk","type":"file"},{"name":"IRLwhatever-v2-2.0.0-alpha.21.apk","type":"file"}]'
-    assert choose(listing_names(js), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever-v2-2.0.0-alpha.21.apk"
+    assert choose(listing_names(js), *whatever) == "IRLwhatever-v2-2.0.0-alpha.21.apk"
     # A remote name stays a file name: an encoded separator must not escape
     # the download directory. Only http(s) reaches curl.
     assert listing_names('<a href="..%2F..%2Fevil.apk">x</a>') == ["evil.apk"]

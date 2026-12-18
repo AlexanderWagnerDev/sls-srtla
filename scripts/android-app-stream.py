@@ -471,7 +471,8 @@ def irl4you():
     adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
         "-d", link, PACKAGE)
     time.sleep(6)
-    nodes = allow_permissions(dump("irl4you: opened the link"), "irl4you")
+    # The dialogs are looked up again by wait_for; only the prompts go here.
+    allow_permissions(dump("irl4you: opened the link"), "irl4you")
 
     ask, nodes = wait_for(r"(?i)add connection", "irl4you: import dialog")
     if ask is None:
@@ -481,7 +482,7 @@ def irl4you():
         raise SystemExit("irl4you: no OK in the import dialog")
     tap(ok)
     time.sleep(2)
-    nodes = allow_permissions(dump("irl4you: imported"), "irl4you")
+    allow_permissions(dump("irl4you: imported"), "irl4you")
 
     start, nodes = wait_for(r"(?i)^start\s*/\s*stop$", "irl4you: main screen")
     if start is None:
