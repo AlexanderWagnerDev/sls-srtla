@@ -400,7 +400,7 @@ IRL4YOU_LATENCIES = (120, 250, 500, 1000, 2000, 4000, 6000)
 # The app's latency menu starts at the third entry (500 ms).
 IRL4YOU_LATENCY_MIN_INDEX = 2
 # The import dialog's title ("Add connection sls-srtla?").
-IRL4YOU_IMPORT_DIALOG = IRL4YOU_IMPORT_DIALOG
+IRL4YOU_IMPORT_DIALOG = r"(?i)add connection"
 
 
 def irl4you_link(transport, host, port, key, latency_ms=None):
