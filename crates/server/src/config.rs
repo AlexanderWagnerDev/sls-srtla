@@ -597,12 +597,14 @@ impl Config {
     /// Effective SRT options for the player listener.
     ///
     /// The same as [`Config::ingest_options`], with the send buffers sized for
-    /// the longest latency a player may use (`egress.max_latency_ms`): libsrt
-    /// keeps a packet in the send buffer until it is acknowledged or too late
-    /// for the player.
+    /// the longest latency a player may use (`egress.max_latency_ms`) and the
+    /// latency set to `egress.latency_ms`: libsrt refuses to change it on an
+    /// accepted socket, so the listener's value is the floor every player
+    /// inherits.
     #[must_use]
     pub fn egress_options(&self) -> srt::LiveOptions {
         srt::LiveOptions {
+            latency_ms: self.egress.latency_ms,
             buffers: srt::BufferPlan::compute(
                 self.ingest.max_bitrate_kbps,
                 self.egress.max_latency_ms.max(self.egress.latency_ms),
@@ -751,7 +753,10 @@ mod tests {
             egress.buffers.sized_for_latency_ms,
             cfg.egress.max_latency_ms
         );
-        assert_eq!(egress.latency_ms, cfg.ingest_options().latency_ms);
+        assert_eq!(
+            egress.latency_ms, cfg.egress.latency_ms,
+            "the player listener carries the player latency, not the ingest one"
+        );
     }
 
     #[test]
