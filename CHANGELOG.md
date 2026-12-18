@@ -11,8 +11,12 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-First working implementation. Pre-release: see
-`docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
+## [0.1.0] - 2026-12-18
+
+First release: the first working implementation, alpha quality. Ingest, egress,
+SRTLA, the database, the API and the stats are tested on real sockets and with
+real clients; measurement on dedicated hardware and long soaks are still open.
+See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 
 ### Breaking changes
 
@@ -284,4 +288,5 @@ First working implementation. Pre-release: see
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/main...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0

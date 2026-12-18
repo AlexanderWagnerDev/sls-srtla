@@ -1,8 +1,10 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version: the server works and is tested on real sockets; native NOALBS
-support, release validation and dedicated-hardware measurements remain open.
+short version, as of 0.1.0 (alpha): the server works and is tested on real
+sockets and with real clients; NOALBS reads it through its existing SLS and
+OpenIRL adapters. A native NOALBS adapter, the first real run of the release
+workflow and dedicated-hardware measurements remain open.
 
 ## Project scope
 
@@ -32,7 +34,7 @@ projects.
 | SLS import with an existing `access_logs` | fixed | SLS's `access_logs` (`timestamp`) made the own schema's index on `at` fail, so a first start on an upgraded SLS volume exited 78; it is renamed to `sls_access_logs_legacy` (rows kept) before the schema is created, and the import fixture now ships the real table |
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
-| API v1, SLS/OpenIRL stats, metrics | implemented | API and serialization tests; real NOALBS interoperability still open |
+| API v1, SLS/OpenIRL stats, metrics | done | API and serialization tests; the NOALBS v2.21.3 release reads the SLS and OpenIRL shapes from a live server in CI (`noalbs-live`, see below) |
 | SLS stats publisher key | changed | the SLS body uses the fixed key `live`, matching the NOALBS config, instead of the stream's publisher key |
 | Unauthenticated `/stats` mode | removed | `api.require_stats_key` is gone; `/stats` always needs the per-stream stats key |
 | Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | fixed | were fixed `0`/`null`/`1.0`; now sampled from libsrt with each closed bitrate window (`SrtSample`), loss rate per window, `health` from loss and too-late drops; unit tests for the window maths and an end-to-end test over a real libsrt socket |
