@@ -502,7 +502,95 @@ def irl4you():
     print("irl4you: stream started, the server decides whether it arrived", flush=True)
 
 
+class _FakeUi:
+    """Scripted screens, taps and a clock for the self-test: no emulator."""
+
+    def __init__(self, screens):
+        self.screens = list(screens)
+        self.taps = []
+        self.now = 0.0
+
+    def node(self, text="", desc="", clickable=True):
+        return {"class": "android.widget.Button", "package": PACKAGE, "id": "",
+                "text": text, "desc": desc, "clickable": clickable,
+                "focusable": False, "center": (1, 1), "box": (0, 0, 2, 2),
+                "checkable": False, "checked": False}
+
+    def dump(self, label):
+        # The last screen stays on display once the script runs out.
+        return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+
+    def tap(self, node):
+        # The next dump shows what the tap led to.
+        self.taps.append(node["text"] or node["desc"])
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+def _with_fake_ui(screens, run):
+    """Run `run(ui)` with dump, tap and the clock replaced by a _FakeUi."""
+    ui = _FakeUi([])
+    ui.screens = [[ui.node(**n) for n in screen] for screen in screens]
+    saved = (globals()["dump"], globals()["tap"], time.sleep, time.monotonic)
+    globals()["dump"], globals()["tap"] = ui.dump, ui.tap
+    time.sleep, time.monotonic = ui.sleep, ui.monotonic
+    try:
+        return run(ui), ui
+    finally:
+        globals()["dump"], globals()["tap"], time.sleep, time.monotonic = saved
+
+
+def test_wait_for_finds_a_dialog_that_appears_late():
+    found, ui = _with_fake_ui(
+        [[{"text": "Loading"}], [{"text": "Loading"}], [{"text": "Add connection sls-srtla?"}]],
+        lambda ui: wait_for(r"(?i)add connection", "test")[0],
+    )
+    assert found is not None and found["text"].startswith("Add connection"), found
+    assert ui.now < 20, ui.now
+
+
+def test_wait_for_gives_up_after_its_timeout():
+    found, ui = _with_fake_ui(
+        [[{"text": "Loading"}]], lambda ui: wait_for(r"(?i)add connection", "test", timeout=5)[0]
+    )
+    assert found is None
+    assert 5 <= ui.now < 5 + 3, ui.now
+
+
+def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
+    nodes, ui = _with_fake_ui(
+        [[{"text": "Allow"}], [{"text": "Allow"}], [{"desc": "Start / Stop"}]],
+        lambda ui: allow_permissions(dump("first"), "test"),
+    )
+    assert ui.taps == ["Allow", "Allow"], ui.taps
+    assert find_text(nodes, r"(?i)^start\s*/\s*stop$") is not None, nodes
+
+
+def test_allow_permissions_ignores_a_label_that_is_not_a_button():
+    nodes, ui = _with_fake_ui(
+        [[{"text": "Allow", "clickable": False}]],
+        lambda ui: allow_permissions(dump("first"), "test"),
+    )
+    assert ui.taps == [], ui.taps
+
+
+def test_allow_permissions_stops_after_three_prompts():
+    _, ui = _with_fake_ui(
+        [[{"text": "Allow"}]] * 6, lambda ui: allow_permissions(dump("first"), "test")
+    )
+    assert ui.taps == ["Allow"] * 3, ui.taps
+
+
 def self_test():
+    test_wait_for_finds_a_dialog_that_appears_late()
+    test_wait_for_gives_up_after_its_timeout()
+    test_allow_permissions_taps_successive_prompts_then_returns_the_app()
+    test_allow_permissions_ignores_a_label_that_is_not_a_button()
+    test_allow_permissions_stops_after_three_prompts()
     for transport in ("srtla", "srt"):
         link = irl4you_link(transport, "10.0.2.2", "5000", "live_test", "200")
         assert re.fullmatch(r"irl4youcam://c/[A-Za-z0-9_-]+", link), link
