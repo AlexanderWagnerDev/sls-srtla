@@ -8,25 +8,37 @@ fills server, port and stream id, then goes live.
 Every step is dumped, so a failing run shows exactly which screen it could not
 handle.
 
+IRL4YOU Cam is not driven through its forms: it imports a connection from its
+own share link (irl4youcam://c/...), the same link its "Copy link" button
+produces, so the script builds that link, opens it, confirms the import and
+taps Start.
+
 This is a best-effort harness. It can be wrong about an app's wording, and the
 workflow's assertion (did a publisher reach the server?) is what decides pass or
 fail, not this script alone.
 
 Usage: android-app-stream.py <package> <stream-key> <port>
+       android-app-stream.py --self-test
 
 TRANSPORT (environment): srtla (default) or srt. <port> is the server's SRTLA
 port or its SRT ingest port accordingly.
 """
+import base64
+import json
 import os
 import re
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 
-PACKAGE = sys.argv[1]
-KEY = sys.argv[2]
-PORT = sys.argv[3]
+if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+    PACKAGE, KEY, PORT = "self-test", "live_test", "5000"
+else:
+    PACKAGE = sys.argv[1]
+    KEY = sys.argv[2]
+    PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 TRANSPORT = os.environ.get("TRANSPORT", "srtla")
 if TRANSPORT not in ("srtla", "srt"):
@@ -377,7 +389,140 @@ def irl_pro(nodes):
     print("irl pro: broadcast started, the server decides whether it arrived", flush=True)
 
 
+# IRL4YOU Cam (package de.irl4you.cam.net). Its share link is
+# irl4youcam://c/ + base64url without padding of the raw-deflated JSON of one
+# connection: n name, t target (1 RTMP, 2 SRT, 3 SRTLA), su server URL,
+# si stream id, sl latency as an index into the app's list below. Fields left
+# out keep the app's defaults (Wi-Fi and mobile data bonded, USB network off).
+IRL4YOU_PACKAGE = "de.irl4you.cam"
+IRL4YOU_TARGETS = {"srt": 2, "srtla": 3}
+IRL4YOU_LATENCIES = (120, 250, 500, 1000, 2000, 4000, 6000)
+# The app's latency menu starts at the third entry (500 ms).
+IRL4YOU_LATENCY_MIN_INDEX = 2
+
+
+def irl4you_link(transport, host, port, key, latency_ms=None):
+    """The app's share link for one connection to this server.
+
+    The latency also goes into the URL (?latency=): the app takes it from
+    there over its menu, which has no entry below 500 ms. The menu index is set
+    to the nearest entry so the connection editor shows a sensible value.
+    """
+    url = f"{transport}://{host}:{port}"
+    conn = {"n": "sls-srtla", "t": IRL4YOU_TARGETS[transport], "su": url, "si": key}
+    if latency_ms:
+        latency = int(latency_ms)
+        conn["su"] = f"{url}?latency={latency}"
+        index = min(
+            range(IRL4YOU_LATENCY_MIN_INDEX, len(IRL4YOU_LATENCIES)),
+            key=lambda i: abs(IRL4YOU_LATENCIES[i] - latency),
+        )
+        conn["sl"] = index
+    raw = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = raw.compress(json.dumps(conn, separators=(",", ":")).encode()) + raw.flush()
+    return "irl4youcam://c/" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
+
+
+def irl4you_parse(link):
+    """Decode a share link again (self-test only)."""
+    payload = link.split("irl4youcam://c/", 1)[1]
+    packed = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    return json.loads(zlib.decompress(packed, -15))
+
+
+def wait_for(pattern, label, timeout=20.0):
+    """Dump until a node's text or description matches `pattern`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        nodes = dump(label)
+        found = find_text(nodes, pattern)
+        if found is not None or time.monotonic() >= deadline:
+            return found, nodes
+        time.sleep(1.5)
+
+
+def allow_permissions(nodes, label):
+    """Tap system permission prompts away (notifications on API 33+)."""
+    for _ in range(3):
+        allow = next(
+            (n for n in nodes if n["clickable"] and n["text"].strip().lower() == "allow"),
+            None,
+        )
+        if allow is None:
+            return nodes
+        print(f"{label}: permission prompt, tapping 'Allow'", flush=True)
+        tap(allow)
+        time.sleep(1.5)
+        nodes = dump(f"{label}: after the permission")
+    return nodes
+
+
+def irl4you():
+    """IRL4YOU Cam: import the connection from its share link, then Start.
+
+    The link opens the app with "Add connection sls-srtla?"; OK adds the
+    connection and selects it. The round start button carries the content
+    description "Start / Stop".
+    """
+    link = irl4you_link(TRANSPORT, HOST, PORT, KEY, os.environ.get("PROFILE_LATENCY_MS"))
+    print(f"irl4you: importing {TRANSPORT}://{HOST}:{PORT} through the share link", flush=True)
+    adb("shell", "am", "force-stop", PACKAGE)
+    # The link is base64url, so the device shell sees no special characters.
+    adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+        "-d", link, PACKAGE)
+    time.sleep(6)
+    nodes = allow_permissions(dump("irl4you: opened the link"), "irl4you")
+
+    ask, nodes = wait_for(r"(?i)add connection", "irl4you: import dialog")
+    if ask is None:
+        raise SystemExit("irl4you: the app did not offer to add the connection")
+    ok = find_text(nodes, r"(?i)^ok$")
+    if ok is None:
+        raise SystemExit("irl4you: no OK in the import dialog")
+    tap(ok)
+    time.sleep(2)
+    nodes = allow_permissions(dump("irl4you: imported"), "irl4you")
+
+    start, nodes = wait_for(r"(?i)^start\s*/\s*stop$", "irl4you: main screen")
+    if start is None:
+        raise SystemExit(
+            f"irl4you: no 'Start / Stop' button "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
+    print(f"irl4you: tapping 'Start / Stop' at {start['center']}", flush=True)
+    tap(start)
+    time.sleep(4)
+    nodes = allow_permissions(dump("irl4you: after Start"), "irl4you")
+    if not in_app(nodes):
+        raise SystemExit(
+            f"irl4you: the app is gone after Start "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
+    print("irl4you: stream started, the server decides whether it arrived", flush=True)
+
+
+def self_test():
+    for transport in ("srtla", "srt"):
+        link = irl4you_link(transport, "10.0.2.2", "5000", "live_test", "200")
+        assert re.fullmatch(r"irl4youcam://c/[A-Za-z0-9_-]+", link), link
+        conn = irl4you_parse(link)
+        assert conn["t"] == IRL4YOU_TARGETS[transport], conn
+        assert conn["su"] == f"{transport}://10.0.2.2:5000?latency=200", conn
+        assert conn["si"] == "live_test", conn
+        # 200 ms is below the menu: its first entry, 500 ms.
+        assert conn["sl"] == IRL4YOU_LATENCY_MIN_INDEX, conn
+    assert irl4you_parse(irl4you_link("srtla", "h", "1", "k", "2000"))["sl"] == 4
+    plain = irl4you_parse(irl4you_link("srtla", "h", "1", "k"))
+    assert plain["su"] == "srtla://h:1" and "sl" not in plain, plain
+    print("android-app-stream: self-test passed")
+
+
 def main():
+    # IRL4YOU Cam takes its connection from a link; it has its own path.
+    if PACKAGE.startswith(IRL4YOU_PACKAGE):
+        irl4you()
+        return
+
     adb("shell", "am", "force-stop", PACKAGE)
     adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
     time.sleep(6)
@@ -580,4 +725,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if PACKAGE == "self-test":
+        self_test()
+    else:
+        main()

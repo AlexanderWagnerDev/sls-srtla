@@ -4,7 +4,7 @@
 The IRL apps are closed third-party binaries, so they are not in this
 repository. They are uploaded under any name the uploader likes: a plain name
 (IRL+Pro.xapk, IRL-Pro.xapk, IRLwhatever.apk) or a versioned one
-(IRL+Pro_3.5.23_APKPure.xapk). Both .apk and .xapk are accepted.
+(IRL+Pro_3.5.23_APKPure.xapk, IRL4YOU+Cam-+IRL+Streaming+App_1.1.53_APKPure.apk). Both .apk and .xapk are accepted.
 
 Choice: a plain name wins; otherwise the highest version among the files that
 match the pattern (natural sort, so 3.10 beats 3.9).
@@ -244,6 +244,15 @@ def self_test():
     for files, want in cases:
         got = choose(files, names, pat)
         assert got == want, (files, got, want)
+    # IRL4YOU Cam shares the directory: its APKPure name must not count as an
+    # IRL Pro package ("APKPure" is not "Pro"), and IRL Pro not as IRL4YOU.
+    irl4you = "IRL4YOU+Cam-+IRL+Streaming+App_1.1.53_APKPure.apk"
+    assert choose([irl4you], names, pat) is None
+    i4_names, i4_pat = ["IRL4YOU-Cam", "IRL4YOU+Cam", "IRL4YOU"], "IRL4YOU*"
+    assert choose([irl4you, "IRL+Pro_3.10.1_APKPure.xapk", "IRLwhatever.apk"], i4_names, i4_pat) == irl4you
+    assert choose(["IRL4YOU+Cam-+IRL+Streaming+App_1.1.9_APKPure.apk", irl4you], i4_names, i4_pat) == irl4you
+    assert choose([irl4you, "IRL4YOU.apk"], i4_names, i4_pat) == "IRL4YOU.apk"
+    assert choose([irl4you], ["IRLwhatever"], "IRLwhatever*") is None
     page = '<a href="../">..</a><a href="IRL%2BPro_3.6.0.xapk">x</a><a href="/apps/IRLwhatever.apk">y</a>'
     assert listing_names(page) == ["..", "IRL+Pro_3.6.0.xapk", "IRLwhatever.apk"], listing_names(page)
     assert choose(listing_names(page), ["IRLwhatever"], "IRLwhatever*") == "IRLwhatever.apk"

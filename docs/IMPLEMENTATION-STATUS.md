@@ -93,16 +93,22 @@ projects.
 - Interop matrix (`.github/workflows/interop-matrix.yml`, job `interop`): the
   transports `srtla` and `srt`, the clients `srtla_send` (irlserver) and
   BELABOX `srtla_send` (SRTLA only), `srt-caller` and `ffmpeg` (plain SRT
-  only), IRLwhatever, IRL Pro and Moblin (both transports; in `srt` the apps
-  are pointed at the ingest port with `srt://`), each with the profiles
+  only), IRLwhatever, IRL Pro, IRL4YOU Cam and Moblin (both transports; in
+  `srt` the apps are pointed at the ingest port with `srt://`), each with the
+  profiles
   `low-latency` (200 ms), `default` (500 ms), `high-latency`
   (2000 ms) and `over-limit`. In `over-limit` the client sends more than
   `limits.max_bitrate_kbps`; the cell passes only when the publisher arrived
   and the server disconnected it (`scripts/interop-server.sh`): the warning
   `bitrate limit exceeded` and the worker's own record of the removal
   (`why=Evicted`) are both required. The limit is 300 kbit/s, 100 for IRL
-  Pro (its emulated camera streams about 280 kbit/s) and 40 for Moblin
-  (black frames in the simulator). Fork pull requests skip this workflow
+  Pro (its emulated camera streams about 280 kbit/s) and IRL4YOU Cam (same
+  emulated camera, not measured yet) and 40 for Moblin (black frames in the
+  simulator). IRL4YOU Cam is configured through its own connection share
+  link (`irl4youcam://c/`, raw-deflated JSON in base64url, built by
+  `scripts/android-app-stream.py`, which checks it with `--self-test` in
+  CI); the profile latency goes into the server URL (`?latency=`), because
+  the app's latency menu starts at 500 ms. Fork pull requests skip this workflow
   (no secrets for the app packages). macOS runners are used only for
   Moblin. The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
@@ -145,8 +151,9 @@ projects.
   `renovate.json` (`customManagers`) opens update PRs for them, and the PR runs
   the interop matrix. Not covered by Renovate: the IRL apps (private APK
   packages; `scripts/stage-android-app.py` takes any `.apk`/`.xapk` name:
-  a plain name such as `IRLwhatever.apk` or `IRL+Pro.xapk` wins, otherwise
-  the highest version matching `IRLwhatever*` or `IRL*Pro*`, read from the
+  a plain name such as `IRLwhatever.apk`, `IRL+Pro.xapk` or `IRL4YOU.apk`
+  wins, otherwise the highest version matching `IRLwhatever*`, `IRL*Pro*` or
+  `IRL4YOU*`, read from the
   directory URL's listing: HTML index, JSON index or S3 ListBucket, downloaded
   from the listed href or full S3 key; a listed name is reduced to its file
   name (no path escape) and only http(s) URLs are fetched, redirects included; without a
