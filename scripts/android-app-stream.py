@@ -499,14 +499,26 @@ def irl4you():
     link = irl4you_link(TRANSPORT, HOST, PORT, KEY, os.environ.get("PROFILE_LATENCY_MS"))
     print(f"irl4you: importing {TRANSPORT}://{HOST}:{PORT} through the share link", flush=True)
     adb("shell", "am", "force-stop", PACKAGE)
-    # The link is base64url, so the device shell sees no special characters.
-    adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-        "-d", link, PACKAGE)
-    time.sleep(6)
-    # The dialogs are looked up again by wait_for; only the prompts go here.
-    allow_permissions(dump("irl4you: opened the link"), "irl4you")
+    # Start the app first and let it settle: opened cold by the link, the
+    # first run recreates its activity right after onCreate, which drops the
+    # import dialog (logcat: WindowLeaked in importLink) and the link with it.
+    # Sent to the running app, the link arrives through onNewIntent instead.
+    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    time.sleep(8)
+    allow_permissions(dump("irl4you: started"), "irl4you")
 
-    ask, nodes = wait_for(IRL4YOU_IMPORT_DIALOG, "irl4you: import dialog")
+    ask = None
+    for attempt in (1, 2):
+        # The link is base64url, so the device shell sees no special characters.
+        adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+            "-d", link, PACKAGE)
+        time.sleep(3)
+        # The dialogs are looked up again by wait_for; only the prompts go here.
+        allow_permissions(dump(f"irl4you: opened the link ({attempt})"), "irl4you")
+        ask, nodes = wait_for(IRL4YOU_IMPORT_DIALOG, "irl4you: import dialog", timeout=12)
+        if ask is not None:
+            break
+        print("irl4you: no import dialog, sending the link again", flush=True)
     if ask is None:
         raise SystemExit("irl4you: the app did not offer to add the connection")
     ok = find_text(nodes, r"(?i)^ok$")
