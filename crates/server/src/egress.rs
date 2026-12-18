@@ -94,9 +94,11 @@ impl PlayerGate {
                 }
                 let Some(entry) = self.registry.get(stream_id) else {
                     // The stream exists in the snapshot but has no runtime entry:
-                    // nobody has published since start. Refuse rather than create
-                    // a phantom session.
-                    return Err(RejectReason::Unavailable);
+                    // nobody has published since start, or it was idle long
+                    // enough to be dropped. That is "not live", the same 404 as
+                    // a stream whose publisher has left. Refuse rather than
+                    // create a phantom session.
+                    return Err(RejectReason::NotFound);
                 };
                 match entry.state() {
                     StreamState::Live | StreamState::Draining => {}

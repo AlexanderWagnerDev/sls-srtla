@@ -297,6 +297,10 @@ unsafe extern "C" fn trampoline(
             }
         }
         Ok(Decision::Reject(reason)) => {
+            // libsrt's own echo of this is lowered to debug by the log bridge;
+            // this is the record of the decision. The stream id carries a key,
+            // so it stays out of the log.
+            tracing::debug!(peer = ?info.peer, status = reason.status(), "handshake rejected");
             // SAFETY: ns is the socket of an in-progress handshake; setting the
             // reject reason here is what libsrt documents for this hook.
             unsafe { srt_sys::srt_setrejectreason(ns, reason.code()) };

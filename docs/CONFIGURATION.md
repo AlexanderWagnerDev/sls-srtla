@@ -128,12 +128,12 @@ It is never a partial start.
 | `listen` | `"0.0.0.0:4001"` | Publisher listener. 4001 matches an SLS deployment. |
 | `backlog` | `128` | Listen backlog. |
 | `latency_ms` | `120` | Minimum negotiated receiver latency. A sender requesting a higher peer latency gets more; 2000 ms or more is a common starting point for mobile uplinks. |
-| `max_latency_ms` | `0` | Upper bound for the negotiated receiver latency. A publisher above it is closed right after accept, with a warning. `0` disables the check. Mirrors SLS's `latency_max`. |
+| `max_latency_ms` | `0` | Upper bound for the negotiated receiver latency. A publisher above it is closed right after accept, with a warning. `0` disables the check. Mirrors SLS's `latency_max`. It also sizes the receive buffers (see `max_bitrate_kbps`): with `0` they are sized for 8000 ms. |
 | `peer_latency_ms` | `200` | Peer latency offered to senders. |
 | `loss_max_ttl` | `30` | `SRTO_LOSSMAXTTL`: reordered packets tolerated before a NAK. BELABOX calls 10..50 a reasonable start. Lower values bias traffic to the fastest link. |
 | `loss_report_max_ms` | `50` | Target wait, in ms, before libsrt reports a gap on a publisher socket as lost. `loss_max_ttl` counts packets, so when a sender drops to a low bitrate the same packet count takes much longer and a retransmission can come too late. Once per second the server measures each publisher's rate of unique packets (duplicates do not advance libsrt's wait) and sets the socket's `SRTO_LOSSMAXTTL` to the packets that arrive in this time, at least 1 and never above `loss_max_ttl`. 50 ms is what 30 packets take at about 7 Mbit/s, so at usual bitrates `loss_max_ttl` stays in force. It is a packet-rate-based target, not a deadline: the rate is sampled once per second and the count is rounded up to at least one packet, so at very low rates one packet's spacing can exceed it, and libsrt's own periodic NAK timer is not affected. `0` keeps `loss_max_ttl` fixed. Needs a restart. |
 | `payload_size` | `1316` | `SRTO_PAYLOADSIZE`, seven MPEG-TS packets. |
-| `max_bitrate_kbps` | `20000` | Sizes the receive buffers. Set to your highest expected stream bitrate. |
+| `max_bitrate_kbps` | `20000` | Sizes the receive buffers. Set to your highest expected stream bitrate. The buffers hold `max_bitrate_kbps` for the highest latency a publisher may negotiate (`max_latency_ms`, or 8000 ms when that is `0`), plus 400 ms for retransmissions and 25 % headroom. libsrt allocates them during the handshake, before the negotiated latency is known, so a publisher above that latency overflows them ("No room to store incoming packet") and the server warns at accept. Memory is taken as data arrives, so the size is a ceiling, not an allocation per publisher. |
 | `allow_unencrypted` | `true` | When `false`, a publisher without a passphrase is refused. Turn it off only after every stream has one. |
 | `passphrase` | unset | SRT passphrase for the publisher listener, for every stream that has no passphrase of its own. 10–79 bytes. |
 | `peer_idle_timeout_ms` | unset | `SRTO_PEERIDLETIMEO`. Unset leaves libsrt's default. |
@@ -163,7 +163,7 @@ matching caller and rejects a wrong one and an unencrypted one.
 | `backlog` | `128` | Listen backlog. |
 | `latency_ms` | `2000` | Default player latency. |
 | `min_latency_ms` | `120` | Lower clamp for a player-requested latency. |
-| `max_latency_ms` | `8000` | Upper clamp. A hostile peer cannot ask for a longer buffer. |
+| `max_latency_ms` | `8000` | Upper clamp. A hostile peer cannot ask for a longer buffer. The player send buffers are sized for it. |
 | `max_players_per_stream` | `16` | Per-stream player limit. |
 | `max_players_total` | `1024` | Global player limit. |
 | `slow_player_drop_ratio` | `5.0` | Percent of dropped sends above which a player is disconnected. |

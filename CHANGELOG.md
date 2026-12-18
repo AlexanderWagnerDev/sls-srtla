@@ -11,6 +11,23 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
+### Fixed
+
+- Publisher receive buffers were sized for `ingest.latency_ms` (the minimum,
+  120 ms by default) instead of the latency a publisher actually negotiates.
+  At 1 s or more libsrt dropped packets with "No room to store incoming
+  packet". They are now sized for `ingest.max_latency_ms`, or 8000 ms when that
+  is `0`, and the server warns when a publisher negotiates more than that.
+- Player send buffers are sized for `egress.max_latency_ms` instead of the
+  publisher's minimum latency.
+- A player for a stream that has not been published since start (or was idle
+  long enough to be dropped) is refused with 404 like any stream that is not
+  live, not with 503.
+- Refused handshakes no longer log two libsrt warnings each; the server logs the
+  decision at debug level.
+
 ## [0.1.0] - 2026-12-18
 
 First release: the first working implementation, alpha quality. Ingest, egress,
@@ -288,5 +305,6 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0

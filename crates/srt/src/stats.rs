@@ -138,6 +138,10 @@ pub struct BufferPlan {
     pub flight_window: i32,
     pub recv_buffer: i32,
     pub send_buffer: i32,
+    /// The latency the plan was computed for. A connection that negotiates a
+    /// higher latency holds more data than the buffers fit, and libsrt drops
+    /// the excess ("No room to store incoming packet").
+    pub sized_for_latency_ms: u32,
 }
 
 const MTU_PAYLOAD: u64 = 1316;
@@ -165,6 +169,7 @@ impl BufferPlan {
             // plus a little slack for retransmission bursts.
             recv_buffer: packets.saturating_mul(1500).clamp(1500 * 64, i32::MAX / 2),
             send_buffer: packets.saturating_mul(1500).clamp(1500 * 64, i32::MAX / 2),
+            sized_for_latency_ms: latency_ms,
         }
     }
 
@@ -275,8 +280,12 @@ impl LiveOptions {
         Ok(())
     }
 
-    /// Configure an accepted publisher socket: the same receive behaviour, with
-    /// the buffers recomputed for the negotiated latency.
+    /// Configure an accepted publisher socket: the same receive behaviour.
+    ///
+    /// The buffers are applied again for completeness only. libsrt allocates
+    /// them during the handshake from the listener's options, so they cannot
+    /// grow for the negotiated latency here; the listener's plan has to cover
+    /// the highest latency a publisher may negotiate.
     pub fn apply_accepted(&self, socket: &crate::Socket) -> Result<(), crate::SrtError> {
         socket.set_bool(srt_sys::SRTO_RCVSYN, false)?;
         socket.set_bool(srt_sys::SRTO_SNDSYN, false)?;
