@@ -441,8 +441,9 @@ fn install_signals(tx: std::sync::mpsc::Sender<Signal>) {
 
 #[cfg(not(unix))]
 fn install_signals(tx: std::sync::mpsc::Sender<Signal>) {
-    // Windows has no SIGTERM. Ctrl-C is delivered as an interrupt; a service
-    // wrapper sends a console event which Rust surfaces the same way.
+    // Windows has no SIGTERM and no interrupt handler is installed here: a
+    // service wrapper stops the process. The sender must stay alive, see
+    // `ctrlc_lite`.
     if let Err(e) = ctrlc_lite(Arc::new(move || {
         let _ = tx.send(Signal::Stop);
     })) {
@@ -452,10 +453,12 @@ fn install_signals(tx: std::sync::mpsc::Sender<Signal>) {
 
 #[cfg(not(unix))]
 fn ctrlc_lite(handler: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
-    // `tokio::signal::ctrl_c` needs a runtime; the main thread is blocking before
-    // the runtime exists, so a tiny Win32-free implementation watches stdin close
-    // instead. Documented limitation: on Windows use a service wrapper.
-    let _ = handler;
+    // Documented limitation: on Windows use a service wrapper. The handler owns
+    // the only sender of the signal channel, so it is kept for the life of the
+    // process: dropping it would disconnect the channel and end the main loop
+    // immediately after startup.
+    static HANDLER: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+    let _ = HANDLER.set(handler);
     Ok(())
 }
 
