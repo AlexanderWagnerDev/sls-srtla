@@ -191,7 +191,7 @@ impl Server {
         ));
         let egress = Egress::bind(
             config.egress.listen,
-            &config.ingest_options(),
+            &config.egress_options(),
             config.egress.backlog,
             player_gate,
         )

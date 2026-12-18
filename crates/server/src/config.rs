@@ -147,6 +147,14 @@ impl Default for IngestConfig {
     }
 }
 
+/// Latency the publisher buffers are sized for when `ingest.max_latency_ms` is
+/// 0 (no limit). Mobile and bonded uplinks commonly negotiate 1 to 5 s; this
+/// matches the default player clamp (`egress.max_latency_ms`).
+pub const UNBOUNDED_INGEST_BUFFER_LATENCY_MS: u32 = 8000;
+
+/// Round-trip time the buffers reserve for retransmissions.
+const BUFFER_RTT_MS: u32 = 200;
+
 /// Player egress.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -562,9 +570,45 @@ impl Config {
             peer_idle_timeout_ms: self.ingest.peer_idle_timeout_ms,
             buffers: srt::BufferPlan::compute(
                 self.ingest.max_bitrate_kbps,
-                self.ingest.latency_ms,
-                200,
+                self.ingest_buffer_latency_ms(),
+                BUFFER_RTT_MS,
             ),
+        }
+    }
+
+    /// The latency the publisher receive buffers are sized for.
+    ///
+    /// The negotiated latency is the larger of `ingest.latency_ms` and the
+    /// sender's own latency, and libsrt allocates the receive buffer during the
+    /// handshake from the listener's options. So the buffer must fit the
+    /// highest latency a publisher may negotiate, not the configured minimum:
+    /// `ingest.max_latency_ms`, or [`UNBOUNDED_INGEST_BUFFER_LATENCY_MS`] when
+    /// that is 0.
+    #[must_use]
+    pub fn ingest_buffer_latency_ms(&self) -> u32 {
+        let ceiling = if self.ingest.max_latency_ms > 0 {
+            self.ingest.max_latency_ms
+        } else {
+            UNBOUNDED_INGEST_BUFFER_LATENCY_MS
+        };
+        ceiling.max(self.ingest.latency_ms)
+    }
+
+    /// Effective SRT options for the player listener.
+    ///
+    /// The same as [`Config::ingest_options`], with the send buffers sized for
+    /// the longest latency a player may use (`egress.max_latency_ms`): libsrt
+    /// keeps a packet in the send buffer until it is acknowledged or too late
+    /// for the player.
+    #[must_use]
+    pub fn egress_options(&self) -> srt::LiveOptions {
+        srt::LiveOptions {
+            buffers: srt::BufferPlan::compute(
+                self.ingest.max_bitrate_kbps,
+                self.egress.max_latency_ms.max(self.egress.latency_ms),
+                BUFFER_RTT_MS,
+            ),
+            ..self.ingest_options()
         }
     }
 
@@ -657,6 +701,57 @@ mod tests {
             cfg.ingest_options().buffers
         };
         assert!(plan.flight_window > low.flight_window);
+    }
+
+    #[test]
+    fn ingest_buffers_fit_the_highest_negotiable_latency() {
+        // The old plan sized for `latency_ms` alone: 120 ms + 2 x 200 ms RTT at
+        // 20 Mbit/s gave 1234 packets, which overflowed at a negotiated 1.3 s.
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.ingest_buffer_latency_ms(),
+            UNBOUNDED_INGEST_BUFFER_LATENCY_MS
+        );
+        let unbounded = cfg.ingest_options().buffers;
+        assert_eq!(
+            unbounded.sized_for_latency_ms,
+            UNBOUNDED_INGEST_BUFFER_LATENCY_MS
+        );
+        assert!(unbounded.flight_window > 1234 * 5, "{unbounded:?}");
+
+        cfg.ingest.max_latency_ms = 3000;
+        assert_eq!(cfg.ingest_buffer_latency_ms(), 3000);
+        let bounded = cfg.ingest_options().buffers;
+        // (3000 + 400) ms at 2.5 MB/s with 25 % headroom, in 1316-byte packets.
+        assert!(
+            (8070..=8080).contains(&bounded.flight_window),
+            "{bounded:?}"
+        );
+
+        cfg.ingest.latency_ms = 4000;
+        cfg.ingest.max_latency_ms = 0;
+        assert_eq!(
+            cfg.ingest_buffer_latency_ms(),
+            UNBOUNDED_INGEST_BUFFER_LATENCY_MS
+        );
+        cfg.ingest.latency_ms = 9000;
+        assert_eq!(
+            cfg.ingest_buffer_latency_ms(),
+            9000,
+            "never below the minimum"
+        );
+    }
+
+    #[test]
+    fn egress_buffers_fit_the_player_latency_clamp() {
+        let mut cfg = Config::default();
+        cfg.ingest.max_latency_ms = 1000;
+        let egress = cfg.egress_options();
+        assert_eq!(
+            egress.buffers.sized_for_latency_ms,
+            cfg.egress.max_latency_ms
+        );
+        assert_eq!(egress.latency_ms, cfg.ingest_options().latency_ms);
     }
 
     #[test]

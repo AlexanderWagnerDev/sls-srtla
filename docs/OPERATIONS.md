@@ -213,10 +213,24 @@ The SRT rejection reason carries an HTTP-like status:
 |---|---|
 | 401 | No stream id. |
 | 403 | Unknown publisher key, inactive stream, or a player key used on the ingest port. |
-| 404 | A player asked for a stream that is not live. |
+| 404 | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting). |
 | 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
 | 429 | The stream limit, the player limit or the brute-force ban. |
-| 503 | A passphrase is configured but the encryption key is missing. |
+| 503 | A passphrase is configured but the encryption key is missing. The server also logs an error then. |
+
+A player that keeps retrying an offline stream produces one 404 per attempt.
+That is expected and logged at debug level only (`handshake rejected` with the
+peer and the status); libsrt's own two lines about it are lowered to debug too.
+
+### libsrt warns "No room to store incoming packet"
+
+The publisher's receive buffer is full and libsrt drops the packet; the picture
+breaks. The buffers are sized from `ingest.max_bitrate_kbps` and the highest
+latency a publisher may negotiate (`ingest.max_latency_ms`, or 8000 ms when it
+is `0`). The warning's `timespan` is the latency that data actually spans. When
+the server also logged "publisher latency … exceeds the … ms the receive buffer
+is sized for", raise `ingest.max_latency_ms`; otherwise the publisher sends more
+than `ingest.max_bitrate_kbps`, so raise that.
 
 ### Players connect but see no picture
 

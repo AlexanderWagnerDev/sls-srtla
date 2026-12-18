@@ -12,6 +12,7 @@
 
 use server::auth::{Auth, BruteForce};
 use server::db::{AuthSnapshot, Permissions, PlayerKey, StreamDef};
+use server::egress::PlayerGate;
 use server::ingest::{GateKind, PublisherGate};
 use server::registry::Registry;
 use server::srtla_glue::RealPeer;
@@ -459,4 +460,29 @@ fn a_replacement_keeps_the_slot_while_the_old_publisher_leaves_during_the_check(
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     flapper.join().unwrap();
+}
+
+/// A player for a stream that is not live is told 404, whether the stream was
+/// never published since start or its publisher has left. 503 is reserved for a
+/// server-side fault, so a player retrying an offline stream does not look like
+/// one in the logs.
+#[test]
+fn a_player_for_a_stream_that_is_not_live_gets_404() {
+    let auth = auth_over(vec![stream()]);
+    let registry = Arc::new(Registry::new(
+        10,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ));
+    let players = PlayerGate::new(auth, Arc::clone(&registry), 10, 2000, 120, 8000, 10);
+    let handshake = info("203.0.113.9:5000", "play_a");
+
+    // Never published: the registry has no entry for the stream.
+    let never = players.authenticate(&handshake).unwrap_err();
+    assert_eq!(never.status(), 404);
+
+    // Published once and gone: the entry exists but is not live.
+    let _ = registry.entry(1, "live_test_a");
+    let gone = players.authenticate(&handshake).unwrap_err();
+    assert_eq!(gone.status(), 404);
 }

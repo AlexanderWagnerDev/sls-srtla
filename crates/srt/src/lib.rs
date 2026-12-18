@@ -228,9 +228,21 @@ unsafe extern "C" fn log_handler(
 /// state, not a fault.
 const IDLE_ACCEPT_POLL: &str = "no pending connection available at the moment";
 
-/// Level a libsrt message is forwarded at: idle accept polls drop to debug.
+/// Markers of libsrt's two warnings that echo a rejection the listen hook chose
+/// itself (`srt_setrejectreason` with a predefined or user status): every
+/// refused handshake, such as a player retrying an offline stream, would log
+/// them twice at warning level. The server logs its own decision instead.
+/// Rejections that libsrt decides itself, such as a wrong passphrase, carry
+/// other reason texts and keep their level.
+const APPLICATION_REJECTION: [&str; 2] = [
+    "INTERNAL REJECTION - ERROR:PREDEFINED:",
+    "Application-defined rejection reason",
+];
+
+/// Level a libsrt message is forwarded at: idle accept polls and the echo of an
+/// application-chosen rejection drop to debug.
 fn effective_level(level: c_int, msg: &str) -> c_int {
-    if msg.contains(IDLE_ACCEPT_POLL) {
+    if msg.contains(IDLE_ACCEPT_POLL) || APPLICATION_REJECTION.iter().any(|m| msg.contains(m)) {
         srt_sys::SRT_LOG_LEVEL_DEBUG
     } else {
         level
@@ -247,6 +259,29 @@ mod tests {
         assert_eq!(
             effective_level(srt_sys::SRT_LOG_LEVEL_ERROR, msg),
             srt_sys::SRT_LOG_LEVEL_DEBUG
+        );
+    }
+
+    #[test]
+    fn the_echo_of_an_application_rejection_is_logged_at_debug() {
+        for msg in [
+            "@510346778:newConnection: connection rejected due to: INTERNAL REJECTION - ERROR:PREDEFINED:503",
+            "processConnectRequest: rsp(REJECT): 2404 - Application-defined rejection reason",
+        ] {
+            assert_eq!(
+                effective_level(srt_sys::SRT_LOG_LEVEL_WARNING, msg),
+                srt_sys::SRT_LOG_LEVEL_DEBUG,
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_receive_buffer_overflow_keeps_its_level() {
+        let msg = "@510346820: No room to store incoming packet seqno 11093, insert offset 1255.";
+        assert_eq!(
+            effective_level(srt_sys::SRT_LOG_LEVEL_WARNING, msg),
+            srt_sys::SRT_LOG_LEVEL_WARNING
         );
     }
 

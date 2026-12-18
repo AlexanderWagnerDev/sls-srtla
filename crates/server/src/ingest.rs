@@ -209,6 +209,8 @@ pub struct Ingest {
     gate: Arc<PublisherGate>,
     /// Reject a publisher whose negotiated latency is above this; 0 = no limit.
     max_latency_ms: u32,
+    /// The latency the listener's receive buffers are sized for.
+    buffer_latency_ms: u32,
     /// What the hook authenticated, by the socket id of the handshake.
     pending: Arc<Pending<AcceptedPublisher>>,
 }
@@ -252,6 +254,7 @@ impl Ingest {
             listener,
             gate,
             max_latency_ms,
+            buffer_latency_ms: opts.buffers.sized_for_latency_ms,
             pending,
         })
     }
@@ -307,6 +310,16 @@ impl Ingest {
                         self.gate.release_slot(socket.as_raw());
                         let _ = socket.close();
                         continue;
+                    }
+                    if ms > self.buffer_latency_ms {
+                        tracing::warn!(
+                            peer = %accepted.peer_ip,
+                            latency_ms = ms,
+                            buffer_latency_ms = self.buffer_latency_ms,
+                            "publisher latency {ms} ms exceeds the {} ms the receive buffer is \
+                             sized for; expect dropped packets (raise ingest.max_latency_ms)",
+                            self.buffer_latency_ms
+                        );
                     }
                 }
                 Err(e) => {
