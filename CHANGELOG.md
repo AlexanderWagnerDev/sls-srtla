@@ -11,6 +11,8 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-19
+
 ### Fixed
 
 - `egress`: the player listener was configured with `ingest.latency_ms`
@@ -328,6 +330,7 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0
