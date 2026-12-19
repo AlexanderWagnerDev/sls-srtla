@@ -532,9 +532,9 @@ def irl4you():
     allow_permissions(dump("irl4you: imported"), "irl4you")
 
     # The app streams from a rear camera that records 1920x1080 unless it is
-    # switched to the front one. The API 34 emulator has only a front camera
-    # (it records 1080p), so Start alone fails with "No suitable camera
-    # found (needs 1080p)".
+    # switched to the front one. The emulator's rear camera has no 1920x1080
+    # size (Start alone: "No suitable camera found (needs 1080p)"); the
+    # cell adds the emulated front camera, which records 1080p.
     flip, nodes = wait_for(IRL4YOU_FLIP, "irl4you: main screen")
     if flip is None:
         raise SystemExit(
