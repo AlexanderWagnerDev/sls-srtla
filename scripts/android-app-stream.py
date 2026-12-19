@@ -432,6 +432,8 @@ IRL4YOU_LATENCIES = (120, 250, 500, 1000, 2000, 4000, 6000)
 IRL4YOU_LATENCY_MIN_INDEX = 2
 # The import dialog's title ("Add connection sls-srtla?").
 IRL4YOU_IMPORT_DIALOG = r"(?i)add connection"
+IRL4YOU_START = r"(?i)^start\s*/\s*stop$"
+IRL4YOU_FLIP = r"(?i)^switch camera"
 
 
 def irl4you_link(transport, host, port, key, latency_ms=None):
@@ -529,7 +531,24 @@ def irl4you():
     time.sleep(2)
     allow_permissions(dump("irl4you: imported"), "irl4you")
 
-    start, nodes = wait_for(r"(?i)^start\s*/\s*stop$", "irl4you: main screen")
+    # The app streams from a rear camera that records 1920x1080 unless it is
+    # switched to the front one. The API 34 emulator has only a front camera
+    # (it records 1080p), so Start alone fails with "No suitable camera
+    # found (needs 1080p)".
+    flip, nodes = wait_for(IRL4YOU_FLIP, "irl4you: main screen")
+    if flip is None:
+        raise SystemExit(
+            f"irl4you: no 'Switch camera' button "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
+    print(f"irl4you: switching to the front camera at {flip['center']}", flush=True)
+    tap(flip)
+    time.sleep(3)
+    nodes = dump("irl4you: front camera")
+    if find_text(nodes, r"(?i)no front camera") is not None:
+        raise SystemExit("irl4you: the app found no front camera")
+
+    start = find_text(nodes, IRL4YOU_START)
     if start is None:
         raise SystemExit(
             f"irl4you: no 'Start / Stop' button "
@@ -544,6 +563,8 @@ def irl4you():
             f"irl4you: the app is gone after Start "
             f"(foreground: {foreground_package(nodes) or 'unknown'})"
         )
+    if find_text(nodes, r"(?i)no suitable camera") is not None:
+        raise SystemExit("irl4you: the app found no camera that records 1080p")
     print("irl4you: stream started, the server decides whether it arrived", flush=True)
 
 

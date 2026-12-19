@@ -108,12 +108,13 @@ projects.
   link (`irl4youcam://c/`, raw-deflated JSON in base64url, built by
   `scripts/android-app-stream.py`, which checks it with `--self-test` in
   CI); the profile latency goes into the server URL (`?latency=`), because
-  the app's latency menu starts at 500 ms. It streams only from a rear
-  camera that records 1920x1080, so its cells start the emulator with
-  `-camera-back emulated` (the other apps keep the default, front camera
-  only). Status of the IRL4YOU Cam cells: pending. On the first run
-  (app 1.1.53, API 34 emulator) the link import worked and the app refused
-  to start without a 1080p rear camera; no cell has published yet. Fork pull requests skip this workflow
+  the app's latency menu starts at 500 ms. It picks a rear
+  camera that records 1920x1080 by default, and the API 34 emulator has
+  only a front one (`-camera-back emulated` adds none there), so the script
+  switches the app to its front camera before Start. Status of the IRL4YOU
+  Cam cells: pending. On the first runs (app 1.1.53, API 34 emulator) the
+  link import worked and the app refused to start without a 1080p rear
+  camera; no cell has published yet. Fork pull requests skip this workflow
   (no secrets for the app packages). macOS runners are used only for
   Moblin. The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits
