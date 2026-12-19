@@ -495,8 +495,8 @@ def allow_permissions(nodes, label):
 IRL4YOU_NO_CAMERA = r"(?i)no suitable camera"
 
 
-class Irl4youStartError(SystemExit):
-    """irl4you_start() gave up; it still ends the script like SystemExit."""
+class Irl4youStartError(Exception):
+    """irl4you_start() gave up; irl4you() ends the script with it."""
 
 
 def irl4you_start():
@@ -575,7 +575,10 @@ def irl4you():
     time.sleep(2)
     allow_permissions(dump("irl4you: imported"), "irl4you")
 
-    nodes = irl4you_start()
+    try:
+        nodes = irl4you_start()
+    except Irl4youStartError as e:
+        raise SystemExit(str(e)) from None
     if not in_app(nodes):
         raise SystemExit(
             f"irl4you: the app is gone after Start "
