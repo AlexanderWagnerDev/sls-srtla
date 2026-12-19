@@ -102,21 +102,21 @@ projects.
   and the server disconnected it (`scripts/interop-server.sh`): the warning
   `bitrate limit exceeded` and the worker's own record of the removal
   (`why=Evicted`) are both required. The limit is 300 kbit/s, 100 for IRL
-  Pro (its emulated camera streams about 280 kbit/s) and IRL4YOU Cam (same
-  emulated camera, not measured yet) and 40 for Moblin (black frames in the
-  simulator). IRL4YOU Cam is configured through its own connection share
+  Pro (its emulated camera streams about 280 kbit/s) and IRL4YOU Cam (it
+  streamed 330 to 970 kbit/s in the matrix) and 40 for Moblin (black
+  frames in the simulator). IRL4YOU Cam is configured through its own connection share
   link (`irl4youcam://c/`, raw-deflated JSON in base64url, built by
   `scripts/android-app-stream.py`, which checks it with `--self-test` in
   CI); the profile latency goes into the server URL (`?latency=`), because
-  the app's latency menu starts at 500 ms. It needs a camera
-  that records 1920x1080. The API 34 emulator's default camera, the
-  emulated rear one, has no 1920x1080 size (largest 1856x1392); its
-  emulated front camera has one, so these cells start the emulator
-  with `-camera-front emulated` and the script switches the app to the front camera when Start
-  reports no 1080p camera (the other apps keep the default). Status of the IRL4YOU
-  Cam cells: pending. On the first runs (app 1.1.53, API 34 emulator) the
-  link import worked and the app refused to start without a 1080p rear
-  camera; no cell has published yet. Fork pull requests skip this workflow
+  the app's latency menu starts at 500 ms. It needs a camera that records
+  1920x1080. The API 34 emulator's default camera, the emulated rear one,
+  has no 1920x1080 size (largest 1856x1392); its emulated front camera has
+  one, so these cells start the emulator with `-camera-front emulated` and
+  the script switches the app to the front camera when Start reports no
+  1080p camera (the other apps keep the default). IRL4YOU Cam verified by
+  running: commit fe9b470, app 1.1.53, API 34 emulator, all 8 cells green
+  (both transports, all four profiles; 2 SRTLA links in the live cells, `over-limit`
+  evicted at 100 kbit/s). Fork pull requests skip this workflow
   (no secrets for the app packages). macOS runners are used only for
   Moblin. The app cells over plain SRT are new and verified only in CI. All cells start at
   once: each Moblin cell builds the pinned Moblin itself, so no cell waits

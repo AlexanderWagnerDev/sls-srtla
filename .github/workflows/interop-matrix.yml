@@ -197,8 +197,8 @@ jobs:
           - client: irl-pro
             profile: over-limit
             limit: 100
-          # IRL4YOU Cam encodes the same emulated camera; until a run has
-          # measured it, it gets IRL Pro's threshold.
+          # IRL4YOU Cam streamed 330 to 970 kbit/s in the matrix (emulated
+          # front camera); 100 kbit/s keeps it clearly over the limit.
           - client: irl4you
             profile: over-limit
             limit: 100
