@@ -495,6 +495,10 @@ def allow_permissions(nodes, label):
 IRL4YOU_NO_CAMERA = r"(?i)no suitable camera"
 
 
+class Irl4youStartError(SystemExit):
+    """irl4you_start() gave up; it still ends the script like SystemExit."""
+
+
 def irl4you_start():
     """Tap Start; on "No suitable camera found (needs 1080p)" switch the app
     to its front camera and tap Start again. Returns the screen after Start.
@@ -507,7 +511,7 @@ def irl4you_start():
     start, nodes = wait_for(IRL4YOU_START, "irl4you: main screen")
     for camera in ("default", "front"):
         if start is None:
-            raise SystemExit(
+            raise Irl4youStartError(
                 f"irl4you: no 'Start / Stop' button "
                 f"(foreground: {foreground_package(nodes) or 'unknown'})"
             )
@@ -521,15 +525,15 @@ def irl4you_start():
             break
         flip = find_text(nodes, IRL4YOU_FLIP)
         if flip is None:
-            raise SystemExit("irl4you: no camera records 1080p and there is no 'Switch camera' button")
+            raise Irl4youStartError("irl4you: no camera records 1080p and there is no 'Switch camera' button")
         print(f"irl4you: switching to the front camera at {flip['center']}", flush=True)
         tap(flip)
         time.sleep(3)
         nodes = dump("irl4you: front camera")
         if find_text(nodes, r"(?i)no front camera") is not None:
-            raise SystemExit("irl4you: the app found no front camera")
+            raise Irl4youStartError("irl4you: the app found no front camera")
         start = find_text(nodes, IRL4YOU_START)
-    raise SystemExit("irl4you: the app found no camera that records 1080p")
+    raise Irl4youStartError("irl4you: the app found no camera that records 1080p")
 
 
 def irl4you():
@@ -578,6 +582,10 @@ def irl4you():
             f"(foreground: {foreground_package(nodes) or 'unknown'})"
         )
     print("irl4you: stream started, the server decides whether it arrived", flush=True)
+
+
+START_DESC = "Start / Stop"
+FLIP_DESC = "Switch camera (front/rear)"
 
 
 class _FakeUi:
@@ -641,7 +649,7 @@ def test_wait_for_gives_up_after_its_timeout():
 
 def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
     nodes, ui = _with_fake_ui(
-        [[{"text": "Allow"}], [{"text": "Allow"}], [{"desc": "Start / Stop"}]],
+        [[{"text": "Allow"}], [{"text": "Allow"}], [{"desc": START_DESC}]],
         lambda ui: allow_permissions(dump("first"), "test"),
     )
     assert ui.taps == ["Allow", "Allow"], ui.taps
@@ -663,13 +671,13 @@ def test_allow_permissions_stops_after_three_prompts():
     assert ui.taps == ["Allow"] * 3, ui.taps
 
 
-MAIN_SCREEN = [{"desc": "Switch camera (front/rear)"}, {"desc": "Start / Stop"}]
+MAIN_SCREEN = [{"desc": FLIP_DESC}, {"desc": START_DESC}]
 NO_CAMERA = [{"text": "No suitable camera found (needs 1080p)", "clickable": False}]
 
 
 def test_irl4you_start_keeps_a_camera_that_works():
     _, ui = _with_fake_ui([MAIN_SCREEN, MAIN_SCREEN], lambda ui: irl4you_start())
-    assert ui.taps == ["Start / Stop"], ui.taps
+    assert ui.taps == [START_DESC], ui.taps
 
 
 def test_irl4you_start_switches_to_the_front_camera_when_asked():
@@ -677,13 +685,13 @@ def test_irl4you_start_switches_to_the_front_camera_when_asked():
         [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN],
         lambda ui: irl4you_start(),
     )
-    assert ui.taps == ["Start / Stop", "Switch camera (front/rear)", "Start / Stop"], ui.taps
+    assert ui.taps == [START_DESC, FLIP_DESC, START_DESC], ui.taps
 
 
 def _irl4you_start_fails(screens, message):
     try:
         _with_fake_ui(screens, lambda ui: irl4you_start())
-    except SystemExit as e:
+    except Irl4youStartError as e:
         assert message in str(e), e
     else:
         raise AssertionError(f"irl4you_start did not fail with {message!r}")
