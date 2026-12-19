@@ -112,8 +112,8 @@ projects.
   that records 1920x1080. The API 34 emulator's default camera, the
   emulated rear one, has no 1920x1080 size (largest 1856x1392); its
   emulated front camera has one, so these cells start the emulator
-  with `-camera-front emulated` and the script switches the app to the front camera before
-  Start (the other apps keep the default). Status of the IRL4YOU
+  with `-camera-front emulated` and the script switches the app to the front camera when Start
+  reports no 1080p camera (the other apps keep the default). Status of the IRL4YOU
   Cam cells: pending. On the first runs (app 1.1.53, API 34 emulator) the
   link import worked and the app refused to start without a 1080p rear
   camera; no cell has published yet. Fork pull requests skip this workflow

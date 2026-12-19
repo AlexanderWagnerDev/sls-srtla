@@ -492,6 +492,46 @@ def allow_permissions(nodes, label):
     return nodes
 
 
+IRL4YOU_NO_CAMERA = r"(?i)no suitable camera"
+
+
+def irl4you_start():
+    """Tap Start; on "No suitable camera found (needs 1080p)" switch the app
+    to its front camera and tap Start again. Returns the screen after Start.
+
+    The app streams from a rear camera that records 1920x1080 unless it is
+    switched to the front one. The emulator's rear camera has no 1920x1080
+    size; the cell adds the emulated front camera, which has one. The switch
+    is a toggle, so it is tapped only when Start asked for it.
+    """
+    start, nodes = wait_for(IRL4YOU_START, "irl4you: main screen")
+    for camera in ("default", "front"):
+        if start is None:
+            raise SystemExit(
+                f"irl4you: no 'Start / Stop' button "
+                f"(foreground: {foreground_package(nodes) or 'unknown'})"
+            )
+        print(f"irl4you: tapping 'Start / Stop' at {start['center']} ({camera} camera)", flush=True)
+        tap(start)
+        time.sleep(4)
+        nodes = allow_permissions(dump(f"irl4you: after Start ({camera} camera)"), "irl4you")
+        if find_text(nodes, IRL4YOU_NO_CAMERA) is None:
+            return nodes
+        if camera == "front":
+            break
+        flip = find_text(nodes, IRL4YOU_FLIP)
+        if flip is None:
+            raise SystemExit("irl4you: no camera records 1080p and there is no 'Switch camera' button")
+        print(f"irl4you: switching to the front camera at {flip['center']}", flush=True)
+        tap(flip)
+        time.sleep(3)
+        nodes = dump("irl4you: front camera")
+        if find_text(nodes, r"(?i)no front camera") is not None:
+            raise SystemExit("irl4you: the app found no front camera")
+        start = find_text(nodes, IRL4YOU_START)
+    raise SystemExit("irl4you: the app found no camera that records 1080p")
+
+
 def irl4you():
     """IRL4YOU Cam: import the connection from its share link, then Start.
 
@@ -531,40 +571,12 @@ def irl4you():
     time.sleep(2)
     allow_permissions(dump("irl4you: imported"), "irl4you")
 
-    # The app streams from a rear camera that records 1920x1080 unless it is
-    # switched to the front one. The emulator's rear camera has no 1920x1080
-    # size (Start alone: "No suitable camera found (needs 1080p)"); the
-    # cell adds the emulated front camera, which records 1080p.
-    flip, nodes = wait_for(IRL4YOU_FLIP, "irl4you: main screen")
-    if flip is None:
-        raise SystemExit(
-            f"irl4you: no 'Switch camera' button "
-            f"(foreground: {foreground_package(nodes) or 'unknown'})"
-        )
-    print(f"irl4you: switching to the front camera at {flip['center']}", flush=True)
-    tap(flip)
-    time.sleep(3)
-    nodes = dump("irl4you: front camera")
-    if find_text(nodes, r"(?i)no front camera") is not None:
-        raise SystemExit("irl4you: the app found no front camera")
-
-    start = find_text(nodes, IRL4YOU_START)
-    if start is None:
-        raise SystemExit(
-            f"irl4you: no 'Start / Stop' button "
-            f"(foreground: {foreground_package(nodes) or 'unknown'})"
-        )
-    print(f"irl4you: tapping 'Start / Stop' at {start['center']}", flush=True)
-    tap(start)
-    time.sleep(4)
-    nodes = allow_permissions(dump("irl4you: after Start"), "irl4you")
+    nodes = irl4you_start()
     if not in_app(nodes):
         raise SystemExit(
             f"irl4you: the app is gone after Start "
             f"(foreground: {foreground_package(nodes) or 'unknown'})"
         )
-    if find_text(nodes, r"(?i)no suitable camera") is not None:
-        raise SystemExit("irl4you: the app found no camera that records 1080p")
     print("irl4you: stream started, the server decides whether it arrived", flush=True)
 
 
@@ -651,6 +663,46 @@ def test_allow_permissions_stops_after_three_prompts():
     assert ui.taps == ["Allow"] * 3, ui.taps
 
 
+MAIN_SCREEN = [{"desc": "Switch camera (front/rear)"}, {"desc": "Start / Stop"}]
+NO_CAMERA = [{"text": "No suitable camera found (needs 1080p)", "clickable": False}]
+
+
+def test_irl4you_start_keeps_a_camera_that_works():
+    _, ui = _with_fake_ui([MAIN_SCREEN, MAIN_SCREEN], lambda ui: irl4you_start())
+    assert ui.taps == ["Start / Stop"], ui.taps
+
+
+def test_irl4you_start_switches_to_the_front_camera_when_asked():
+    _, ui = _with_fake_ui(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN],
+        lambda ui: irl4you_start(),
+    )
+    assert ui.taps == ["Start / Stop", "Switch camera (front/rear)", "Start / Stop"], ui.taps
+
+
+def _irl4you_start_fails(screens, message):
+    try:
+        _with_fake_ui(screens, lambda ui: irl4you_start())
+    except SystemExit as e:
+        assert message in str(e), e
+    else:
+        raise AssertionError(f"irl4you_start did not fail with {message!r}")
+
+
+def test_irl4you_start_fails_without_a_front_camera():
+    no_front = [{"text": "No front camera found", "clickable": False}]
+    _irl4you_start_fails(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN + no_front], "no front camera"
+    )
+
+
+def test_irl4you_start_fails_when_the_front_camera_does_not_fit_either():
+    _irl4you_start_fails(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA],
+        "no camera that records 1080p",
+    )
+
+
 def test_read_ui_dumps_again_after_an_empty_dump():
     xml = '<hierarchy><node bounds="[0,0][2,2]" text="Start" /></hierarchy>'
     answers = ["", "<hierarchy", xml]
@@ -687,6 +739,10 @@ def self_test():
     test_allow_permissions_taps_successive_prompts_then_returns_the_app()
     test_allow_permissions_ignores_a_label_that_is_not_a_button()
     test_allow_permissions_stops_after_three_prompts()
+    test_irl4you_start_keeps_a_camera_that_works()
+    test_irl4you_start_switches_to_the_front_camera_when_asked()
+    test_irl4you_start_fails_without_a_front_camera()
+    test_irl4you_start_fails_when_the_front_camera_does_not_fit_either()
     for transport in ("srtla", "srt"):
         link = irl4you_link(transport, "10.0.2.2", "5000", "live_test", "200")
         assert re.fullmatch(r"irl4youcam://c/[A-Za-z0-9_-]+", link), link
