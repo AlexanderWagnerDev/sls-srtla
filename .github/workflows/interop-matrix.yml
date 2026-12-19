@@ -19,6 +19,9 @@
 #                ingest. SRT only.
 # - irlwhatever  Android app on an emulator, driven by its UI. Both.
 # - irl-pro      Android app on an emulator, driven by its UI. Both.
+# - irl4you      IRL4YOU Cam, Android app on an emulator, configured through
+#                its own connection share link (irl4youcam://) and started
+#                from its UI. Both.
 # - moblin       iOS app on a simulator, configured through its documented
 #                moblin:// settings import and driven with Appium. Both.
 #
@@ -51,12 +54,13 @@
 #   plus the secret IRL_APPS_TOKEN (contents: read); the latest release is used.
 #
 # Any file name works, .apk or .xapk (scripts/stage-android-app.py): a plain
-# name (IRLwhatever.apk, IRL+Pro.xapk, IRL-Pro.xapk) wins, otherwise the
-# highest version matching IRLwhatever* or IRL*Pro* is taken
-# (IRL+Pro_3.10.1_APKPure.xapk beats IRL+Pro_3.5.23_APKPure.xapk). For a
+# name (IRLwhatever.apk, IRL+Pro.xapk, IRL-Pro.xapk, IRL4YOU.apk) wins,
+# otherwise the highest version matching IRLwhatever*, IRL*Pro* or IRL4YOU*
+# is taken (IRL+Pro_3.10.1_APKPure.xapk beats IRL+Pro_3.5.23_APKPure.xapk;
+# IRL4YOU+Cam-+IRL+Streaming+App_1.1.53_APKPure.apk is found as is). For a
 # directory URL the server's listing is read; without a listing only the
 # plain names can be found.
-name: Interop matrix (IRLwhatever, IRL Pro, Moblin, srtla_send, SRT)
+name: Interop matrix (IRLwhatever, IRL Pro, IRL4YOU Cam, Moblin, srtla_send, SRT)
 
 on:
   workflow_dispatch:
@@ -101,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [srtla_send, belabox, srt-caller, ffmpeg, irlwhatever, irl-pro, moblin]
+        client: [srtla_send, belabox, srt-caller, ffmpeg, irlwhatever, irl-pro, irl4you, moblin]
         transport: [srtla, srt]
         profile: [low-latency, default, high-latency, over-limit]
         exclude:
@@ -139,6 +143,16 @@ jobs:
             platform: android
             package_names: "IRL+Pro,IRL-Pro,IRLPro"
             package_pattern: "IRL*Pro*"
+          - client: irl4you
+            runner: ubuntu-latest
+            platform: android
+            package_names: "IRL4YOU-Cam,IRL4YOU+Cam,IRL4YOUCam,IRL4YOU"
+            package_pattern: "IRL4YOU*"
+            # The app needs a camera that records 1920x1080. The emulator's
+            # default camera is its emulated rear one, which has no 1920x1080
+            # size (largest 1856x1392); its emulated front camera has one, so
+            # these cells add it and the script switches the app to it.
+            camera_front: emulated
           - client: moblin
             runner: macos-latest
             platform: ios
@@ -181,6 +195,11 @@ jobs:
           # 280 kbit/s whatever the setting (measured in the live cells), so
           # 300 kbit/s is not "over" for it either.
           - client: irl-pro
+            profile: over-limit
+            limit: 100
+          # IRL4YOU Cam streamed 330 to 970 kbit/s in the matrix (emulated
+          # front camera); 100 kbit/s keeps it clearly over the limit.
+          - client: irl4you
             profile: over-limit
             limit: 100
           # srtla_send only: uplinks drop out in turn and come back.
@@ -366,6 +385,9 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
+          # The action's default options, plus an emulated front camera where
+          # the cell asks for one (camera_front).
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim ${{ matrix.camera_front && format('-camera-front {0}', matrix.camera_front) || '' }}
           # Runs on the host, with adb available. android-interop.sh starts the
           # server with the profile, installs the app, drives its UI and
           # asserts the profile's expected outcome.

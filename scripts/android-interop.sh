@@ -38,7 +38,9 @@ PKG=$(comm -13 <(echo "$before") <(echo "$after") | sed 's/package://' | head -1
 [[ -n "$PKG" ]] || { echo "::error::no package appeared after install"; exit 1; }
 echo "installed $PKG"
 # First-run dialogs: grant what the app declares, ignore the rest.
-for perm in android.permission.CAMERA android.permission.RECORD_AUDIO; do
+# Notifications are asked for on first start from API 33 on (IRL4YOU Cam).
+for perm in android.permission.CAMERA android.permission.RECORD_AUDIO \
+            android.permission.POST_NOTIFICATIONS; do
   adb shell pm grant "$PKG" "$perm" 2>/dev/null
 done
 

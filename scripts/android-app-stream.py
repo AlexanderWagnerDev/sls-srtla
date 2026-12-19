@@ -8,27 +8,40 @@ fills server, port and stream id, then goes live.
 Every step is dumped, so a failing run shows exactly which screen it could not
 handle.
 
+IRL4YOU Cam is not driven through its forms: it imports a connection from its
+own share link (irl4youcam://c/...), the same link its "Copy link" button
+produces, so the script builds that link, opens it, confirms the import and
+taps Start.
+
 This is a best-effort harness. It can be wrong about an app's wording, and the
 workflow's assertion (did a publisher reach the server?) is what decides pass or
 fail, not this script alone.
 
 Usage: android-app-stream.py <package> <stream-key> <port>
+       android-app-stream.py --self-test
 
 TRANSPORT (environment): srtla (default) or srt. <port> is the server's SRTLA
 port or its SRT ingest port accordingly.
 """
+import base64
+import json
 import os
 import re
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 
-PACKAGE = sys.argv[1]
-KEY = sys.argv[2]
-PORT = sys.argv[3]
+if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+    PACKAGE, KEY, PORT = "self-test", "live_test", "5000"
+else:
+    PACKAGE = sys.argv[1]
+    KEY = sys.argv[2]
+    PORT = sys.argv[3]
 HOST = os.environ.get("EMULATOR_HOST", "10.0.2.2")
 TRANSPORT = os.environ.get("TRANSPORT", "srtla")
+LAUNCHER = "android.intent.category.LAUNCHER"
 if TRANSPORT not in ("srtla", "srt"):
     raise SystemExit(f"unknown TRANSPORT={TRANSPORT!r} (srtla, srt)")
 # The relay software and protocol labels the IRLwhatever wizard offers.
@@ -77,16 +90,46 @@ def parse_ui(xml):
     return nodes
 
 
+UI_DUMP = "/sdcard/ui.xml"
+
+
+class UiDumpError(Exception):
+    """uiautomator gave no usable dump, not even after the retries."""
+
+
+def fetch_ui():
+    """One uiautomator dump. The old file is removed first, so a dump that
+    fails leaves nothing behind instead of the previous screen."""
+    adb("shell", "rm", "-f", UI_DUMP)
+    adb("shell", "uiautomator", "dump", UI_DUMP)
+    return adb("shell", "cat", UI_DUMP)
+
+
+def read_ui(fetch, attempts=4):
+    """Return (xml, nodes), dumping again while the dump is empty or broken.
+
+    Right after an app starts, the emulator's uiautomator sometimes returns
+    nothing (seen with GPU errors in the emulator log); a moment later it works.
+    """
+    for attempt in range(1, attempts + 1):
+        xml = fetch()
+        try:
+            return xml, parse_ui(xml)
+        except ET.ParseError as e:
+            print(f"UI dump {attempt}/{attempts} unusable ({len(xml)} bytes): {e}", flush=True)
+            if attempt == attempts:
+                print(xml[:2000])
+                raise UiDumpError(f"cannot parse the UI dump: {e}") from e
+            time.sleep(2)
+
+
 def dump(label):
     """Return the UI nodes, printing the tree for the log."""
-    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-    xml = adb("shell", "cat", "/sdcard/ui.xml")
-    print(f"--- {label}: {len(xml)} bytes of UI ---", flush=True)
     try:
-        nodes = parse_ui(xml)
-    except ET.ParseError as e:
-        print(xml[:2000])
-        raise SystemExit(f"cannot parse the UI dump: {e}")
+        xml, nodes = read_ui(fetch_ui)
+    except UiDumpError as e:
+        raise SystemExit(str(e)) from e
+    print(f"--- {label}: {len(xml)} bytes of UI ---", flush=True)
     for n in nodes:
         if n["text"] or n["desc"] or "EditText" in n["class"]:
             print(
@@ -235,7 +278,7 @@ def relaunch(label):
     `monkey` resumes the existing task, so the saved connection stays.
     """
     print(f"irl pro: left the app (now in {label}), bringing {PACKAGE} back", flush=True)
-    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
     time.sleep(3)
     return dump("irl pro: relaunched")
 
@@ -377,9 +420,363 @@ def irl_pro(nodes):
     print("irl pro: broadcast started, the server decides whether it arrived", flush=True)
 
 
-def main():
+# IRL4YOU Cam (package de.irl4you.cam.net). Its share link is
+# irl4youcam://c/ + base64url without padding of the raw-deflated JSON of one
+# connection: n name, t target (1 RTMP, 2 SRT, 3 SRTLA), su server URL,
+# si stream id, sl latency as an index into the app's list below. Fields left
+# out keep the app's defaults (Wi-Fi and mobile data bonded, USB network off).
+IRL4YOU_PACKAGE = "de.irl4you.cam"
+IRL4YOU_TARGETS = {"srt": 2, "srtla": 3}
+IRL4YOU_LATENCIES = (120, 250, 500, 1000, 2000, 4000, 6000)
+# The app's latency menu starts at the third entry (500 ms).
+IRL4YOU_LATENCY_MIN_INDEX = 2
+# The import dialog's title ("Add connection sls-srtla?").
+IRL4YOU_IMPORT_DIALOG = r"(?i)add connection"
+IRL4YOU_START = r"(?i)^start\s*/\s*stop$"
+IRL4YOU_FLIP = r"(?i)^switch camera"
+
+
+def irl4you_link(transport, host, port, key, latency_ms=None):
+    """The app's share link for one connection to this server.
+
+    The latency also goes into the URL (?latency=): the app takes it from
+    there over its menu, which has no entry below 500 ms. The menu index is set
+    to the nearest entry so the connection editor shows a sensible value.
+    """
+    url = f"{transport}://{host}:{port}"
+    conn = {"n": "sls-srtla", "t": IRL4YOU_TARGETS[transport], "su": url, "si": key}
+    if latency_ms:
+        latency = int(latency_ms)
+        conn["su"] = f"{url}?latency={latency}"
+        index = min(
+            range(IRL4YOU_LATENCY_MIN_INDEX, len(IRL4YOU_LATENCIES)),
+            key=lambda i: abs(IRL4YOU_LATENCIES[i] - latency),
+        )
+        conn["sl"] = index
+    raw = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = raw.compress(json.dumps(conn, separators=(",", ":")).encode()) + raw.flush()
+    return "irl4youcam://c/" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
+
+
+def irl4you_parse(link):
+    """Decode a share link again (self-test only)."""
+    payload = link.split("irl4youcam://c/", 1)[1]
+    packed = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    return json.loads(zlib.decompress(packed, -15))
+
+
+def wait_for(pattern, label, timeout=20.0):
+    """Dump until a node's text or description matches `pattern`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        nodes = dump(label)
+        found = find_text(nodes, pattern)
+        if found is not None or time.monotonic() >= deadline:
+            return found, nodes
+        time.sleep(1.5)
+
+
+def allow_permissions(nodes, label):
+    """Tap system permission prompts away (notifications on API 33+)."""
+    for _ in range(3):
+        allow = next(
+            (n for n in nodes if n["clickable"] and n["text"].strip().lower() == "allow"),
+            None,
+        )
+        if allow is None:
+            return nodes
+        print(f"{label}: permission prompt, tapping 'Allow'", flush=True)
+        tap(allow)
+        time.sleep(1.5)
+        nodes = dump(f"{label}: after the permission")
+    return nodes
+
+
+IRL4YOU_NO_CAMERA = r"(?i)no suitable camera"
+
+
+class Irl4youStartError(Exception):
+    """irl4you_start() gave up; irl4you() ends the script with it."""
+
+
+def irl4you_start():
+    """Tap Start; on "No suitable camera found (needs 1080p)" switch the app
+    to its front camera and tap Start again. Returns the screen after Start.
+
+    The app streams from a rear camera that records 1920x1080 unless it is
+    switched to the front one. The emulator's rear camera has no 1920x1080
+    size; the cell adds the emulated front camera, which has one. The switch
+    is a toggle, so it is tapped only when Start asked for it.
+    """
+    start, nodes = wait_for(IRL4YOU_START, "irl4you: main screen")
+    for camera in ("default", "front"):
+        if start is None:
+            raise Irl4youStartError(
+                f"irl4you: no 'Start / Stop' button "
+                f"(foreground: {foreground_package(nodes) or 'unknown'})"
+            )
+        print(f"irl4you: tapping 'Start / Stop' at {start['center']} ({camera} camera)", flush=True)
+        tap(start)
+        time.sleep(4)
+        nodes = allow_permissions(dump(f"irl4you: after Start ({camera} camera)"), "irl4you")
+        if find_text(nodes, IRL4YOU_NO_CAMERA) is None:
+            return nodes
+        if camera == "front":
+            break
+        flip = find_text(nodes, IRL4YOU_FLIP)
+        if flip is None:
+            raise Irl4youStartError("irl4you: no camera records 1080p and there is no 'Switch camera' button")
+        print(f"irl4you: switching to the front camera at {flip['center']}", flush=True)
+        tap(flip)
+        time.sleep(3)
+        nodes = dump("irl4you: front camera")
+        if find_text(nodes, r"(?i)no front camera") is not None:
+            raise Irl4youStartError("irl4you: the app found no front camera")
+        start = find_text(nodes, IRL4YOU_START)
+    raise Irl4youStartError("irl4you: the app found no camera that records 1080p")
+
+
+def irl4you():
+    """IRL4YOU Cam: import the connection from its share link, then Start.
+
+    The link opens the app with "Add connection sls-srtla?"; OK adds the
+    connection and selects it. The round start button carries the content
+    description "Start / Stop".
+    """
+    link = irl4you_link(TRANSPORT, HOST, PORT, KEY, os.environ.get("PROFILE_LATENCY_MS"))
+    print(f"irl4you: importing {TRANSPORT}://{HOST}:{PORT} through the share link", flush=True)
     adb("shell", "am", "force-stop", PACKAGE)
-    adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+    # Start the app first and let it settle: opened cold by the link, the
+    # first run recreates its activity right after onCreate, which drops the
+    # import dialog (logcat: WindowLeaked in importLink) and the link with it.
+    # Sent to the running app, the link arrives through onNewIntent instead.
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
+    time.sleep(8)
+    allow_permissions(dump("irl4you: started"), "irl4you")
+
+    ask = None
+    for attempt in (1, 2):
+        # The link is base64url, so the device shell sees no special characters.
+        adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+            "-d", link, PACKAGE)
+        time.sleep(3)
+        # The dialogs are looked up again by wait_for; only the prompts go here.
+        allow_permissions(dump(f"irl4you: opened the link ({attempt})"), "irl4you")
+        ask, nodes = wait_for(IRL4YOU_IMPORT_DIALOG, "irl4you: import dialog", timeout=12)
+        if ask is not None:
+            break
+        print("irl4you: no import dialog, sending the link again", flush=True)
+    if ask is None:
+        raise SystemExit("irl4you: the app did not offer to add the connection")
+    ok = find_text(nodes, r"(?i)^ok$")
+    if ok is None:
+        raise SystemExit("irl4you: no OK in the import dialog")
+    tap(ok)
+    time.sleep(2)
+    allow_permissions(dump("irl4you: imported"), "irl4you")
+
+    try:
+        nodes = irl4you_start()
+    except Irl4youStartError as e:
+        raise SystemExit(str(e)) from None
+    if not in_app(nodes):
+        raise SystemExit(
+            f"irl4you: the app is gone after Start "
+            f"(foreground: {foreground_package(nodes) or 'unknown'})"
+        )
+    print("irl4you: stream started, the server decides whether it arrived", flush=True)
+
+
+START_DESC = "Start / Stop"
+FLIP_DESC = "Switch camera (front/rear)"
+
+
+class _FakeUi:
+    """Scripted screens, taps and a clock for the self-test: no emulator."""
+
+    def __init__(self, screens):
+        self.screens = list(screens)
+        self.taps = []
+        self.now = 0.0
+
+    def node(self, text="", desc="", clickable=True):
+        return {"class": "android.widget.Button", "package": PACKAGE, "id": "",
+                "text": text, "desc": desc, "clickable": clickable,
+                "focusable": False, "center": (1, 1), "box": (0, 0, 2, 2),
+                "checkable": False, "checked": False}
+
+    def dump(self, _label):
+        # The last screen stays on display once the script runs out.
+        return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+
+    def tap(self, node):
+        # The next dump shows what the tap led to.
+        self.taps.append(node["text"] or node["desc"])
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+def _with_fake_ui(screens, run):
+    """Run `run(ui)` with dump, tap and the clock replaced by a _FakeUi."""
+    ui = _FakeUi([])
+    ui.screens = [[ui.node(**n) for n in screen] for screen in screens]
+    saved = (globals()["dump"], globals()["tap"], time.sleep, time.monotonic)
+    globals()["dump"], globals()["tap"] = ui.dump, ui.tap
+    time.sleep, time.monotonic = ui.sleep, ui.monotonic
+    try:
+        return run(ui), ui
+    finally:
+        globals()["dump"], globals()["tap"], time.sleep, time.monotonic = saved
+
+
+def test_wait_for_finds_a_dialog_that_appears_late():
+    found, ui = _with_fake_ui(
+        [[{"text": "Loading"}], [{"text": "Loading"}], [{"text": "Add connection sls-srtla?"}]],
+        lambda ui: wait_for(IRL4YOU_IMPORT_DIALOG, "test")[0],
+    )
+    assert found is not None and found["text"].startswith("Add connection"), found
+    assert ui.now < 20, ui.now
+
+
+def test_wait_for_gives_up_after_its_timeout():
+    found, ui = _with_fake_ui(
+        [[{"text": "Loading"}]], lambda ui: wait_for(IRL4YOU_IMPORT_DIALOG, "test", timeout=5)[0]
+    )
+    assert found is None
+    assert 5 <= ui.now < 5 + 3, ui.now
+
+
+def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
+    nodes, ui = _with_fake_ui(
+        [[{"text": "Allow"}], [{"text": "Allow"}], [{"desc": START_DESC}]],
+        lambda ui: allow_permissions(dump("first"), "test"),
+    )
+    assert ui.taps == ["Allow", "Allow"], ui.taps
+    assert find_text(nodes, r"(?i)^start\s*/\s*stop$") is not None, nodes
+
+
+def test_allow_permissions_ignores_a_label_that_is_not_a_button():
+    _, ui = _with_fake_ui(
+        [[{"text": "Allow", "clickable": False}]],
+        lambda ui: allow_permissions(dump("first"), "test"),
+    )
+    assert ui.taps == [], ui.taps
+
+
+def test_allow_permissions_stops_after_three_prompts():
+    _, ui = _with_fake_ui(
+        [[{"text": "Allow"}]] * 6, lambda ui: allow_permissions(dump("first"), "test")
+    )
+    assert ui.taps == ["Allow"] * 3, ui.taps
+
+
+MAIN_SCREEN = [{"desc": FLIP_DESC}, {"desc": START_DESC}]
+NO_CAMERA = [{"text": "No suitable camera found (needs 1080p)", "clickable": False}]
+
+
+def test_irl4you_start_keeps_a_camera_that_works():
+    _, ui = _with_fake_ui([MAIN_SCREEN, MAIN_SCREEN], lambda ui: irl4you_start())
+    assert ui.taps == [START_DESC], ui.taps
+
+
+def test_irl4you_start_switches_to_the_front_camera_when_asked():
+    _, ui = _with_fake_ui(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN],
+        lambda ui: irl4you_start(),
+    )
+    assert ui.taps == [START_DESC, FLIP_DESC, START_DESC], ui.taps
+
+
+def _irl4you_start_fails(screens, message):
+    try:
+        _with_fake_ui(screens, lambda ui: irl4you_start())
+    except Irl4youStartError as e:
+        assert message in str(e), e
+    else:
+        raise AssertionError(f"irl4you_start did not fail with {message!r}")
+
+
+def test_irl4you_start_fails_without_a_front_camera():
+    no_front = [{"text": "No front camera found", "clickable": False}]
+    _irl4you_start_fails(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN + no_front], "no front camera"
+    )
+
+
+def test_irl4you_start_fails_when_the_front_camera_does_not_fit_either():
+    _irl4you_start_fails(
+        [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA],
+        "no camera that records 1080p",
+    )
+
+
+def test_read_ui_dumps_again_after_an_empty_dump():
+    xml = '<hierarchy><node bounds="[0,0][2,2]" text="Start" /></hierarchy>'
+    answers = ["", "<hierarchy", xml]
+    saved = time.sleep
+    time.sleep = lambda _s: None
+    try:
+        got, nodes = read_ui(lambda: answers.pop(0))
+    finally:
+        time.sleep = saved
+    assert got == xml and nodes[0]["text"] == "Start", nodes
+    assert answers == []
+
+
+def test_read_ui_gives_up_after_its_attempts():
+    calls = []
+    saved = time.sleep
+    time.sleep = lambda _s: None
+    try:
+        read_ui(lambda: calls.append(1) or "", attempts=3)
+    except UiDumpError as e:
+        assert "cannot parse the UI dump" in str(e), e
+    else:
+        raise AssertionError("an always empty dump was accepted")
+    finally:
+        time.sleep = saved
+    assert len(calls) == 3, calls
+
+
+def self_test():
+    test_read_ui_dumps_again_after_an_empty_dump()
+    test_read_ui_gives_up_after_its_attempts()
+    test_wait_for_finds_a_dialog_that_appears_late()
+    test_wait_for_gives_up_after_its_timeout()
+    test_allow_permissions_taps_successive_prompts_then_returns_the_app()
+    test_allow_permissions_ignores_a_label_that_is_not_a_button()
+    test_allow_permissions_stops_after_three_prompts()
+    test_irl4you_start_keeps_a_camera_that_works()
+    test_irl4you_start_switches_to_the_front_camera_when_asked()
+    test_irl4you_start_fails_without_a_front_camera()
+    test_irl4you_start_fails_when_the_front_camera_does_not_fit_either()
+    for transport in ("srtla", "srt"):
+        link = irl4you_link(transport, "10.0.2.2", "5000", "live_test", "200")
+        assert re.fullmatch(r"irl4youcam://c/[A-Za-z0-9_-]+", link), link
+        conn = irl4you_parse(link)
+        assert conn["t"] == IRL4YOU_TARGETS[transport], conn
+        assert conn["su"] == f"{transport}://10.0.2.2:5000?latency=200", conn
+        assert conn["si"] == "live_test", conn
+        # 200 ms is below the menu: its first entry, 500 ms.
+        assert conn["sl"] == IRL4YOU_LATENCY_MIN_INDEX, conn
+    assert irl4you_parse(irl4you_link("srtla", "h", "1", "k", "2000"))["sl"] == 4
+    plain = irl4you_parse(irl4you_link("srtla", "h", "1", "k"))
+    assert plain["su"] == "srtla://h:1" and "sl" not in plain, plain
+    print("android-app-stream: self-test passed")
+
+
+def main():
+    # IRL4YOU Cam takes its connection from a link; it has its own path.
+    if PACKAGE.startswith(IRL4YOU_PACKAGE):
+        irl4you()
+        return
+
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
     time.sleep(6)
 
     nodes = dump("home")
@@ -580,4 +977,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if PACKAGE == "self-test":
+        self_test()
+    else:
+        main()
