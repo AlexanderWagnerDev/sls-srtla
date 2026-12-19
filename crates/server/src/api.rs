@@ -129,11 +129,15 @@ impl Class {
 
 impl ApiState {
     /// Client IP, honouring `X-Forwarded-For` only when configured.
+    ///
+    /// The rightmost entry is the address the trusted proxy appended. Anything
+    /// left of it is whatever the client sent, so using the first entry would
+    /// let a client pick its own bucket (and its own brute-force counter).
     fn client_ip(&self, conn: &SocketAddr, headers: &HeaderMap) -> IpAddr {
         if self.shared.api_runtime.load().trust_forwarded_for
             && let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = v.split(',').next()
-            && let Ok(ip) = first.trim().parse()
+            && let Some(appended) = v.rsplit(',').next()
+            && let Ok(ip) = appended.trim().parse()
         {
             return ip;
         }
@@ -211,7 +215,9 @@ async fn rate_limit(
         let ip = request
             .extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip());
+            // The same client address as authentication: behind a trusted
+            // proxy the forwarded one, otherwise the connection's.
+            .map(|c| state.client_ip(&c.0, request.headers()));
         if let Some(ip) = ip {
             let runtime = state.shared.api_runtime.load();
             let per_minute = match class {
@@ -2349,6 +2355,61 @@ mod tests {
         assert!(
             statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
             "a request past the limit must be throttled: {statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_keys_on_the_forwarded_client_when_trusted() {
+        let (_app, shared, admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 1;
+        runtime.trust_forwarded_for = true;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(shared);
+        let request = |forwarded: &str| {
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .header("x-forwarded-for", forwarded),
+            )
+        };
+        // Behind a proxy every request shares its address; the buckets must be
+        // the clients' or one client exhausts the limit for all of them.
+        for forwarded in ["198.51.100.1", "198.51.100.2"] {
+            let (status, _) = call(&app, request(forwarded)).await;
+            assert_eq!(status, StatusCode::OK, "{forwarded}");
+        }
+        // The same client has spent its token.
+        let (status, _) = call(&app, request("198.51.100.1")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_client_cannot_evade_the_rate_limit_by_prefixing_x_forwarded_for() {
+        let (_app, shared, admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 1;
+        runtime.trust_forwarded_for = true;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(shared);
+        let request = |forwarded: &str| {
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .header("x-forwarded-for", forwarded),
+            )
+        };
+        // A proxy appends the address it saw: the left part is the client's own
+        // claim and must not select the bucket.
+        let (status, _) = call(&app, request("203.0.113.99, 198.51.100.1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, request("203.0.113.100, 198.51.100.1")).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the appended address is the client, not the spoofable prefix"
         );
     }
 

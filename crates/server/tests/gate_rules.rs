@@ -11,8 +11,9 @@
 //! refuse every SRTLA sender, and both are production failures.
 
 use server::auth::{Auth, BruteForce};
+use server::config::Config;
 use server::db::{AuthSnapshot, Permissions, PlayerKey, StreamDef};
-use server::egress::PlayerGate;
+use server::egress::{Egress, PlayerGate};
 use server::ingest::{GateKind, PublisherGate};
 use server::registry::Registry;
 use server::srtla_glue::RealPeer;
@@ -485,4 +486,40 @@ fn a_player_for_a_stream_that_is_not_live_gets_404() {
     let _ = registry.entry(1, "live_test_a");
     let gone = players.authenticate(&handshake).unwrap_err();
     assert_eq!(gone.status(), 404);
+}
+
+/// The player listener must carry `egress.latency_ms`, not the publisher's
+/// `ingest.latency_ms`: libsrt refuses latency changes on an accepted socket, so
+/// every player inherits the listener's value.
+#[test]
+fn the_player_listener_carries_the_configured_player_latency() {
+    let mut config = Config::default();
+    config.ingest.latency_ms = 120;
+    config.egress.latency_ms = 2000;
+    let registry = Arc::new(Registry::new(
+        10,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ));
+    let gate = PlayerGate::new(
+        auth_over(Vec::new()),
+        registry,
+        config.egress.max_players_total,
+        config.egress.latency_ms,
+        config.egress.min_latency_ms,
+        config.egress.max_latency_ms,
+        config.egress.max_players_per_stream,
+    );
+    let egress = Egress::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &config.egress_options(),
+        8,
+        Arc::new(gate),
+    )
+    .expect("the player listener binds");
+    assert_eq!(
+        egress.socket().get_int(srt::ffi::SRTO_RCVLATENCY).unwrap(),
+        config.egress.latency_ms as i32,
+        "the listener must carry egress.latency_ms, not ingest.latency_ms"
+    );
 }
