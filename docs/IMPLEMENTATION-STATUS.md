@@ -93,6 +93,14 @@ projects.
 - A short soak (10 min) showed a 1.5 % RSS drift.
 - The loss test (over SRTLA and over plain SRT) and the conformance probe run
   in CI.
+- The receive-buffer regression runs real libsrt sockets with the production
+  ingest options, both directly and through two registered SRTLA links. It
+  measures clean and deterministically reordered uplinks at negotiated 2000 ms,
+  plus a permanent-loss positive control at 120 ms. It checks sequence delivery,
+  reorder distance, native buffer-overflow warnings and libsrt drop counters;
+  the CI test job retains the measured peak buffer and counter values as a log
+  artifact for each architecture. See [PERFORMANCE.md](PERFORMANCE.md#receive-buffer-regression).
+  This is a loopback regression, not the real-uplink reordering measurement D-1.
 - Plain SRT, the same way as SRTLA (job `srt-interop` in `ci.yml`): ffmpeg
   with libsrt publishes straight to the ingest port both live and over the
   limit, the paced encoder publishes live, and the loss test puts the lossy proxy in front of the
