@@ -11,6 +11,33 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-20
+
+### Fixed
+
+- `ingest`: a passphrase of 64 to 79 bytes was stored one byte longer than a
+  standard SRT sender sends it (the NUL terminator was counted), so the key
+  exchange failed for exactly those passphrases. Shorter ones were unaffected.
+- `database`: a failed import of an SLS `streams.db` left the rows of the half
+  import behind without the import marker, so the next start failed on the
+  publisher UNIQUE constraint instead of retrying. The import is one
+  transaction now; after a failure, start again.
+- `api`: one token could be a publisher key of one stream and a player or stats
+  key of another, so it authenticated on both listeners. Creating such a key
+  answers 409 now, as documented; an existing database with a collision is not
+  changed, reissue the affected key.
+- `api`: `PATCH /api/v1/streams/{id}` with an empty body answered 400 "stream
+  does not exist"; it returns the unchanged stream now, and 404 for an unknown
+  id.
+- `registry`: the cleanup of a replaced publisher could report its successor
+  offline, admit a third publisher and free its slot. The state transition is
+  atomic with the removal now.
+- `worker`: a publisher takeover left the old socket's descriptor in the
+  worker's reverse map, which grew with every takeover.
+- `server`: `server.publisher_exit_delay` and `server.idle_streams_timeout`
+  take effect on `SIGHUP` as documented; before they stayed at their startup
+  values although the reload reported success.
+
 ## [0.1.2] - 2026-12-19
 
 ### Fixed
@@ -330,7 +357,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/AlexanderWagnerDev/sls-srtla/releases/tag/v0.1.0
