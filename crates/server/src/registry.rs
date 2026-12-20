@@ -155,8 +155,9 @@ pub struct Registry {
     streams: RwLock<HashMap<i64, Arc<StreamEntry>>>,
     by_publisher_key: RwLock<HashMap<String, i64>>,
     max_players_total: usize,
-    publisher_exit_delay: Duration,
-    idle_timeout: Duration,
+    /// `server.publisher_exit_delay` and `server.idle_streams_timeout`, read
+    /// together so a SIGHUP cannot mix an old and a new value; reloadable.
+    timers: RwLock<(Duration, Duration)>,
     /// Called on every state transition a webhook cares about.
     ///
     /// The registry does not know about webhooks; the server installs a callback.
@@ -201,8 +202,7 @@ impl Registry {
             streams: RwLock::new(HashMap::new()),
             by_publisher_key: RwLock::new(HashMap::new()),
             max_players_total,
-            publisher_exit_delay,
-            idle_timeout,
+            timers: RwLock::new((publisher_exit_delay, idle_timeout)),
             on_transition: parking_lot::Mutex::new(None),
             slots: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -359,9 +359,17 @@ impl Registry {
         entry: &StreamEntry,
         session: Arc<PublisherSession>,
     ) -> Option<Arc<PublisherSession>> {
-        let previous = entry.publisher.write().replace(session);
-        *entry.state.write() = StreamState::Live;
-        *entry.last_change.write() = Instant::now();
+        let (previous, was_empty) = {
+            let mut publisher = entry.publisher.write();
+            let previous = publisher.replace(session);
+            let was_empty = previous.is_none();
+            // The state follows under the same lock as a removal's transition:
+            // a cleanup that already took the old session cannot mark this
+            // stream offline after the replacement was registered.
+            *entry.state.write() = StreamState::Live;
+            *entry.last_change.write() = Instant::now();
+            (previous, was_empty)
+        };
         if let Some(prev) = &previous {
             // The old socket must be closed by its worker.
             prev.kick.store(true, Ordering::Relaxed);
@@ -371,7 +379,7 @@ impl Registry {
             &entry.publisher_key,
             TransitionKind::PublisherConnected,
         );
-        if previous.is_none() {
+        if was_empty {
             self.notify(
                 entry.stream_id,
                 &entry.publisher_key,
@@ -382,22 +390,50 @@ impl Registry {
     }
 
     /// Mark the publisher as gone and start the draining timer.
+    ///
+    /// Unconditional variant for tests and fixtures; the worker uses
+    /// [`Self::clear_publisher_if_current`].
     pub fn clear_publisher(&self, entry: &StreamEntry) {
-        let removed = entry.publisher.write().take();
-        if removed.is_some() {
-            *entry.state.write() = StreamState::Draining;
-            *entry.last_change.write() = Instant::now();
-            self.notify(
-                entry.stream_id,
-                &entry.publisher_key,
-                TransitionKind::PublisherDisconnected,
-            );
-            self.notify(
-                entry.stream_id,
-                &entry.publisher_key,
-                TransitionKind::StreamOffline,
-            );
+        // The guard must end before the write lock below: parking_lot's RwLock
+        // is not reentrant and a held read guard would deadlock the writer.
+        let current = entry.publisher.read().as_ref().cloned();
+        if let Some(current) = current {
+            self.clear_publisher_if_current(entry, &current);
         }
+    }
+
+    /// Mark the publisher as gone only when `session` is still the registered
+    /// one, and start the draining timer.
+    ///
+    /// A takeover replaces the session before the old connection is cleaned up
+    /// (the accept thread registers the replacement, then the worker wakes and
+    /// removes the kicked socket). Clearing unconditionally would drop the
+    /// replacement, report the stream offline and free its slot for a third
+    /// publisher. The check and the removal are one step under the lock.
+    pub fn clear_publisher_if_current(&self, entry: &StreamEntry, session: &Arc<PublisherSession>) {
+        let mut publisher = entry.publisher.write();
+        if !publisher
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            return;
+        }
+        publisher.take();
+        // Under the same lock as set_publisher: a replacement registered in
+        // between would otherwise be reported offline by this transition.
+        *entry.state.write() = StreamState::Draining;
+        *entry.last_change.write() = Instant::now();
+        drop(publisher);
+        self.notify(
+            entry.stream_id,
+            &entry.publisher_key,
+            TransitionKind::PublisherDisconnected,
+        );
+        self.notify(
+            entry.stream_id,
+            &entry.publisher_key,
+            TransitionKind::StreamOffline,
+        );
     }
 
     /// Register a player.
@@ -504,6 +540,8 @@ impl Registry {
     /// entries idle past the timeout are dropped.
     pub fn tick(&self) -> Vec<i64> {
         let now = Instant::now();
+        // One snapshot: a reload between the two values would mix them.
+        let (exit_delay, idle_timeout) = *self.timers.read();
         let mut gone = Vec::new();
         // Collect first, mutate after: taking the streams read lock while writing
         // `state`/`last_change` would be a lock-order inversion (write inside
@@ -512,13 +550,13 @@ impl Registry {
         for entry in &entries {
             let state = entry.state();
             let since = now.saturating_duration_since(*entry.last_change.read());
-            if state == StreamState::Draining && since >= self.publisher_exit_delay {
+            if state == StreamState::Draining && since >= exit_delay {
                 *entry.state.write() = StreamState::Gone;
                 *entry.last_change.write() = now;
             }
             if *entry.state.read() == StreamState::Gone
                 && entry.player_count() == 0
-                && since >= self.idle_timeout
+                && since >= idle_timeout
             {
                 gone.push(entry.stream_id);
             }
@@ -533,6 +571,12 @@ impl Registry {
             }
         }
         gone
+    }
+
+    /// Replace the two timers a `SIGHUP` may change
+    /// (`docs/CONFIGURATION.md` › Reloading with `SIGHUP`).
+    pub fn set_timers(&self, publisher_exit_delay: Duration, idle_timeout: Duration) {
+        *self.timers.write() = (publisher_exit_delay, idle_timeout);
     }
 
     /// Kick every player of a stream and the publisher.
@@ -587,6 +631,23 @@ mod tests {
 
     fn registry() -> Registry {
         Registry::new(10, Duration::from_secs(5), Duration::from_secs(30))
+    }
+
+    fn test_session() -> Arc<PublisherSession> {
+        Arc::new(PublisherSession {
+            stream_id: 1,
+            publisher_key: "pub".into(),
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
+            latency_ms: None,
+            kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
+        })
     }
 
     #[test]
@@ -710,6 +771,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_publisher_is_not_cleared_by_the_old_connections_cleanup() {
+        // The accept thread registers the replacement and kicks the old session;
+        // the worker then wakes and removes the old socket. That cleanup must
+        // not clear the replacement, or the stream is reported offline, a third
+        // publisher may take over, and the slot is double-counted.
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let old = test_session();
+        r.set_publisher(&e, Arc::clone(&old));
+        let new = test_session();
+        r.set_publisher(&e, Arc::clone(&new));
+
+        r.clear_publisher_if_current(&e, &old);
+        assert!(
+            e.publisher.read().is_some(),
+            "the replacement must survive the old connection's cleanup"
+        );
+        assert_eq!(e.state(), StreamState::Live);
+
+        r.clear_publisher_if_current(&e, &new);
+        assert!(e.publisher.read().is_none());
+        assert_eq!(e.state(), StreamState::Draining);
+    }
+
+    #[test]
     fn player_limits_are_enforced_per_stream_and_in_total() {
         let r = Registry::new(2, Duration::from_secs(5), Duration::from_secs(30));
         let a = r.entry(1, "a");
@@ -810,6 +896,25 @@ mod tests {
         assert!(r.kick_stream(1));
         assert!(s.kick.load(Ordering::Relaxed));
         assert!(p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_exit_delay_can_be_changed_at_runtime() {
+        // docs/CONFIGURATION.md: publisher_exit_delay and idle_streams_timeout
+        // take effect on the next transition after a SIGHUP.
+        let r = Registry::new(10, Duration::from_secs(3600), Duration::from_secs(3600));
+        let e = r.entry(1, "pub");
+        r.set_publisher(&e, test_session());
+        r.clear_publisher(&e);
+        assert_eq!(e.state(), StreamState::Draining);
+        r.set_timers(Duration::from_millis(1), Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        r.tick();
+        assert_eq!(
+            e.state(),
+            StreamState::Gone,
+            "the reloaded exit delay must apply to the next transition"
+        );
     }
 
     #[test]

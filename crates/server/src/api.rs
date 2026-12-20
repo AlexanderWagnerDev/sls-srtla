@@ -3197,6 +3197,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_patch_is_a_no_op_and_a_missing_stream_is_404() {
+        let (app, _, admin, _dir) = app();
+        let (_, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        // "Any subset" includes the empty one: it must not claim the stream is gone.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = send_json(&app, &admin, "PATCH", "/api/v1/streams/999", "{}").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_another_stream_uses_in_another_role_is_a_conflict() {
+        // docs/API.md: "A publisher key, player key or stats key that another
+        // stream already uses answers 409" - across roles too, because a player
+        // key is a stats key and every key is one token in the same handshake.
+        let (app, _, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_one","player_keys":["play_shared"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        for body in [
+            // A publisher key equal to another stream's player key.
+            r#"{"publisher_key":"play_shared","player_keys":[]}"#,
+            // A player key equal to another stream's publisher key.
+            r#"{"publisher_key":"live_two","player_keys":["live_one"]}"#,
+            // A stats key equal to another stream's publisher key.
+            r#"{"publisher_key":"live_three","stats_key":"live_one"}"#,
+        ] {
+            let (status, answer) = send_json(&app, &admin, "POST", "/api/v1/streams", body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}: {answer}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_openirl_offline_body_matches_openirl_sls() {
         let (app, _shared, admin, _dir) = app();
         let (_, body) = send_json(

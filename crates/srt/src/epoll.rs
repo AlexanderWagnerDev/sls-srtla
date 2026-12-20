@@ -179,6 +179,11 @@ impl Epoll {
 
         srt.clear();
         system.clear();
+        if rc == 0 {
+            // A timeout: libsrt only writes the in/out counts back when it
+            // returns readiness, so they still hold the capacities passed in.
+            return Ok(0);
+        }
         // A socket may appear in both sets; merge by socket id.
         let mut merge = |id: srt_sys::SRTSOCKET, readable: bool, writable: bool| {
             if let Some(ev) = srt.iter_mut().find(|e: &&mut Event| e.socket == id) {
@@ -314,6 +319,24 @@ mod tests {
         let e = Epoll::new().unwrap();
         let mut out = Vec::new();
         assert_eq!(e.wait(5, &mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_timeout_reports_no_events() {
+        // libsrt leaves the in/out counts at the capacities on a timeout, so
+        // neither its error form nor a zero return may turn into phantom
+        // readiness for descriptor -1.
+        let e = Epoll::new().unwrap();
+        let w = Waker::new().unwrap();
+        e.add_system(w.read_fd(), srt_sys::SRT_EPOLL_IN).unwrap();
+        let mut srt_events = Vec::new();
+        let mut system = Vec::new();
+        match e.wait_with_system(1, &mut srt_events, &mut system) {
+            Ok(n) => assert_eq!(n, 0, "a timeout is not readiness"),
+            Err(err) => assert!(err.major.is_transient(), "{err:?}"),
+        }
+        assert!(srt_events.is_empty(), "{srt_events:?}");
+        assert!(system.is_empty(), "{system:?}");
     }
 
     #[test]

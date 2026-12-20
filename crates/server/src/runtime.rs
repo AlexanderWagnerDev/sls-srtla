@@ -318,6 +318,12 @@ impl Server {
         self.shared
             .api_runtime
             .store(Arc::new(crate::config::ApiRuntime::from_config(next)));
+        // Documented as taking effect on the next transition, so apply them
+        // instead of only logging that a restart is needed.
+        self.shared.registry.set_timers(
+            next.server.publisher_exit_delay,
+            next.server.idle_streams_timeout,
+        );
 
         let mut needs_restart = Vec::new();
         if next.ingest.listen != before.ingest.listen {

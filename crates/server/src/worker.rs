@@ -292,19 +292,26 @@ impl Worker {
                 stream = entry.stream_id,
                 "publisher closed before the worker took it"
             );
-            self.registry.clear_publisher(&entry);
+            self.registry.clear_publisher_if_current(&entry, &session);
             let _ = socket.close();
             return;
         }
         let fd = socket.as_raw();
         if let Err(e) = self.epoll.add(&socket, srt::ffi::SRT_EPOLL_IN) {
             tracing::warn!(error = %e, stream = entry.stream_id, "cannot watch publisher socket");
-            self.registry.clear_publisher(&entry);
+            self.registry.clear_publisher_if_current(&entry, &session);
             let _ = socket.close();
             return;
         }
         let now = Instant::now();
         self.publisher_by_fd.insert(fd, entry.stream_id);
+        // A takeover replaces the connection under the same stream id: the old
+        // socket leaves the epoll and the fd map with it, or the map grows on
+        // every takeover and a reused fd is attributed to the old stream.
+        if let Some(old) = self.publishers.remove(&entry.stream_id) {
+            let _ = self.epoll.remove(&old.socket);
+            self.publisher_by_fd.remove(&old.socket.as_raw());
+        }
         self.publishers.insert(
             entry.stream_id,
             PublisherConn {
@@ -642,7 +649,8 @@ impl Worker {
         if let Some(conn) = self.publishers.remove(&stream_id) {
             let _ = self.epoll.remove(&conn.socket);
             self.publisher_by_fd.remove(&conn.socket.as_raw());
-            self.registry.clear_publisher(&conn.entry);
+            self.registry
+                .clear_publisher_if_current(&conn.entry, &conn.session);
             tracing::debug!(stream = stream_id, ?why, "publisher socket closed");
         }
     }
@@ -682,7 +690,8 @@ impl Worker {
     fn shutdown(&mut self) {
         for (_, conn) in self.publishers.drain() {
             let _ = conn.socket.close();
-            self.registry.clear_publisher(&conn.entry);
+            self.registry
+                .clear_publisher_if_current(&conn.entry, &conn.session);
         }
         for (_, list) in self.players.drain() {
             for player in list {
@@ -721,8 +730,9 @@ mod tests {
         }
     }
 
-    /// Start a caller, a listener, and hand the accepted socket to a worker.
-    fn connected_pair(stream_id: i64) -> (Socket, Socket, Arc<StreamEntry>, WorkerHandle) {
+    /// A connected SRT pair: the accepted socket and the caller that keeps the
+    /// connection open for as long as it lives.
+    fn connected_sockets() -> (Socket, Socket) {
         let opts = LiveOptions {
             latency_ms: 120,
             peer_latency_ms: 120,
@@ -761,7 +771,29 @@ mod tests {
         let caller = caller.join().unwrap();
         caller.set_bool(srt::ffi::SRTO_SNDSYN, false).unwrap();
         accepted.set_bool(srt::ffi::SRTO_RCVSYN, false).unwrap();
+        (accepted, caller)
+    }
 
+    fn test_session(stream_id: i64) -> Arc<PublisherSession> {
+        Arc::new(PublisherSession {
+            stream_id,
+            publisher_key: "publish/x".into(),
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            bytes_received: std::sync::atomic::AtomicU64::new(0),
+            packets_received: std::sync::atomic::AtomicU64::new(0),
+            rtt_ms: std::sync::atomic::AtomicU64::new(0),
+            latency_ms: None,
+            kick: std::sync::atomic::AtomicBool::new(false),
+            bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
+        })
+    }
+
+    /// Start a caller, a listener, and hand the accepted socket to a worker.
+    fn connected_pair(stream_id: i64) -> (Socket, Socket, Arc<StreamEntry>, WorkerHandle) {
+        let (accepted, caller) = connected_sockets();
         let registry = Arc::new(Registry::new(
             100,
             Duration::from_secs(5),
@@ -826,6 +858,39 @@ mod tests {
         handle.send(Command::DropPublisher { stream_id: 1 });
         std::thread::sleep(Duration::from_millis(100));
         handle.send(Command::Shutdown);
+    }
+
+    #[test]
+    fn a_publisher_takeover_leaves_no_stale_fd_entry() {
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let (_tx, rx) = crossbeam_channel::bounded(4);
+        let mut worker = Worker::new(worker_config(4), Arc::clone(&registry), rx).unwrap();
+        let (first, _caller_one) = connected_sockets();
+        worker.add_publisher(
+            Arc::clone(&entry),
+            test_session(1),
+            first,
+            Arc::new(StreamCounters::default()),
+        );
+        let (second, _caller_two) = connected_sockets();
+        worker.add_publisher(
+            Arc::clone(&entry),
+            test_session(1),
+            second,
+            Arc::new(StreamCounters::default()),
+        );
+        assert_eq!(worker.publishers.len(), 1);
+        assert_eq!(
+            worker.publisher_by_fd.len(),
+            1,
+            "the replaced socket's fd must not stay in the reverse map"
+        );
+        worker.shutdown();
     }
 
     #[test]
