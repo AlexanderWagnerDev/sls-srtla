@@ -138,6 +138,21 @@ the API's `pkt_dropped_total` worker-pool counter. CI preserves the test log
 as `receive-buffer-regression-<runner>` on each Linux architecture, including
 failed runs when a log exists.
 
+Initial baseline: libsrt 1.5.7, [Ubuntu ARM64 CI run](https://github.com/AlexanderWagnerDev/sls-srtla/actions/runs/50696488554/job/156435365220).
+All five profiles passed (19.24 s total). These are observed values, not fixed
+assertion thresholds:
+
+| Profile | Peak buffered packets | Max reorder distance | Detected loss | Too-late drops | Delivered |
+|---|---:|---:|---:|---:|---:|
+| Clean SRT | 3078 | 0 | 0 | 0 | 4000/4000 |
+| Clean SRTLA | 3074 | 0 | 0 | 0 | 4000/4000 |
+| Reordered SRT | 3068 | 1 | 42 | 0 | 4000/4000 |
+| Reordered SRTLA | 3077 | 1 | 42 | 0 | 4000/4000 |
+| Permanent loss (SRT) | 185 | 0 | 1 | 1 | 999/1000 |
+
+All profiles observed zero buffer-overflow warnings. Both reordered profiles
+injected 42 swaps and received 14 retransmissions; all media was recovered.
+
 Compare these records across libsrt upgrades. No production settings are
 changed and no timing-sensitive exact reorder/loss-recovery count is required.
 This is a deterministic functional regression, not a reconstruction of actual

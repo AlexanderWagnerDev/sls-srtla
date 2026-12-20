@@ -61,7 +61,6 @@ jobs:
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake ninja-build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --workspace --all-targets -- --skip receive_buffer_regression
       - name: Receive buffer regression (plain SRT and SRTLA)
         run: |
           set -o pipefail
@@ -75,6 +74,7 @@ jobs:
           name: receive-buffer-regression-${{ matrix.os }}
           path: target/receive-buffer-regression/results.log
           if-no-files-found: ignore
+      - run: cargo test --workspace --all-targets -- --skip receive_buffer_regression
       - name: Doc tests
         run: cargo test --workspace --doc
 

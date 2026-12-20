@@ -134,9 +134,7 @@ impl Relay {
             .as_ref()
             .map_or(target, |bridge| bridge.upstream_addr);
         let link_count = if bonded { 2 } else { 1 };
-        let links: Vec<_> = (0..link_count)
-            .map(|_| udp_link(target))
-            .collect();
+        let links: Vec<_> = (0..link_count).map(|_| udp_link(target)).collect();
         if bonded {
             register_links(&links);
         }
