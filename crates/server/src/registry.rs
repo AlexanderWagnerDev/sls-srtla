@@ -155,10 +155,9 @@ pub struct Registry {
     streams: RwLock<HashMap<i64, Arc<StreamEntry>>>,
     by_publisher_key: RwLock<HashMap<String, i64>>,
     max_players_total: usize,
-    /// `server.publisher_exit_delay`, in milliseconds; reloadable by SIGHUP.
-    publisher_exit_delay: AtomicU64,
-    /// `server.idle_streams_timeout`, in milliseconds; reloadable by SIGHUP.
-    idle_timeout: AtomicU64,
+    /// `server.publisher_exit_delay` and `server.idle_streams_timeout`, read
+    /// together so a SIGHUP cannot mix an old and a new value; reloadable.
+    timers: RwLock<(Duration, Duration)>,
     /// Called on every state transition a webhook cares about.
     ///
     /// The registry does not know about webhooks; the server installs a callback.
@@ -203,8 +202,7 @@ impl Registry {
             streams: RwLock::new(HashMap::new()),
             by_publisher_key: RwLock::new(HashMap::new()),
             max_players_total,
-            publisher_exit_delay: AtomicU64::new(duration_ms(publisher_exit_delay)),
-            idle_timeout: AtomicU64::new(duration_ms(idle_timeout)),
+            timers: RwLock::new((publisher_exit_delay, idle_timeout)),
             on_transition: parking_lot::Mutex::new(None),
             slots: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -532,8 +530,8 @@ impl Registry {
     /// entries idle past the timeout are dropped.
     pub fn tick(&self) -> Vec<i64> {
         let now = Instant::now();
-        let exit_delay = Duration::from_millis(self.publisher_exit_delay.load(Ordering::Relaxed));
-        let idle_timeout = Duration::from_millis(self.idle_timeout.load(Ordering::Relaxed));
+        // One snapshot: a reload between the two values would mix them.
+        let (exit_delay, idle_timeout) = *self.timers.read();
         let mut gone = Vec::new();
         // Collect first, mutate after: taking the streams read lock while writing
         // `state`/`last_change` would be a lock-order inversion (write inside
@@ -568,10 +566,7 @@ impl Registry {
     /// Replace the two timers a `SIGHUP` may change
     /// (`docs/CONFIGURATION.md` › Reloading with `SIGHUP`).
     pub fn set_timers(&self, publisher_exit_delay: Duration, idle_timeout: Duration) {
-        self.publisher_exit_delay
-            .store(duration_ms(publisher_exit_delay), Ordering::Relaxed);
-        self.idle_timeout
-            .store(duration_ms(idle_timeout), Ordering::Relaxed);
+        *self.timers.write() = (publisher_exit_delay, idle_timeout);
     }
 
     /// Kick every player of a stream and the publisher.
@@ -609,11 +604,6 @@ impl Registry {
         player.kick.store(true, Ordering::Relaxed);
         true
     }
-}
-
-/// Milliseconds of a duration, saturating: the timers are compared in millis.
-fn duration_ms(value: Duration) -> u64 {
-    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl std::fmt::Debug for Registry {
