@@ -359,9 +359,17 @@ impl Registry {
         entry: &StreamEntry,
         session: Arc<PublisherSession>,
     ) -> Option<Arc<PublisherSession>> {
-        let previous = entry.publisher.write().replace(session);
-        *entry.state.write() = StreamState::Live;
-        *entry.last_change.write() = Instant::now();
+        let (previous, was_empty) = {
+            let mut publisher = entry.publisher.write();
+            let previous = publisher.replace(session);
+            let was_empty = previous.is_none();
+            // The state follows under the same lock as a removal's transition:
+            // a cleanup that already took the old session cannot mark this
+            // stream offline after the replacement was registered.
+            *entry.state.write() = StreamState::Live;
+            *entry.last_change.write() = Instant::now();
+            (previous, was_empty)
+        };
         if let Some(prev) = &previous {
             // The old socket must be closed by its worker.
             prev.kick.store(true, Ordering::Relaxed);
@@ -371,7 +379,7 @@ impl Registry {
             &entry.publisher_key,
             TransitionKind::PublisherConnected,
         );
-        if previous.is_none() {
+        if was_empty {
             self.notify(
                 entry.stream_id,
                 &entry.publisher_key,
@@ -382,10 +390,15 @@ impl Registry {
     }
 
     /// Mark the publisher as gone and start the draining timer.
+    ///
+    /// Unconditional variant for tests and fixtures; the worker uses
+    /// [`Self::clear_publisher_if_current`].
     pub fn clear_publisher(&self, entry: &StreamEntry) {
-        let removed = entry.publisher.write().take();
-        if removed.is_some() {
-            self.publisher_left(entry);
+        // The guard must end before the write lock below: parking_lot's RwLock
+        // is not reentrant and a held read guard would deadlock the writer.
+        let current = entry.publisher.read().as_ref().cloned();
+        if let Some(current) = current {
+            self.clear_publisher_if_current(entry, &current);
         }
     }
 
@@ -406,14 +419,11 @@ impl Registry {
             return;
         }
         publisher.take();
-        drop(publisher);
-        self.publisher_left(entry);
-    }
-
-    /// The state and event work shared by both removals.
-    fn publisher_left(&self, entry: &StreamEntry) {
+        // Under the same lock as set_publisher: a replacement registered in
+        // between would otherwise be reported offline by this transition.
         *entry.state.write() = StreamState::Draining;
         *entry.last_change.write() = Instant::now();
+        drop(publisher);
         self.notify(
             entry.stream_id,
             &entry.publisher_key,
