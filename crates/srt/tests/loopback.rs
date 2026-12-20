@@ -261,6 +261,62 @@ fn wrong_passphrase_is_rejected() {
     );
 }
 
+/// Set a passphrase the way a standard SRT peer does: exactly the bytes of the
+/// text, no NUL terminator (`strlen`).
+fn set_passphrase_exact(socket: &Socket, passphrase: &str) {
+    let bytes = passphrase.as_bytes();
+    // SAFETY: bytes is valid for its length and the socket is live.
+    let rc = unsafe {
+        srt::ffi::srt_setsockflag(
+            socket.as_raw(),
+            srt::ffi::SRTO_PASSPHRASE,
+            bytes.as_ptr().cast(),
+            i32::try_from(bytes.len()).unwrap(),
+        )
+    };
+    assert_eq!(rc, 0);
+}
+
+#[test]
+fn a_passphrase_set_with_its_exact_length_matches_the_listener() {
+    // A standard sender passes strlen(passphrase); the listener carries the
+    // same text through LiveOptions. A long passphrase is where a stored NUL
+    // changes the derived key: HMAC zero-pads a key of at most one block (64
+    // bytes), so only a passphrase that crosses 64 bytes with the NUL differs.
+    let pass = "0123456789".repeat(7);
+    assert_eq!(pass.len(), 70);
+    let opts = LiveOptions {
+        latency_ms: 120,
+        peer_latency_ms: 120,
+        passphrase: Some(pass.clone()),
+        ..LiveOptions::default()
+    };
+    let listener = Listener::builder().unwrap();
+    opts.apply_listener(listener.socket()).unwrap();
+    listener
+        .bind_addr(&"127.0.0.1:0".parse::<SocketAddr>().unwrap(), 8)
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let caller = std::thread::spawn(move || {
+        let s = Socket::new().unwrap();
+        s.set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)
+            .unwrap();
+        s.set_int(srt::ffi::SRTO_RCVLATENCY, 120).unwrap();
+        s.set_int(srt::ffi::SRTO_PEERLATENCY, 120).unwrap();
+        s.set_string(srt::ffi::SRTO_STREAMID, "publish/live/exact")
+            .unwrap();
+        set_passphrase_exact(&s, &pass);
+        let storage = AddrStorage::new(&addr);
+        // SAFETY: storage owns a valid sockaddr of the length it reports.
+        let rc = unsafe { srt::ffi::srt_connect(s.as_raw(), storage.as_ptr(), storage.len()) };
+        (s, rc)
+    });
+    let (accepted, _peer) = accept_within(&listener, Duration::from_secs(5));
+    let (_caller, rc) = caller.join().unwrap();
+    assert_eq!(rc, 0, "a standard peer's handshake must be accepted");
+    assert!(accepted.is_connected());
+}
+
 #[test]
 fn matching_passphrase_connects() {
     let opts = LiveOptions {

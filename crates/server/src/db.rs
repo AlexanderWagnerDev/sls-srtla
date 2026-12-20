@@ -602,16 +602,21 @@ impl Store {
                 report.backup = Some(backup_database(path)?);
             }
             create_schema(&conn)?;
-            let (streams, keys) = import_sls_rows(&conn, &hasher)?;
-            conn.execute(
+            // The rows and the marker in one transaction: a failure in the middle
+            // (a corrupt row, a full disk) must leave the SLS database as it was,
+            // so the next start retries instead of tripping over a half import.
+            let tx = conn.unchecked_transaction()?;
+            let (streams, keys) = import_sls_rows(&tx, &hasher)?;
+            tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
                 params![IMPORT_MARKER, format!("sls-imported:{streams}:{keys}")],
             )?;
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('origin', 'sls-1.5.2')",
                 [],
             )?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
             report.imported_sls = true;
             tracing::info!(
                 streams,
@@ -881,6 +886,9 @@ impl Store {
         if let Some(id) = inactive {
             tx.execute("DELETE FROM player_keys WHERE stream_id = ?1", params![id])?;
         }
+        // The publisher key is a credential on the ingest listener: the same
+        // text must not be a player or stats key of another stream (docs/API.md).
+        ensure_publisher_key_unused(&tx, &self.hasher, publisher_key)?;
         ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
         let id = match inactive {
             Some(id) => {
@@ -1366,6 +1374,17 @@ impl Store {
         passphrase: Option<Option<&str>>,
         secrets: Option<&SecretBox>,
     ) -> Result<(), DbError> {
+        // An empty patch is a no-op, not "the stream does not exist": the caller
+        // answers with the current view (and 404s an unknown id itself).
+        if name.is_none()
+            && description.is_none()
+            && max_bitrate_kbps.is_none()
+            && max_players.is_none()
+            && takeover.is_none()
+            && passphrase.is_none()
+        {
+            return Ok(());
+        }
         // Validate before anything is written: a refused passphrase must not
         // leave the other fields of the same request applied.
         let passphrase = passphrase
@@ -1646,7 +1665,45 @@ fn ensure_stats_key_unused(
             "stats_key is already used by a player key".into(),
         ));
     }
+    // A publisher key is a credential on the ingest listener too: a stats or
+    // player key with the same text would authenticate in two roles.
+    let mut stmt = conn.prepare("SELECT publisher_key FROM streams WHERE active = 1")?;
+    let mut rows = stmt.query([])?;
+    let mut collides = false;
+    while let Some(row) = rows.next()? {
+        let publisher_key: String = row.get(0)?;
+        if secret::constant_time_eq(&hasher.hash(&publisher_key), hash_hex) {
+            collides = true;
+        }
+    }
+    if collides {
+        return Err(DbError::Conflict(
+            "the key is already used as a publisher key".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Refuse a publisher key that is already a player or stats key of another
+/// stream: one token must not authenticate in two roles.
+fn ensure_publisher_key_unused(
+    conn: &Connection,
+    hasher: &secret::KeyHasher,
+    publisher_key: &str,
+) -> Result<(), DbError> {
+    let taken: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM player_keys WHERE player_key = ?1 LIMIT 1",
+            params![publisher_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if taken.is_some() {
+        return Err(DbError::Conflict(
+            "publisher_key is already used as a player key".into(),
+        ));
+    }
+    ensure_stats_key_unused(conn, hasher, &hasher.hash(publisher_key), None)
 }
 
 /// Create the own schema and additive migrations.

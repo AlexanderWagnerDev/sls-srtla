@@ -809,3 +809,68 @@ fn a_stats_key_equal_to_a_player_key_is_refused() {
             .is_some()
     );
 }
+
+/// A failed SLS import is rolled back as a whole: the database keeps the SLS
+/// state, so the next start imports again instead of tripping over the rows of
+/// a half-finished one.
+#[test]
+fn a_failed_sls_import_is_rolled_back_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    // One row the importer cannot read: a BLOB is not text (a number would be
+    // converted by the column's TEXT affinity and read fine).
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO stream_ids (publisher, player, description) \
+         VALUES ('publish/live/poison', 'play/poison', x'00ff')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = Store::open(&path, false, true, false, None).unwrap_err();
+    assert!(matches!(err, DbError::Sqlite(_)), "{err}");
+
+    // Nothing of the failed import is left behind: no rows, no marker.
+    let conn = Connection::open(&path).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count("streams"), 0, "a half import must not persist");
+    assert_eq!(count("player_keys"), 0);
+    // The SLS `api_keys` table is reused by the own schema, so it still holds
+    // the fixture's row - but its hash must not have been re-marked as legacy.
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM api_keys WHERE key_hash LIKE 'sls-sha256:%'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0,
+        "the legacy mark is written with the import"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_meta WHERE key = 'sls_import'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0,
+        "the import marker is written only with the rows"
+    );
+    // Remove the row that broke the import: the retry succeeds.
+    conn.execute(
+        "DELETE FROM stream_ids WHERE publisher = 'publish/live/poison'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let (store, report) = Store::open(&path, false, true, false, None).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(report.streams, 3);
+    assert_eq!(store.snapshot().streams().len(), 3);
+}

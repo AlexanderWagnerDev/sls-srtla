@@ -233,10 +233,14 @@ impl Socket {
     /// Set a string option such as `SRTO_STREAMID` or `SRTO_CONGESTION`.
     pub fn set_string(&self, opt: srt_sys::SRT_SOCKOPT, value: &str) -> Result<(), SrtError> {
         let c = CString::new(value).map_err(|_| SrtError::from_code(srt_sys::SRT_EINVPARAM))?;
-        // libsrt expects the length including the NUL terminator.
-        let len = c.as_bytes_with_nul().len() as c_int;
-        // SAFETY: the CString lives for the duration of the call and len
-        // includes its NUL terminator, which is what libsrt documents.
+        // libsrt copies exactly `optlen` bytes for a string option: the value,
+        // without its NUL. Handing it the terminator makes a passphrase one
+        // byte longer, which derives a different key once it crosses HMAC's
+        // 64-byte block size (a 64..79 byte passphrase).
+        let len = c_int::try_from(value.len())
+            .map_err(|_| SrtError::from_code(srt_sys::SRT_EINVPARAM))?;
+        // SAFETY: the CString lives for the duration of the call and len is the
+        // length of its content, which is what libsrt copies.
         let rc =
             unsafe { srt_sys::srt_setsockflag(self.raw, opt, c.as_ptr().cast::<c_void>(), len) };
         if rc == -1 {
