@@ -31,7 +31,6 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlencode
 import zlib
 
 if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
@@ -52,7 +51,7 @@ PROTOCOL = TRANSPORT.upper()
 ONBOARD_WORDS = re.compile(
     r"(?i)(skip setup|^skip$|^later$|^continue$|^next$|^allow$|^ok$|get started)"
 )
-CONNECTION_WORDS = re.compile(r"(?i)^(?:add one\b|connection:)")
+CONNECTION_WORDS = re.compile(r"(?i)(add one|connection:)")
 BUILD_WORDS = re.compile(r"(?i)(build\.|pick your relay|fill in the blanks)")
 SETTINGS_WORDS = re.compile(r"(?i)(settings|config|srtla|server|stream|network)")
 
@@ -134,7 +133,7 @@ def dump(label):
     for n in nodes:
         if n["text"] or n["desc"] or "EditText" in n["class"]:
             print(
-                f"  {n['class'].split('.')[-1]:20} id={n['id'][:34]!r:36} text={n['text'][:40]!r:42} desc={n['desc'][:30]!r:32} at={n['center']}",
+                f"  {n['class'].split('.')[-1]:20} id={n['id'][:34]!r:36} text={n['text'][:160]!r:42} desc={n['desc'][:160]!r:32} at={n['center']}",
                 flush=True,
             )
         elif n["clickable"]:
@@ -193,7 +192,7 @@ def open_connection(nodes):
         (
             n
             for n in nodes
-            if any(CONNECTION_WORDS.search(label.strip()) for label in (n["text"], n["desc"]))
+            if CONNECTION_WORDS.search(n["text"] + " " + n["desc"])
         ),
         None,
     )
@@ -203,6 +202,90 @@ def open_connection(nodes):
     tap(opener)
     time.sleep(1)
     return dump("after opening the connection")
+
+
+IRLWHATEVER_PACKAGE = "com.irlwhatever"
+
+
+def irlwhatever_setup_action(nodes):
+    """Choose one actionable step of the relay wizard, not its help text.
+
+    Alpha 31 opens "START HERE" from the connection chip. The text
+    "Tap ADD ONE in preview to return." belongs to the camera-only path;
+    clicking it sends us back to preview with no connection. Choose the
+    "Use a relay or obs" card instead. Prefer the manual builder when offered,
+    and keep the older wizard labels as well.
+    """
+    patterns = (
+        r"(?i)^use a relay or obs(?:[. ]|$)",
+        r"(?i)^(?:connection:.*|add one)$",
+        r"(?i)^(?:build\b|pick your relay\b|fill in the blanks\b)",
+        r"(?i)^my own server$",
+        r"(?i)^something else$",
+        rf"(?i)^{re.escape(SOFTWARE)}$",
+        rf"(?i)^{re.escape(PROTOCOL)}$",
+        r"(?i)^(?:paste|enter) (?:a )?(?:streaming |stream )?(?:link|url)\b",
+    )
+    for pattern in patterns:
+        rx = re.compile(pattern)
+        matches = [
+            n
+            for n in nodes
+            if any(rx.search(n[k].strip()) for k in ("text", "desc"))
+        ]
+        if matches:
+            return next((n for n in matches if n["clickable"]), matches[0])
+    return None
+
+
+def irlwhatever_open_form(nodes):
+    """Follow successive relay steps until the connection fields are visible."""
+    for _ in range(10):
+        if any(is_field(n) for n in nodes):
+            return nodes
+        target = irlwhatever_setup_action(nodes)
+        if target is None:
+            raise SystemExit("irlwhatever: no relay setup control on the current screen")
+        before = screen_signature(nodes)
+        print(f"irlwhatever: opening {target['text'] or target['desc']!r}", flush=True)
+        tap(target)
+        nodes = wait_for_change(before, "irlwhatever: relay setup")
+        if screen_signature(nodes) == before:
+            raise SystemExit("irlwhatever: relay setup did not advance")
+    raise SystemExit("irlwhatever: connection form was not reached")
+
+
+def irlwhatever_link_field(nodes):
+    """Recognise a direct-link form, not a server/port form."""
+    fields = [n for n in nodes if is_field(n)]
+    if len(fields) != 1:
+        return None
+    link_prompt = re.compile(r"(?i)\b(?:paste|enter) (?:a |the )?(?:streaming |stream )?(?:link|url)\b")
+    if any(link_prompt.search(n[k]) for n in nodes for k in ("text", "desc")):
+        return fields[0]
+    return None
+
+
+IRLWHATEVER_LINK_SUBMIT = r"(?i)^(?:import(?: link)?|use link|add connection|connect|continue|next|save)$"
+
+
+def irlwhatever_import_link(field):
+    """Use a full SRT/SRTLA URL only if the wizard presents a link field."""
+    fill(field, f"{TRANSPORT}://{HOST}:{PORT}?streamid={KEY}", clear=True)
+    nodes = dump("irlwhatever: entered relay link")
+    submit = find_text(nodes, IRLWHATEVER_LINK_SUBMIT)
+    if submit is None:
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        nodes = dump("irlwhatever: closed keyboard after entering link")
+        submit = find_text(nodes, IRLWHATEVER_LINK_SUBMIT)
+    if submit is None:
+        raise SystemExit("irlwhatever: no confirmation for the relay link")
+    before = screen_signature(nodes)
+    tap(submit)
+    nodes = wait_for_change(before, "irlwhatever: submitted relay link")
+    if screen_signature(nodes) == before:
+        raise SystemExit("irlwhatever: relay link was not accepted")
+    return nodes
 
 
 def skip_setup(nodes):
@@ -225,126 +308,6 @@ def fill_next(nodes, value, label):
 def find_text(nodes, pattern):
     rx = re.compile(pattern)
     return next((n for n in nodes if rx.search(n["text"].strip() or n["desc"].strip())), None)
-
-
-IRLWHATEVER_V2_PACKAGE = "com.irlwhatever.v2"
-IRLWHATEVER_RELAY = r"(?i)^use a relay or obs\b"
-IRLWHATEVER_PASTE = r"(?i)^paste(?:\s+(?:(?:a|the|your)\s+)?(?:link|url|destination|preset|connection|from clipboard))?\b"
-
-
-def irlwhatever_link(transport, host, port, key, latency_ms=None):
-    """IRLwhatever v2's public preset-builder format (connection only).
-
-    https://irlwhatever.com/deeplink/index.html generates an unpadded
-    base64url JSON payload with destination, connectionName and, optionally,
-    srtLatency in milliseconds. Encoding the whole destination also keeps
-    the link safe to type through the Android shell without quoting '&'.
-    """
-    query = {"streamid": key}
-    preset = {
-        "destination": f"{transport}://{host}:{port}?{urlencode(query)}",
-        "connectionName": "sls-srtla",
-    }
-    if latency_ms:
-        preset["srtLatency"] = int(latency_ms)
-    packed = json.dumps(preset, separators=(",", ":")).encode()
-    return "irlwhatever://import/" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
-
-
-def irlwhatever_action(nodes, pattern):
-    """Find an actual control, not a help sentence mentioning that control."""
-    rx = re.compile(pattern)
-    matches = [
-        n for n in nodes
-        if not is_field(n)
-        and any(rx.search(label.strip()) for label in (n["text"], n["desc"]))
-    ]
-    return next((n for n in matches if n["clickable"]), None) or next(iter(matches), None)
-
-
-def irlwhatever_live_control(nodes):
-    return irlwhatever_action(nodes, r"(?i)^go live\b(?!.*not set up)")
-
-
-def irlwhatever_v2_setup(nodes, link):
-    """Follow the new v2 onboarding's relay / paste route, then go live.
-
-    Alpha 31 no longer opens the old manual connection editor on Add one.
-    It opens SETUP 1 OF 4, whose relay card is identified by its accessible
-    description. Never select the 'Just try the camera' hint beneath it.
-    The public v2 preset builder documents pasting a generated import link.
-    """
-    entered = False
-    intent_tried = False
-    for _ in range(16):
-        if irlwhatever_live_control(nodes) is not None:
-            return nodes
-
-        relay = irlwhatever_action(nodes, IRLWHATEVER_RELAY)
-        fields = [n for n in nodes if is_field(n)]
-        paste = irlwhatever_action(nodes, IRLWHATEVER_PASTE)
-        if relay is not None:
-            target = relay
-        elif fields and not entered:
-            # The paste dialog has one input. On a larger form, insist on an
-            # identifiable link/URL input rather than overwriting a name/key.
-            field = next(
-                (n for n in fields if re.search(r"(?i)link|url|destination",
-                                               " ".join((n["id"], n["text"], n["desc"])))),
-                fields[0] if len(fields) == 1 else None,
-            )
-            if field is None:
-                raise SystemExit("irlwhatever v2: no identifiable preset link field")
-            print("irlwhatever v2: entering the generated connection preset", flush=True)
-            fill(field, link, clear=True)
-            entered = True
-            adb("shell", "input", "keyevent", "KEYCODE_BACK")
-            nodes = dump("irlwhatever v2: after entering the preset")
-            continue
-        elif paste is not None and not entered:
-            target = paste
-        else:
-            # Import/Save/Continue/Done may be on successive wizard pages.
-            # Do not choose a generic Skip setup before importing the link:
-            # it returns to the preview without a connection.
-            target = irlwhatever_action(
-                nodes, r"(?i)^(?:import(?: connection| preset| link)?|add connection|"
-                r"save(?: connection)?|use (?:this )?connection|"
-                r"connect|confirm|ok)$"
-            ) if entered or intent_tried else None
-            if target is None:
-                target = irlwhatever_action(
-                    nodes, r"(?i)^(?:continue|next|done|finish(?: setup)?|start preview)$"
-                )
-            if target is None and (entered or intent_tried):
-                target = skip_setup(nodes)
-        if target is None:
-            if intent_tried:
-                raise SystemExit("irlwhatever v2: unrecognized connection setup screen")
-            # Some builds accept the same preset as an Android VIEW link.
-            # Try that only if the paste form cannot be reached. Still require
-            # an actual configured connection and the server-side assertion.
-            intent_tried = True
-            print("irlwhatever v2: trying the preset VIEW intent", flush=True)
-            adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-                "-d", link, PACKAGE)
-            time.sleep(2)
-            nodes = dump("irlwhatever v2: after preset intent")
-            continue
-        before = screen_signature(nodes)
-        print(f"irlwhatever v2: tapping {target['text'] or target['desc']!r}", flush=True)
-        tap(target)
-        nodes = wait_for_change(before, "irlwhatever v2: after setup action")
-        if screen_signature(nodes) == before:
-            if intent_tried:
-                raise SystemExit("irlwhatever v2: setup action did not change the screen")
-            # If Paste depends on the clipboard, fall back to the VIEW intent.
-            intent_tried = True
-            adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-                "-d", link, PACKAGE)
-            time.sleep(2)
-            nodes = dump("irlwhatever v2: after preset intent")
-    raise SystemExit("irlwhatever v2: connection setup did not finish")
 
 
 def screen_signature(nodes):
@@ -720,8 +683,8 @@ class _FakeUi:
         self.taps = []
         self.now = 0.0
 
-    def node(self, text="", desc="", clickable=True, kind="android.widget.Button"):
-        return {"class": kind, "package": PACKAGE, "id": "",
+    def node(self, text="", desc="", clickable=True):
+        return {"class": "android.widget.Button", "package": PACKAGE, "id": "",
                 "text": text, "desc": desc, "clickable": clickable,
                 "focusable": False, "center": (1, 1), "box": (0, 0, 2, 2),
                 "checkable": False, "checked": False}
@@ -863,64 +826,91 @@ def test_read_ui_gives_up_after_its_attempts():
     assert len(calls) == 3, calls
 
 
-def test_irlwhatever_v2_link_matches_public_builder():
-    expected = {
-        "destination": "srtla://10.0.2.2:5000?streamid=live_test",
-        "connectionName": "sls-srtla",
-        "srtLatency": 200,
-    }
-    for transport in ("srtla", "srt"):
-        link = irlwhatever_link(transport, "10.0.2.2", "5000", "live_test", "200")
-        assert re.fullmatch(r"irlwhatever://import/[A-Za-z0-9_-]+", link), link
-        payload = link.rsplit("/", 1)[1]
-        decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        expected["destination"] = f"{transport}://10.0.2.2:5000?streamid=live_test"
-        assert decoded == expected, decoded
+def test_irlwhatever_wizard_uses_relay_not_camera_help():
+    camera_help = {"text": "Tap ADD ONE in preview to return.", "clickable": False}
+    relay = {"desc": "Use a relay or obs. Paste a link or build a connection."}
+    preview = [{"desc": "Connection: none. Add one"}]
+    wizard = [camera_help, relay, {"text": "JUST TRY THE CAMERA"}]
+    chooser = [{"text": "Paste a link"}, {"text": "BUILD. Pick your relay"}]
+    own_server = [{"text": "MY OWN SERVER"}]
+    software = [{"text": SOFTWARE}]
+    protocol = [{"text": PROTOCOL}]
 
-
-def test_irlwhatever_v2_setup_chooses_relay_not_camera_help():
-    relay = "Use a relay or obs. Paste a link to connect."
-    setup = [
-        {"text": "SETUP", "clickable": False},
-        {"text": "SKIP SETUP"},
-        {"text": "JUST TRY THE CAMERA"},
-        {"text": "Tap ADD ONE in preview to return.", "clickable": False},
-        {"desc": relay},
-    ]
-    not_ready = [{"desc": "Go live, not set up yet"}]
-    field = [{"text": "Paste link", "kind": "android.widget.EditText"}]
-    ready = [{"desc": "Go live"}]
-    link = irlwhatever_link("srtla", "10.0.2.2", "5000", "live_test")
-    filled = []
-
-    def drive(ui):
-        # The real logs show this misleading help sentence, which must not
-        # be treated like the Connection chip.
-        nodes = dump("setup")
-        assert open_connection(nodes) is nodes
-        assert irlwhatever_live_control([ui.node(**not_ready[0])]) is None
-        saved = globals()["fill"], globals()["adb"]
-        globals()["fill"] = lambda node, value, clear=False: filled.append((value, clear))
-        globals()["adb"] = lambda *args: ""
-        try:
-            return irlwhatever_v2_setup(nodes, link)
-        finally:
-            globals()["fill"], globals()["adb"] = saved
+    def run(ui):
+        # The final screen is a real editable field, not a mocked wizard label.
+        field = ui.node()
+        field["class"] = "android.widget.EditText"
+        ui.screens.append([field])
+        return irlwhatever_open_form(dump("preview"))
 
     nodes, ui = _with_fake_ui(
-        [setup, [{"text": "Paste link"}], field,
-         [{"text": "SKIP SETUP"}, {"text": "Import"}],
-         [{"text": "SKIP SETUP"}, {"text": "Continue"}], ready],
-        drive,
+        [preview, wizard, chooser, own_server, software, protocol], run
     )
-    assert filled == [(link, True)], filled
-    assert ui.taps == [relay, "Paste link", "Import", "Continue"], ui.taps
-    assert irlwhatever_live_control(nodes) is not None, nodes
+    assert any(is_field(n) for n in nodes), nodes
+    assert ui.taps == [
+        "Connection: none. Add one", relay["desc"], "BUILD. Pick your relay",
+        "MY OWN SERVER", SOFTWARE, PROTOCOL,
+    ], ui.taps
+
+
+def test_irlwhatever_wizard_does_not_tap_camera_help():
+    target, ui = _with_fake_ui(
+        [[{"text": "Tap ADD ONE in preview to return.", "clickable": False}]],
+        lambda _ui: irlwhatever_setup_action(dump("wizard")),
+    )
+    assert target is None and ui.taps == [], target
+
+
+def test_irlwhatever_direct_link_form_is_distinct_from_manual_fields():
+    ui = _FakeUi([])
+    field = ui.node()
+    field["class"] = "android.widget.EditText"
+    label = ui.node(text="Paste a link", clickable=False)
+    assert irlwhatever_link_field([label, field]) == field
+    assert irlwhatever_link_field([field]) is None
+    assert irlwhatever_link_field([label, field, field.copy()]) is None
+
+
+def test_irlwhatever_direct_link_uses_selected_transport():
+    ui = _FakeUi([])
+    field = ui.node()
+    field["class"] = "android.widget.EditText"
+    entered = []
+
+    def run(fake):
+        saved_fill = globals()["fill"]
+        globals()["fill"] = lambda node, value, clear=False: entered.append((node, value, clear))
+        try:
+            return irlwhatever_import_link(field)
+        finally:
+            globals()["fill"] = saved_fill
+
+    nodes, ui = _with_fake_ui(
+        [[{"text": "Import"}], [{"desc": "Go live"}]], run
+    )
+    assert entered == [(field, f"{TRANSPORT}://{HOST}:{PORT}?streamid={KEY}", True)], entered
+    assert ui.taps == ["Import"], ui.taps
+    assert find_text(nodes, r"(?i)^go live$") is not None, nodes
+
+
+def test_irlwhatever_wizard_reports_a_stuck_screen():
+    try:
+        _with_fake_ui(
+            [[{"desc": "Use a relay or obs."}]],
+            lambda _ui: irlwhatever_open_form(dump("wizard")),
+        )
+    except SystemExit as exc:
+        assert "did not advance" in str(exc), exc
+    else:
+        raise AssertionError("a stuck relay wizard was accepted")
 
 
 def self_test():
-    test_irlwhatever_v2_link_matches_public_builder()
-    test_irlwhatever_v2_setup_chooses_relay_not_camera_help()
+    test_irlwhatever_wizard_uses_relay_not_camera_help()
+    test_irlwhatever_wizard_does_not_tap_camera_help()
+    test_irlwhatever_direct_link_form_is_distinct_from_manual_fields()
+    test_irlwhatever_direct_link_uses_selected_transport()
+    test_irlwhatever_wizard_reports_a_stuck_screen()
     test_read_ui_dumps_again_after_an_empty_dump()
     test_read_ui_gives_up_after_its_attempts()
     test_wait_for_finds_a_dialog_that_appears_late()
@@ -947,19 +937,166 @@ def self_test():
     print("android-app-stream: self-test passed")
 
 
-def go_live(nodes):
+def open_legacy_form(nodes):
+    """Preserve the other Android clients' existing setup flow."""
+    for _ in range(2):
+        if any(is_field(n) for n in nodes):
+            break
+        nodes = open_connection(nodes)
+
+    # A main screen without fields: open the settings entry by its resource id
+    # or label (IRL Pro exposes app.irlpro.android:id/srtla).
+    for _ in range(3):
+        if any(is_field(n) for n in nodes):
+            break
+        target = next(
+            (
+                n
+                for n in nodes
+                if n["clickable"] and SETTINGS_WORDS.search(n["id"] + " " + n["text"] + " " + n["desc"])
+            ),
+            None,
+        )
+        if target is None:
+            break
+        print(f"opening {target['id'] or target['text'] or target['desc']!r}", flush=True)
+        tap(target)
+        time.sleep(1)
+        nodes = dump("opened")
+
+    # IRL Pro's settings are a preference list; it has its own path.
+    if find_text(nodes, r"(?i)^connections$") is not None and not any(is_field(n) for n in nodes):
+        irl_pro(nodes)
+        return None
+
+    # A chooser may sit between the main screen and the form: scan, paste or
+    # build manually. Only the manual path can be driven here.
+    builder = next((n for n in nodes if BUILD_WORDS.search(n["text"] + " " + n["desc"])), None)
+    if builder is not None:
+        print(f"builder: tapping {builder['text'] or builder['desc']!r}", flush=True)
+        tap(builder)
+        time.sleep(1)
+        nodes = dump("after choosing the manual builder")
+
+    # The builder may ask which relay first; only our own server is usable here.
+    for choice in ("MY OWN SERVER", "SOMETHING ELSE"):
+        relay = next((n for n in nodes if n["text"].strip().upper() == choice), None)
+        if relay is not None:
+            print(f"relay: tapping {choice!r}", flush=True)
+            tap(relay)
+            time.sleep(1)
+            nodes = dump("after choosing the relay")
+            break
+
+    # Then which software runs on it. `srtla_rec` is the SRTLA receiver this
+    # server speaks for; "SRT Live Server" is the plain SRT relay it replaces.
+    software = next((n for n in nodes if n["text"].strip().lower() == SOFTWARE), None)
+    if software is not None:
+        print(f"relay software: tapping {software['text']!r}", flush=True)
+        tap(software)
+        time.sleep(1)
+        nodes = dump("after choosing the relay software")
+
+    protocol = next((n for n in nodes if n["text"].strip().upper() == PROTOCOL), None)
+    if protocol is not None:
+        tap(protocol)
+        time.sleep(1)
+        nodes = dump(f"after selecting {PROTOCOL}")
+
+    return nodes
+
+
+def main():
+    # IRL4YOU Cam takes its connection from a link; it has its own path.
+    if PACKAGE.startswith(IRL4YOU_PACKAGE):
+        irl4you()
+        return
+
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
+    time.sleep(6)
+
+    nodes = dump("home")
+    # First-run onboarding: permissions are already granted with pm grant, so
+    # the app only needs its intro screens dismissed.
+    for _ in range(8):
+        # Stop as soon as the real form is visible: a "Continue" there would
+        # submit it empty.
+        if any(is_field(n) for n in nodes):
+            break
+        # "Skip setup" wins over "Continue": both can be on screen, and
+        # Continue would walk into the setup wizard instead of the main screen.
+        step = skip_setup(nodes) or next(
+            (
+                n
+                for n in nodes
+                if ONBOARD_WORDS.search(n["text"].strip())
+                or ONBOARD_WORDS.search(n["desc"].strip())
+            ),
+            None,
+        )
+        if step is None:
+            break
+        print(f"onboarding: tapping {step['text'] or step['desc']!r}", flush=True)
+        tap(step)
+        time.sleep(1)
+        nodes = dump("after onboarding")
+
+    if PACKAGE.startswith(IRLWHATEVER_PACKAGE):
+        nodes = irlwhatever_open_form(nodes)
+    else:
+        nodes = open_legacy_form(nodes)
+        if nodes is None:  # IRL Pro already started its broadcast.
+            return
+
+    link_field = irlwhatever_link_field(nodes) if PACKAGE.startswith(IRLWHATEVER_PACKAGE) else None
+    if link_field is not None:
+        nodes = irlwhatever_import_link(link_field)
+    else:
+        filled, nodes = fill_next(nodes, HOST, "server")
+        if not filled and PACKAGE.startswith(IRLWHATEVER_PACKAGE):
+            raise SystemExit("irlwhatever: the server field could not be filled")
+
+        # The port field is last and may already show a default, so it is set
+        # explicitly instead of filled only when empty.
+        port_field = next((n for n in reversed(nodes) if is_field(n)), None)
+        if port_field is not None:
+            fill(port_field, PORT, clear=True)
+            nodes = dump("after filling the port")
+
+        # The connection form is only reached when a server field existed. Without
+        # it, Back would close the app instead of a form.
+        reached_form = any(is_field(n) for n in nodes)
+        if not reached_form:
+            print("the connection form was not reached; leaving the app open", flush=True)
+            return
+
+        time.sleep(1)
+        nodes = dump("keyboard closed")
+
+        _, nodes = fill_next(nodes, KEY, "stream key")
+
+        # Leaving the form asks whether to keep the connection, sometimes only
+        # after another back arrow, so the dialog is handled in the loop.
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(1)
+        nodes = dump("leaving the form")
+
     # Walk back to the main screen, where "Go live" is.
     for _ in range(6):
         # A missed tap during onboarding can leave the setup wizard open behind
         # the saved connection; the connection is kept, the wizard is skipped.
         wizard = skip_setup(nodes)
-        if wizard is not None:
+        save = find_text(nodes, r"(?i)^save$")
+        finish = find_text(nodes, r"(?i)^(?:finish setup|finish|done)$")
+        if PACKAGE.startswith(IRLWHATEVER_PACKAGE) and finish is not None:
+            save = save or finish
+        if wizard is not None and save is None:
             print("setup wizard: tapping 'SKIP SETUP'", flush=True)
             tap(wizard)
             time.sleep(1)
             nodes = dump("after skipping the setup wizard")
             continue
-        save = next((n for n in nodes if n["text"].strip().upper() == "SAVE"), None)
         if save is not None:
             print("saving the connection", flush=True)
             tap(save)
@@ -967,8 +1104,12 @@ def go_live(nodes):
             nodes = dump("after saving")
             continue
         live = next(
-            (n for n in nodes if re.search(r"(?i)go live", n["text"] + " " + n["desc"])
-                and "not set up" not in (n["text"] + " " + n["desc"]).lower()),
+            (
+                n
+                for n in nodes
+                if re.search(r"(?i)go live", n["text"] + " " + n["desc"])
+                and not re.search(r"(?i)not set up", n["text"] + " " + n["desc"])
+            ),
             None,
         )
         if live is not None:
@@ -1027,142 +1168,6 @@ def go_live(nodes):
         nodes = dump("after the back arrow")
     raise SystemExit("no go-live control found")
 
-
-
-def main():
-    # IRL4YOU Cam takes its connection from a link; it has its own path.
-    if PACKAGE.startswith(IRL4YOU_PACKAGE):
-        irl4you()
-        return
-
-    adb("shell", "am", "force-stop", PACKAGE)
-    adb("shell", "monkey", "-p", PACKAGE, "-c", LAUNCHER, "1")
-    time.sleep(6)
-
-    nodes = dump("home")
-    # First-run onboarding: permissions are already granted with pm grant, so
-    # the app only needs its intro screens dismissed.
-    for _ in range(8):
-        # Stop as soon as the real form is visible: a "Continue" there would
-        # submit it empty.
-        if any(is_field(n) for n in nodes):
-            break
-        # "Skip setup" wins over "Continue": both can be on screen, and
-        # Continue would walk into the setup wizard instead of the main screen.
-        step = skip_setup(nodes) or next(
-            (
-                n
-                for n in nodes
-                if ONBOARD_WORDS.search(n["text"].strip())
-                or ONBOARD_WORDS.search(n["desc"].strip())
-            ),
-            None,
-        )
-        if step is None:
-            break
-        print(f"onboarding: tapping {step['text'] or step['desc']!r}", flush=True)
-        tap(step)
-        time.sleep(1)
-        nodes = dump("after onboarding")
-
-    for _ in range(2):
-        if any(is_field(n) for n in nodes):
-            break
-        nodes = open_connection(nodes)
-        if PACKAGE.startswith(IRLWHATEVER_V2_PACKAGE) and irlwhatever_action(nodes, IRLWHATEVER_RELAY):
-            link = irlwhatever_link(TRANSPORT, HOST, PORT, KEY, os.environ.get("PROFILE_LATENCY_MS"))
-            nodes = irlwhatever_v2_setup(nodes, link)
-            go_live(nodes)
-            return
-
-    # A main screen without fields: open the settings entry by its resource id
-    # or label (IRL Pro exposes app.irlpro.android:id/srtla).
-    for _ in range(3):
-        if any(is_field(n) for n in nodes):
-            break
-        target = next(
-            (
-                n
-                for n in nodes
-                if n["clickable"] and SETTINGS_WORDS.search(n["id"] + " " + n["text"] + " " + n["desc"])
-            ),
-            None,
-        )
-        if target is None:
-            break
-        print(f"opening {target['id'] or target['text'] or target['desc']!r}", flush=True)
-        tap(target)
-        time.sleep(1)
-        nodes = dump("opened")
-
-    # IRL Pro's settings are a preference list; it has its own path.
-    if find_text(nodes, r"(?i)^connections$") is not None and not any(is_field(n) for n in nodes):
-        irl_pro(nodes)
-        return
-
-    # A chooser may sit between the main screen and the form: scan, paste or
-    # build manually. Only the manual path can be driven here.
-    builder = next((n for n in nodes if BUILD_WORDS.search(n["text"] + " " + n["desc"])), None)
-    if builder is not None:
-        print(f"builder: tapping {builder['text'] or builder['desc']!r}", flush=True)
-        tap(builder)
-        time.sleep(1)
-        nodes = dump("after choosing the manual builder")
-
-    # The builder may ask which relay first; only our own server is usable here.
-    for choice in ("MY OWN SERVER", "SOMETHING ELSE"):
-        relay = next((n for n in nodes if n["text"].strip().upper() == choice), None)
-        if relay is not None:
-            print(f"relay: tapping {choice!r}", flush=True)
-            tap(relay)
-            time.sleep(1)
-            nodes = dump("after choosing the relay")
-            break
-
-    # Then which software runs on it. `srtla_rec` is the SRTLA receiver this
-    # server speaks for; "SRT Live Server" is the plain SRT relay it replaces.
-    software = next((n for n in nodes if n["text"].strip().lower() == SOFTWARE), None)
-    if software is not None:
-        print(f"relay software: tapping {software['text']!r}", flush=True)
-        tap(software)
-        time.sleep(1)
-        nodes = dump("after choosing the relay software")
-
-    protocol = next((n for n in nodes if n["text"].strip().upper() == PROTOCOL), None)
-    if protocol is not None:
-        tap(protocol)
-        time.sleep(1)
-        nodes = dump(f"after selecting {PROTOCOL}")
-
-    for value, label in ((HOST, "server"),):
-        _, nodes = fill_next(nodes, value, label)
-
-    # The port field is last and may already show a default, so it is set
-    # explicitly instead of filled only when empty.
-    port_field = next((n for n in reversed(nodes) if is_field(n)), None)
-    if port_field is not None:
-        fill(port_field, PORT, clear=True)
-        nodes = dump("after filling the port")
-
-    # The connection form is only reached when a server field existed. Without
-    # it, Back would close the app instead of a form.
-    reached_form = any(is_field(n) for n in nodes)
-    if not reached_form:
-        print("the connection form was not reached; leaving the app open", flush=True)
-        return
-
-    time.sleep(1)
-    nodes = dump("keyboard closed")
-
-    _, nodes = fill_next(nodes, KEY, "stream key")
-
-    # Leaving the form asks whether to keep the connection, sometimes only
-    # after another back arrow, so the dialog is handled in the loop.
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
-    time.sleep(1)
-    nodes = dump("leaving the form")
-
-    go_live(nodes)
 
 if __name__ == "__main__":
     if PACKAGE == "self-test":
