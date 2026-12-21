@@ -256,7 +256,7 @@ Requires `read`. Every stream the server currently knows at runtime.
   "publisher":{"stream_id":1,"publisher_key":"live_hsgif789",
     "peer_ip":"203.0.113.7","uptime_s":68,"worker":0,
     "bytes_received":14450000},
-  "players":[{"stream_id":1,"player_key":"play_feed1",
+  "players":[{"id":1,"stream_id":1,"player_key":"play_feed1",
     "peer_ip":"198.51.100.4","uptime_s":40,"latency_ms":2000,
     "bytes_sent":8500000,"packets_dropped":0}]}]
 ```
@@ -267,6 +267,7 @@ Requires `read`. Every stream the server currently knows at runtime.
 | `publisher.peer_ip` | The sender's address. For SRTLA, the IP of the group's first link when the SRT handshake arrived, never the loopback hop. |
 | `publisher.worker` | Index of the worker thread serving the stream. |
 | `publisher.bytes_received` | Payload bytes since this publisher connected. |
+| `players[].id` | Runtime player session id, matching `player_drops[].id` in `stats.v1`; not stable across reconnects. |
 | `players[].latency_ms` | The player's latency after clamping to `egress.min_latency_ms`..`max_latency_ms`. |
 | `players[].bytes_sent` | Payload bytes sent to this player. |
 | `players[].packets_dropped` | Packets not sent because the player was behind; drives the slow-player eviction. |
@@ -321,12 +322,13 @@ cannot be used to learn the publishing credential. Without a flag the body is
 written against:
 
 ```json
-{"schema":"stats.v1","bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
- "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
+{"schema":"stats.v1","bitrate_kbps":1699,"throughput_kbps":1706,
+ "pkt_loss_total":12,"pkt_loss_rate":0.4,"pkt_rcv_drop_total":0,
+ "pkt_dropped_total":0,"pkt_retrans_total":11,
  "pkt_reorder_distance":2,"pkt_reorder_tolerance":2,"pkt_belated_total":1,
  "belated_avg_ms":14.2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
- "uptime_s":68,"players":1,"state":"live","publisher_connected":true,
- "health":0.99}
+ "uptime_s":68,"players":1,"player_drops":[{"id":1,"packets_dropped":0}],
+ "state":"live","publisher_connected":true,"health":0.99}
 ```
 
 An SRTLA publisher also has a `links` array, one entry per link. The libsrt

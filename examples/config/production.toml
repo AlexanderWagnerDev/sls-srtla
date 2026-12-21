@@ -14,12 +14,14 @@ latency_ms = 120
 peer_latency_ms = 200
 # SRTO_LOSSMAXTTL: reordered packets tolerated before SRT sends a NAK.
 # BELABOX calls 10..50 a reasonable start; lower values bias traffic to the
-# fastest link, higher values retransmit later.
+# fastest link, higher values retransmit later. An SRTLA publisher gets a
+# floor of 1000 packets while loss_report_max_ms is non-zero.
 loss_max_ttl = 30
 # Target wait before a gap counts as lost, in ms. At low bitrates the server
 # lowers SRTO_LOSSMAXTTL of a publisher to the packets that arrive in this
 # time, so a retransmission is not requested too late. A target from the
-# sampled packet rate, not a hard deadline. 0 keeps loss_max_ttl.
+# sampled packet rate, not a hard deadline. An SRTLA publisher gets a floor of
+# 300 ms; 0 keeps loss_max_ttl fixed and disables the floor (same for a 0 TTL).
 loss_report_max_ms = 50
 payload_size = 1316
 # Sizes the receive buffers. Set to your highest expected stream bitrate.

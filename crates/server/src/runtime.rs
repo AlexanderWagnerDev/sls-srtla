@@ -228,7 +228,7 @@ impl Server {
             );
             let listener = Ingest::bind(
                 bind,
-                &config.ingest_options(),
+                &config.srtla_ingest_options(),
                 config.ingest.backlog,
                 internal_gate,
                 config.ingest.max_latency_ms,

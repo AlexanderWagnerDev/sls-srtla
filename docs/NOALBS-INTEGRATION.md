@@ -29,7 +29,7 @@ or server process is required unless contract testing establishes a need.
 | bitrate_kbps | current media bitrate in decimal kbit/s, not lifetime throughput |
 | throughput_kbps | diagnostic average, never substitute silently for current bitrate |
 | rtt_ms | optional RTT; distinguish internal loopback from meaningful network RTT |
-| latency_ms, buffer_ms, pkt_loss_total, pkt_dropped_total | optional diagnostics, with documented units |
+| latency_ms, buffer_ms, pkt_loss_total, pkt_rcv_drop_total, pkt_dropped_total, player_drops | optional diagnostics, with documented units |
 | SRTLA link statistics | optional diagnostics; only measured values, no fabricated RTT or unique bitrate |
 
 Inspect actual live/offline responses and generated schema before finalizing

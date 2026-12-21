@@ -27,6 +27,40 @@ use std::time::{Duration, Instant};
 /// packets at low rates to give a usable rate.
 pub const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
+/// Minimum loss-report wait for a bonded SRTLA publisher.
+///
+/// Different mobile links deliver the same stream tens to hundreds of
+/// milliseconds apart. Stock libsrt reports a reordered packet lost after
+/// `SRTO_LOSSMAXTTL` packets: 30 packets is about 40 ms at 8 Mbit/s, far below
+/// the link spread. Premature NAKs then trigger retransmissions that compete
+/// with the media for the uplink. Measured with three impaired links (40, 90
+/// and 180 ms RTT, jitter 20-50 ms, 1-3 % loss) against the forked receiver's
+/// 100..500 ms hold, 50 ms collapsed at 338 continuity errors while 300 ms
+/// delivered every packet; see `docs/CONFIGURATION.md`.
+pub const SRTLA_MIN_LOSS_REPORT: Duration = Duration::from_millis(300);
+
+/// Packet ceiling that covers [`SRTLA_MIN_LOSS_REPORT`] at the default
+/// `ingest.max_bitrate_kbps` of 20 Mbit/s (about 1900 packets/s).
+pub const SRTLA_MIN_LOSS_MAX_TTL: i32 = 1000;
+
+/// Effective `(loss_max_ttl, loss_report_max)` for one publisher.
+///
+/// Plain SRT keeps the configured values. An SRTLA publisher gets a wait long
+/// enough for the bonded links' spread whenever the time target is enabled;
+/// `loss_report_max_ms = 0` or `loss_max_ttl = 0` keeps the configured values
+/// fixed.
+#[must_use]
+pub fn srtla_policy(cap: i32, budget: Duration) -> (i32, Duration) {
+    if budget.is_zero() || cap == 0 {
+        (cap, budget)
+    } else {
+        (
+            cap.max(SRTLA_MIN_LOSS_MAX_TTL),
+            budget.max(SRTLA_MIN_LOSS_REPORT),
+        )
+    }
+}
+
 /// Adapts `SRTO_LOSSMAXTTL` of one publisher socket to its packet rate.
 #[derive(Debug, Clone)]
 pub struct LossTtl {
@@ -246,5 +280,21 @@ mod tests {
         ttl.observe(0, at);
         assert!(!ttl.due(at + Duration::from_millis(999)));
         assert!(ttl.due(at + MEASURE_EVERY));
+    }
+
+    #[test]
+    fn srtla_policy_raises_short_wait_and_keeps_fixed_zero() {
+        let (cap, budget) = srtla_policy(30, Duration::from_millis(50));
+        assert_eq!(cap, SRTLA_MIN_LOSS_MAX_TTL);
+        assert_eq!(budget, SRTLA_MIN_LOSS_REPORT);
+        // Fixed TTL is the explicit opt-out and stays untouched.
+        assert_eq!(srtla_policy(30, Duration::ZERO), (30, Duration::ZERO));
+        assert_eq!(
+            srtla_policy(0, Duration::from_millis(50)),
+            (0, Duration::from_millis(50))
+        );
+        // Values above the floor are operator choices and pass through.
+        let longer = Duration::from_millis(500);
+        assert_eq!(srtla_policy(2000, longer), (2000, longer));
     }
 }

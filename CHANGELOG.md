@@ -20,6 +20,28 @@ workflow publishes exactly that section as the release notes.
   stream. The admin-only `GET /api/v1/stats` list keeps a top-level `stream_id` so
   its entries stay attributable.
 
+### Added
+
+- `stats`: `stats.v1` now exposes libsrt's cumulative too-late drops as
+  `pkt_rcv_drop_total` (`pktRcvDropTotal`) and each connected player's drop
+  counter as `player_drops` (`id`, `packets_dropped`), without exposing player
+  keys; `/api/v1/sessions` players include the matching `id`. SLS `pktRcvDrop`
+  and OpenIRL `dropped_pkts` now carry the libsrt too-late drop total instead of
+  the worker pool drop counter `pkt_dropped_total`.
+
+### Fixed
+
+- `ingest`: a bonded SRTLA publisher kept the 30-packet / 50 ms loss-report
+  wait, about 40 ms at 8 Mbit/s, far below the spread between mobile links, so
+  packets that crossed slower links were requested again too early and the
+  retransmissions competed with the media. SRTLA publishers now get a floor of
+  300 ms and 1000 packets on the internal listener and worker
+  (`loss_report_max_ms = 0` or `loss_max_ttl = 0` still keeps a fixed packet
+  count). In a 15 s three-link netem run (40/90/180 ms RTT, jitter 20-50 ms,
+  1-3 % loss, 6/5/4 Mbit/s caps, 7.4 Mbit/s video + AAC, 3000 ms sender
+  latency), MPEG-TS continuity errors fell from 338 to 0 and decoded audio from
+  11.712 s to 11.947 s, matching the OpenIRL fork receiver.
+
 ## [0.1.3] - 2026-12-21
 
 ### Fixed

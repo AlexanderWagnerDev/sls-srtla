@@ -594,6 +594,21 @@ impl Config {
         ceiling.max(self.ingest.latency_ms)
     }
 
+    /// Effective SRT options for the internal SRTLA listener.
+    ///
+    /// The listener's `SRTO_LOSSMAXTTL` is inherited by every accepted socket
+    /// before the worker's time-target adaptation runs, so it carries the same
+    /// floor a bonded publisher needs (`SRTLA_MIN_LOSS_MAX_TTL`). With
+    /// `loss_report_max_ms = 0` or `loss_max_ttl = 0` the configured fixed
+    /// packet count is kept.
+    #[must_use]
+    pub fn srtla_ingest_options(&self) -> srt::LiveOptions {
+        let mut opts = self.ingest_options();
+        let budget = Duration::from_millis(u64::from(self.ingest.loss_report_max_ms));
+        opts.loss_max_ttl = crate::loss_ttl::srtla_policy(opts.loss_max_ttl, budget).0;
+        opts
+    }
+
     /// Effective SRT options for the player listener.
     ///
     /// The same as [`Config::ingest_options`], with the send buffers sized for
@@ -742,6 +757,33 @@ mod tests {
             9000,
             "never below the minimum"
         );
+    }
+
+    #[test]
+    fn srtla_listener_gets_the_bonded_loss_ttl_floor_not_plain_srt() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.ingest_options().loss_max_ttl, 30);
+        assert_eq!(
+            cfg.srtla_ingest_options().loss_max_ttl,
+            crate::loss_ttl::SRTLA_MIN_LOSS_MAX_TTL
+        );
+        // The option is applied to a real libsrt listener before bind.
+        let listener = srt::Listener::builder().unwrap();
+        cfg.srtla_ingest_options()
+            .apply_listener(listener.socket())
+            .unwrap();
+        assert_eq!(
+            listener
+                .socket()
+                .get_int(srt::ffi::SRTO_LOSSMAXTTL)
+                .unwrap(),
+            crate::loss_ttl::SRTLA_MIN_LOSS_MAX_TTL
+        );
+        // A fixed TTL is an explicit operator choice and stays as configured.
+        cfg.ingest.loss_report_max_ms = 0;
+        cfg.ingest.loss_max_ttl = 200;
+        assert_eq!(cfg.ingest_options().loss_max_ttl, 200);
+        assert_eq!(cfg.srtla_ingest_options().loss_max_ttl, 200);
     }
 
     #[test]

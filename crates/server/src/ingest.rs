@@ -33,6 +33,9 @@ pub struct AcceptedPublisher {
     pub takeover: bool,
     pub passphrase: Option<String>,
     pub display_key: String,
+    /// True when the publisher arrived through the internal SRTLA listener;
+    /// its socket uses the bonded reorder hold floor.
+    pub via_srtla: bool,
     /// `SRTO_RCVLATENCY` negotiated on the accepted socket, in milliseconds.
     /// `None` when it could not be read; the stats then use the configured value.
     pub negotiated_latency_ms: Option<u32>,
@@ -182,6 +185,7 @@ impl PublisherGate {
                     } else {
                         publisher_key
                     },
+                    via_srtla,
                     negotiated_latency_ms: None,
                 })
             }
@@ -399,6 +403,7 @@ pub fn hand_off(
             session,
             socket,
             counters,
+            via_srtla: accepted.via_srtla,
         });
     }
 }

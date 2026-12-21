@@ -141,6 +141,6 @@ handle.
 | Webhook delivery worker | implemented and started by the runtime | delivery wiring tests exist |
 | External auth (SRV-021) | not implemented | not committed to the current roadmap; revisit only with an explicit use case |
 | `sls.conf` import (FR-13) | CLI translates supported directives to TOML | stream definitions are created separately |
-| MPL reordering patch | not needed yet | waiting on the SRTLA-021b measurement |
+| MPL reordering patch | not needed | SRTLA-021b baseline: the server-side 300 ms / 1000-packet SRTLA floor delivered clean over three impaired links; no libsrt patch |
 
 See [Implementation status](IMPLEMENTATION-STATUS.md) for the current scope and remaining work; this table is not a completeness claim.

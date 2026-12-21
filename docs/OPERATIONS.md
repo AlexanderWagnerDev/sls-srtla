@@ -78,10 +78,13 @@ Two settings matter:
 The server sets `SRTO_LOSSMAXTTL` on its side too (`ingest.loss_max_ttl`), but the
 sender's own setting is what governs its NAK behaviour. Because that value counts
 packets, the server also aims for a wait in time (`ingest.loss_report_max_ms`,
-50 ms): when a publisher's packet rate falls, its socket's `SRTO_LOSSMAXTTL` is
-lowered to the packets that arrive in that time. This is a target derived from
-the sampled rate, not a hard deadline. `pkt_reorder_tolerance` and
-`pkt_belated_total` in `stats.v1` help to judge whether the wait fits the links.
+50 ms default): when a publisher's packet rate falls, its socket's
+`SRTO_LOSSMAXTTL` is lowered to the packets that arrive in that time. An SRTLA
+publisher gets a floor of 300 ms and 1000 packets regardless of the configured
+50 ms / 30 packets, because the spread between bonded links exceeds the plain
+SRT wait at normal bitrates. This is a target derived from the sampled rate, not
+a hard deadline. `pkt_reorder_tolerance` and `pkt_belated_total` in `stats.v1`
+help to judge whether the wait fits the links.
 
 ### Kernel buffers
 

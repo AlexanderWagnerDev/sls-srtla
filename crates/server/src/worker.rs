@@ -37,6 +37,8 @@ pub enum Command {
         session: Arc<PublisherSession>,
         socket: Socket,
         counters: Arc<StreamCounters>,
+        /// Arrived through the internal SRTLA listener.
+        via_srtla: bool,
     },
     /// Take a newly accepted player socket.
     AddPlayer {
@@ -246,7 +248,8 @@ impl Worker {
                     session,
                     socket,
                     counters,
-                }) => self.add_publisher(entry, session, socket, counters),
+                    via_srtla,
+                }) => self.add_publisher(entry, session, socket, counters, via_srtla),
                 Ok(Command::AddPlayer {
                     entry,
                     session,
@@ -283,6 +286,7 @@ impl Worker {
         session: Arc<PublisherSession>,
         socket: Socket,
         counters: Arc<StreamCounters>,
+        via_srtla: bool,
     ) {
         // The socket may already be closed: a publisher that disconnects between
         // `srt_accept` and this call must not leave the registry believing the
@@ -312,6 +316,11 @@ impl Worker {
             let _ = self.epoll.remove(&old.socket);
             self.publisher_by_fd.remove(&old.socket.as_raw());
         }
+        let (loss_max_ttl, loss_report_max) = if via_srtla {
+            crate::loss_ttl::srtla_policy(self.cfg.loss_max_ttl, self.cfg.loss_report_max)
+        } else {
+            (self.cfg.loss_max_ttl, self.cfg.loss_report_max)
+        };
         self.publishers.insert(
             entry.stream_id,
             PublisherConn {
@@ -320,7 +329,7 @@ impl Worker {
                 entry,
                 counters,
                 meter: BitrateMeter::new(self.cfg.max_bitrate_kbps, self.cfg.bitrate_window, now),
-                loss_ttl: LossTtl::new(self.cfg.loss_max_ttl, self.cfg.loss_report_max),
+                loss_ttl: LossTtl::new(loss_max_ttl, loss_report_max),
             },
         );
         // The wake pipe may still hold the byte written by the accepting thread.
@@ -853,6 +862,7 @@ mod tests {
             session,
             socket: _accepted,
             counters,
+            via_srtla: false,
         });
         std::thread::sleep(Duration::from_millis(100));
         handle.send(Command::DropPublisher { stream_id: 1 });
@@ -876,6 +886,7 @@ mod tests {
             test_session(1),
             first,
             Arc::new(StreamCounters::default()),
+            false,
         );
         let (second, _caller_two) = connected_sockets();
         worker.add_publisher(
@@ -883,12 +894,44 @@ mod tests {
             test_session(1),
             second,
             Arc::new(StreamCounters::default()),
+            false,
         );
         assert_eq!(worker.publishers.len(), 1);
         assert_eq!(
             worker.publisher_by_fd.len(),
             1,
             "the replaced socket's fd must not stay in the reverse map"
+        );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn an_srtla_publisher_gets_the_bonded_loss_ttl_floor_not_plain_srt() {
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let (_tx, rx) = crossbeam_channel::bounded(4);
+        let mut worker = Worker::new(worker_config(5), Arc::clone(&registry), rx).unwrap();
+        let (socket, _caller) = connected_sockets();
+        worker.add_publisher(
+            Arc::clone(&entry),
+            test_session(1),
+            socket,
+            Arc::new(StreamCounters::default()),
+            true,
+        );
+        assert_eq!(
+            worker
+                .publishers
+                .get(&1)
+                .expect("publisher registered")
+                .loss_ttl
+                .current(),
+            crate::loss_ttl::SRTLA_MIN_LOSS_MAX_TTL,
+            "an SRTLA publisher must not start at the plain SRT 30-packet cap"
         );
         worker.shutdown();
     }

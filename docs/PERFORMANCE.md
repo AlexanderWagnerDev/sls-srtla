@@ -109,7 +109,9 @@ worker.
 - Throughput on dedicated hardware with `tc netem` for loss, jitter and delay.
 - 50 publishers + 100 players (the phase 5 criterion).
 - The 24/72/168 h soak and long-term RSS drift (the status file records a separate 10-minute run).
-- The SRTLA reordering measurement (`SRTLA-021b`), which decides the patch question.
+- Reordering over physical mobile uplinks beyond the controlled loopback netem
+  baseline (three impaired links; recorded in
+  [`IMPLEMENTATION-STATUS.md`](IMPLEMENTATION-STATUS.md)).
 - The loopback CPU share at 500 SRTLA groups (`B-06`).
 
 These are measurements that need hardware or a long run, not code. They are tracked

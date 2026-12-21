@@ -598,7 +598,7 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     let entry = shared.registry.get(stream.id);
     let counters = shared.counters.get(stream.id);
-    let (state, players, uptime, publisher_connected, rates, rtt, srt) = match &entry {
+    let (state, player_drops, uptime, publisher_connected, rates, rtt, srt) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
             let state = e.state();
@@ -622,9 +622,19 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             let rtt = publisher.as_ref().and_then(|p| p.rtt_ms());
             // libsrt's receive counters, sampled at the same moment.
             let srt = publisher.as_ref().and_then(|p| p.srt.read(now));
-            (state, e.player_count(), uptime, connected, rates, rtt, srt)
+            let mut player_drops: Vec<stats::PlayerDrops> = e
+                .players
+                .read()
+                .iter()
+                .map(|(id, p)| stats::PlayerDrops {
+                    id: *id,
+                    packets_dropped: p.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
+                })
+                .collect();
+            player_drops.sort_by_key(|p| p.id);
+            (state, player_drops, uptime, connected, rates, rtt, srt)
         }
-        None => (StreamState::Gone, 0, 0, false, None, None, None),
+        None => (StreamState::Gone, Vec::new(), 0, false, None, None, None),
     };
     // A sample belongs to the connected publisher only.
     let srt = srt.filter(|_| publisher_connected);
@@ -652,6 +662,7 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         throughput_kbps: throughput,
         pkt_loss_total: srt.map_or(0, |s| s.sample.loss_total),
         pkt_loss_rate: srt.and_then(|s| s.loss_rate_pct()),
+        pkt_rcv_drop_total: srt.map_or(0, |s| s.sample.drop_total),
         pkt_dropped_total: dropped,
         pkt_retrans_total: srt.map_or(0, |s| s.sample.retrans_total),
         pkt_reorder_distance: srt.map_or(0, |s| s.sample.reorder_distance),
@@ -662,7 +673,8 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         latency_ms: negotiated_latency.unwrap_or(shared.config.ingest.latency_ms),
         buffer_ms: srt.and_then(|s| s.buffer_ms()),
         uptime_s: uptime,
-        players: players as u32,
+        players: player_drops.len() as u32,
+        player_drops,
         state: state.as_str().to_string(),
         publisher_connected,
         links,
@@ -1453,6 +1465,7 @@ struct SessionView {
 
 #[derive(Debug, Serialize)]
 struct PlayerView {
+    id: u64,
     stream_id: i64,
     player_key: String,
     peer_ip: String,
@@ -1488,11 +1501,12 @@ fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
         worker: p.worker,
         bytes_received: p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
     });
-    let players = e
+    let mut players: Vec<PlayerView> = e
         .players
         .read()
-        .values()
-        .map(|p| PlayerView {
+        .iter()
+        .map(|(id, p)| PlayerView {
+            id: *id,
             stream_id: p.stream_id,
             player_key: p.player_key.clone(),
             peer_ip: p.peer_ip.to_string(),
@@ -1502,6 +1516,7 @@ fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
             packets_dropped: p.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
         })
         .collect();
+    players.sort_by_key(|p| p.id);
     SessionView {
         stream_id: e.stream_id,
         publisher_key: e.publisher_key.clone(),
@@ -3310,5 +3325,72 @@ mod tests {
             body,
             r#"{"status":"ok","message":"Publisher is currently not streaming"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn stats_v1_lists_player_drops_by_session_id_without_player_keys() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_drops","stats_key":"sts_drops123","player_keys":["play_d1","play_d2"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_drops");
+        let first = shared
+            .registry
+            .add_player(&entry, "play_d1", "127.0.0.1".parse().unwrap(), 120, 0, 10)
+            .unwrap();
+        let second = shared
+            .registry
+            .add_player(&entry, "play_d2", "127.0.0.1".parse().unwrap(), 120, 0, 10)
+            .unwrap();
+        first
+            .packets_dropped
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        second
+            .packets_dropped
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=sts_drops123")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stats: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stats["players"], 2, "{body}");
+        assert_eq!(
+            stats["player_drops"],
+            serde_json::json!([
+                {"id": 1, "packets_dropped": 7},
+                {"id": 2, "packets_dropped": 0}
+            ]),
+            "{body}"
+        );
+        assert!(!body.contains("play_d1"), "{body}");
+        assert!(!body.contains("play_d2"), "{body}");
+
+        let (status, sessions) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/sessions")
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sessions}");
+        let sessions: serde_json::Value = serde_json::from_str(&sessions).unwrap();
+        assert_eq!(sessions[0]["players"][0]["id"], 1, "{sessions}");
+        assert_eq!(sessions[0]["players"][1]["id"], 2, "{sessions}");
+        assert_eq!(sessions[0]["players"][0]["packets_dropped"], 7);
     }
 }

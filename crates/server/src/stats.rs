@@ -32,6 +32,9 @@ pub struct StreamStats {
     pub pkt_loss_total: u64,
     /// Loss rate over the last five seconds, in percent.
     pub pkt_loss_rate: Option<f64>,
+    /// Packets libsrt discarded as too late since the publisher connected
+    /// (`pktRcvDropTotal`).
+    pub pkt_rcv_drop_total: u64,
     pub pkt_dropped_total: u64,
     pub pkt_retrans_total: u64,
     pub pkt_reorder_distance: u64,
@@ -46,6 +49,8 @@ pub struct StreamStats {
     pub buffer_ms: Option<u32>,
     pub uptime_s: u64,
     pub players: u32,
+    /// Packets dropped for each connected player because it was behind.
+    pub player_drops: Vec<PlayerDrops>,
     pub state: String,
     /// Whether the publisher is currently connected.
     pub publisher_connected: bool,
@@ -54,6 +59,15 @@ pub struct StreamStats {
     pub links: Option<Vec<LinkStats>>,
     /// A derived health value in 0.0..=1.0; `null` when it cannot be computed.
     pub health: Option<f64>,
+}
+
+/// One connected player's drop counter, without its connection key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlayerDrops {
+    /// Runtime player session id, the same `id` as in `/api/v1/sessions`.
+    pub id: u64,
+    /// Packets not sent because this player was behind, since it connected.
+    pub packets_dropped: u64,
 }
 
 /// One SRTLA link.
@@ -121,7 +135,7 @@ pub fn to_sls(stats: &StreamStats) -> SlsStats {
     publisher.insert("pktRcvLoss".into(), serde_json::json!(stats.pkt_loss_total));
     publisher.insert(
         "pktRcvDrop".into(),
-        serde_json::json!(stats.pkt_dropped_total),
+        serde_json::json!(stats.pkt_rcv_drop_total),
     );
     publisher.insert("bytesRcvLoss".into(), serde_json::json!(0u64));
     publisher.insert("bytesRcvDrop".into(), serde_json::json!(0u64));
@@ -237,7 +251,7 @@ pub fn to_openirl(stats: &StreamStats) -> OpenIrlStats {
         status: "ok".into(),
         message: None,
         publisher: Some(OpenIrlPublisher {
-            dropped_pkts: stats.pkt_dropped_total,
+            dropped_pkts: stats.pkt_rcv_drop_total,
             rtt: stats.rtt_ms,
             buffer: stats.buffer_ms.unwrap_or(0),
             bitrate: stats.bitrate_kbps.unwrap_or(0),
@@ -487,6 +501,9 @@ pub struct SrtSample {
     /// Packets libsrt detected as missing since the publisher connected
     /// (`pktRcvLossTotal`); retransmission may have recovered them.
     pub loss_total: u64,
+    /// Packets libsrt discarded as too late since the publisher connected
+    /// (`pktRcvDropTotal`).
+    pub drop_total: u64,
     /// Retransmitted packets received since the publisher connected
     /// (`pktRcvRetrans`).
     pub retrans_total: u64,
@@ -532,6 +549,7 @@ impl SrtSample {
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
         Self {
             loss_total: now.loss,
+            drop_total: now.drop,
             retrans_total: n(stats.pkt_rcv_retrans),
             reorder_distance: n(stats.pkt_reorder_distance),
             reorder_tolerance: n(stats.pkt_reorder_tolerance),
@@ -748,7 +766,8 @@ mod tests {
             throughput_kbps: Some(1800),
             pkt_loss_total: 2,
             pkt_loss_rate: Some(0.1),
-            pkt_dropped_total: 0,
+            pkt_rcv_drop_total: 5,
+            pkt_dropped_total: 3,
             pkt_retrans_total: 4,
             pkt_reorder_distance: 0,
             pkt_reorder_tolerance: 0,
@@ -759,6 +778,10 @@ mod tests {
             buffer_ms: Some(120),
             uptime_s: 68,
             players: 1,
+            player_drops: vec![PlayerDrops {
+                id: 1,
+                packets_dropped: 2,
+            }],
             state: "live".into(),
             publisher_connected: true,
             links: None,
@@ -769,6 +792,10 @@ mod tests {
         let p = &v["publishers"]["live"];
         assert_eq!(p["bitrate"], 1700);
         assert_eq!(p["pktRcvLoss"], 2);
+        assert_eq!(
+            p["pktRcvDrop"], 5,
+            "SLS pktRcvDrop is libsrt's too-late drop total, not worker pool drops"
+        );
         assert_eq!(p["msRcvBuf"], 120);
         assert_eq!(p["rtt"], 41.2);
         // camelCase is what the NOALBS adapter deserialises.
@@ -783,7 +810,8 @@ mod tests {
             throughput_kbps: Some(1800),
             pkt_loss_total: 2,
             pkt_loss_rate: Some(0.1),
-            pkt_dropped_total: 3,
+            pkt_rcv_drop_total: 3,
+            pkt_dropped_total: 9,
             pkt_retrans_total: 4,
             pkt_reorder_distance: 0,
             pkt_reorder_tolerance: 0,
@@ -794,6 +822,7 @@ mod tests {
             buffer_ms: Some(120),
             uptime_s: 68,
             players: 1,
+            player_drops: vec![],
             state: "live".into(),
             publisher_connected: true,
             links: Some(vec![LinkStats {
@@ -819,7 +848,10 @@ mod tests {
         assert_eq!(v["status"], "ok");
         let p = &v["publisher"];
         assert_eq!(p["bitrate"], 1700);
-        assert_eq!(p["dropped_pkts"], 3);
+        assert_eq!(
+            p["dropped_pkts"], 3,
+            "OpenIRL dropped_pkts is libsrt's too-late drop total, not worker pool drops"
+        );
         assert_eq!(p["buffer"], 120);
         assert_eq!(p["latency"], 2000);
         assert_eq!(p["peers"][0]["connection_id"], "0a1b2c3d");
@@ -841,6 +873,7 @@ mod tests {
             throughput_kbps: None,
             pkt_loss_total: 0,
             pkt_loss_rate: None,
+            pkt_rcv_drop_total: 0,
             pkt_dropped_total: 0,
             pkt_retrans_total: 0,
             pkt_reorder_distance: 0,
@@ -852,6 +885,7 @@ mod tests {
             buffer_ms: None,
             uptime_s: 0,
             players: 0,
+            player_drops: vec![],
             state: "gone".into(),
             publisher_connected: false,
             links: None,
@@ -871,6 +905,7 @@ mod tests {
             throughput_kbps: None,
             pkt_loss_total: 0,
             pkt_loss_rate: None,
+            pkt_rcv_drop_total: 0,
             pkt_dropped_total: 0,
             pkt_retrans_total: 0,
             pkt_reorder_distance: 0,
@@ -882,6 +917,7 @@ mod tests {
             buffer_ms: None,
             uptime_s: 0,
             players: 0,
+            player_drops: vec![],
             state: "live".into(),
             publisher_connected: true,
             links: None,
@@ -958,6 +994,7 @@ mod tests {
         let second = rx.record(&srt_stats(1990, 10, 0), w, t0);
         assert_eq!(second.loss_rate_pct, Some(0.0));
         assert_eq!(second.loss_total, 10);
+        assert_eq!(second.drop_total, 0);
         assert_eq!(second.retrans_total, 7);
         assert_eq!(second.reorder_distance, 3);
         assert_eq!(second.reorder_tolerance, 12);
@@ -1008,6 +1045,7 @@ mod tests {
         let s = SrtSample::from_window(&srt_stats(1990, 10, 5), Some(prev));
         assert!((s.loss_rate_pct.unwrap() - 1.0).abs() < 1e-9);
         assert!((s.drop_rate_pct.unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(s.drop_total, 5, "the cumulative too-late drop count");
         assert!(s.health().unwrap() < 1.0);
     }
 
