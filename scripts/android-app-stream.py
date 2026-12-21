@@ -8,6 +8,8 @@ fills server, port and stream id, then goes live.
 Every step is dumped, so a failing run shows exactly which screen it could not
 handle.
 
+IRLwhatever v2 imports connection details using its preset link.
+
 IRL4YOU Cam is not driven through its forms: it imports a connection from its
 own share link (irl4youcam://c/...), the same link its "Copy link" button
 produces, so the script builds that link, opens it, confirms the import and
@@ -671,6 +673,151 @@ def irl4you():
     print("irl4you: stream started, the server decides whether it arrived", flush=True)
 
 
+# IRLwhatever v2 (alpha.31) replaced its relay setup wizard. The official
+# preset builder at https://irlwhatever.com/deeplink/index.html generates
+# irlwhatever://import/ + unpadded base64url JSON for v2 connections.
+IRLWHATEVER_V2_PACKAGE = "com.irlwhatever.v2"
+IRLWHATEVER_RELAY = r"(?i)^use a relay or obs(?:\.|$)"
+IRLWHATEVER_NO_CONNECTION = r"(?i)^connection:\s*none\b"
+
+
+def irlwhatever_link(transport, host, port, key, latency_ms=None):
+    """Build the connection-only preset accepted by IRLwhatever v2."""
+    preset = {
+        "destination": f"{transport}://{host}:{port}?streamid={key}",
+        "connectionName": "sls-srtla",
+    }
+    if latency_ms:
+        preset["srtLatency"] = int(latency_ms)
+    packed = json.dumps(preset, separators=(",", ":")).encode()
+    return "irlwhatever://import/" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
+
+
+def irlwhatever_action(nodes, pattern):
+    """Prefer a clickable action over a title with the same wording.
+
+    Compose sometimes exposes the label separately from its clickable parent,
+    so a non-clickable label is still a valid tap point as a fallback.
+    """
+    rx = re.compile(pattern)
+    matching = [
+        n for n in nodes
+        if any(rx.search(n[key].strip()) for key in ("text", "desc"))
+    ]
+    return next((n for n in matching if n["clickable"]), matching[0] if matching else None)
+
+
+def irlwhatever_v2_setup(nodes, link):
+    """Follow the v2 setup/connection screens until a destination is ready.
+
+    Prefer the relay card over introductory help (which mentions "ADD ONE"
+    but returns to the preview). On the Paste screen supply the preset link,
+    not the old separate host/port/key fields. Do not start an unconfigured
+    stream or skip the setup wizard while adding its destination.
+    """
+    pasted = False
+    imported = False
+    for _ in range(16):
+        empty_connection = irlwhatever_action(nodes, IRLWHATEVER_NO_CONNECTION)
+        live = irlwhatever_action(nodes, r"(?i)^go live(?:$|,)")
+        if (live is not None and empty_connection is None
+                and "not set up" not in (live["text"] + live["desc"]).lower()):
+            return live, nodes
+
+        # Observed in all four alpha.31 SRTLA jobs of run 50878224859:
+        # the intent opens a review screen, not an already-saved connection.
+        # The single sls-srtla connection is preselected and marked USE NOW.
+        # The dialog explicitly says nothing changes until ADD is tapped.
+        if irlwhatever_action(nodes, r"(?i)^found 1 connection from irlwhatever$"):
+            preset = irlwhatever_action(nodes, r"(?i)^sls-srtla(?:,|$)")
+            add = irlwhatever_action(nodes, r"(?i)^add 1$")
+            if preset is None or add is None:
+                raise SystemExit("irlwhatever v2: imported preset is not selected for Add 1")
+            before = screen_signature(nodes)
+            print("irlwhatever v2: confirming selected preset with Add 1", flush=True)
+            tap(add)
+            nodes = wait_for_change(before, "irlwhatever v2: after adding preset")
+            if screen_signature(nodes) == before:
+                raise SystemExit("irlwhatever v2: Add 1 did not advance")
+            imported = True
+            continue
+
+        field = next((n for n in nodes if is_field(n)), None)
+        if field is not None and not pasted:
+            # The v2 import/paste editor takes one link. Do not type a preset
+            # over unrelated fields on a multi-field connection form.
+            if (sum(is_field(n) for n in nodes) == 1
+                    and irlwhatever_action(nodes, r"(?i)paste|import|(?:\b)link(?:\b)|(?:\b)url(?:\b)") is not None):
+                print("irlwhatever v2: entering connection preset", flush=True)
+                fill(field, link, clear=True)
+                pasted = True
+                nodes = dump("irlwhatever v2: entered preset")
+                continue
+
+        target = (
+            irlwhatever_action(nodes, IRLWHATEVER_RELAY)
+            or irlwhatever_action(nodes, r"(?i)^paste(?: (?:a |the )?(?:link|url|preset|connection))?$")
+            or irlwhatever_action(nodes, r"(?i)^(new connection|add connection|connections)$")
+        )
+        if target is None and empty_connection is not None:
+            target = empty_connection
+        if target is None:
+            # Import confirmation and the subsequent setup steps. Only exact
+            # action labels, never explanatory sentences containing them.
+            target = irlwhatever_action(nodes, r"(?i)^(import(?: connection| preset)?|save(?: connection)?|"
+                                      r"add(?: connection)?|use (?:this )?connection|"
+                                      r"confirm|done|finish(?: setup)?|continue|next|ok)$")
+            # An empty link field must not be submitted.
+            if field is not None and not pasted:
+                target = None
+        if target is None and field is None:
+            # The connection list may need the imported preset selected.
+            target = irlwhatever_action(nodes, r"(?i)^sls-srtla$")
+            if target is None and (pasted or imported):
+                target = skip_setup(nodes)
+            if target is None and imported:
+                # A saved connection may leave the connection list open.
+                target = irlwhatever_action(nodes, r"(?i)^(back|navigate up|close)$")
+        if target is None:
+            raise SystemExit("irlwhatever v2: no relay/import action on the current screen")
+        before = screen_signature(nodes)
+        print(f"irlwhatever v2: tapping {target['text'] or target['desc']!r}", flush=True)
+        tap(target)
+        nodes = wait_for_change(before, "irlwhatever v2: connection setup")
+        if screen_signature(nodes) == before:
+            raise SystemExit("irlwhatever v2: connection setup did not advance")
+    raise SystemExit("irlwhatever v2: connection setup never reached Go live")
+
+
+def irlwhatever_v2():
+    """Import a preset and start the real app (the server still asserts media)."""
+    link = irlwhatever_link(TRANSPORT, HOST, PORT, KEY, os.environ.get("PROFILE_LATENCY_MS"))
+    # The app may accept the link as a VIEW intent. When the alpha does not
+    # export an intent handler, the documented Paste path still works.
+    print(f"irlwhatever v2: importing {TRANSPORT}://{HOST}:{PORT}", flush=True)
+    adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+        "-d", link, PACKAGE)
+    time.sleep(2)
+    nodes = dump("irlwhatever v2: after opening preset link")
+    live, nodes = irlwhatever_v2_setup(nodes, link)
+    print("irlwhatever v2: going live", flush=True)
+    tap(live)
+    time.sleep(3)
+    nodes = allow_permissions(dump("irlwhatever v2: after Go live"), "irlwhatever v2")
+    for _ in range(2):
+        confirm = irlwhatever_action(nodes, r"(?i)^(start streaming|start stream|go live)$")
+        # A main-screen Go live button may still be visible while the encoder
+        # starts. Do not toggle it twice. Only confirm off the preview.
+        if (confirm is None or irlwhatever_action(nodes, r"(?i)^connection:") is not None
+                and (confirm["text"] or confirm["desc"]).strip().lower() == "go live"):
+            break
+        tap(confirm)
+        time.sleep(3)
+        nodes = allow_permissions(dump("irlwhatever v2: after confirming"), "irlwhatever v2")
+    if not in_app(nodes):
+        raise SystemExit("irlwhatever v2: app left the foreground after Go live")
+
+
 START_DESC = "Start / Stop"
 FLIP_DESC = "Switch camera (front/rear)"
 
@@ -681,10 +828,11 @@ class _FakeUi:
     def __init__(self, screens):
         self.screens = list(screens)
         self.taps = []
+        self.fills = []
         self.now = 0.0
 
-    def node(self, text="", desc="", clickable=True):
-        return {"class": "android.widget.Button", "package": PACKAGE, "id": "",
+    def node(self, text="", desc="", clickable=True, clazz="android.widget.Button"):
+        return {"class": clazz, "package": PACKAGE, "id": "",
                 "text": text, "desc": desc, "clickable": clickable,
                 "focusable": False, "center": (1, 1), "box": (0, 0, 2, 2),
                 "checkable": False, "checked": False}
@@ -697,6 +845,9 @@ class _FakeUi:
         # The next dump shows what the tap led to.
         self.taps.append(node["text"] or node["desc"])
 
+    def fill(self, node, value, clear=False):
+        self.fills.append((value, clear))
+
     def sleep(self, seconds):
         self.now += seconds
 
@@ -708,13 +859,13 @@ def _with_fake_ui(screens, run):
     """Run `run(ui)` with dump, tap and the clock replaced by a _FakeUi."""
     ui = _FakeUi([])
     ui.screens = [[ui.node(**n) for n in screen] for screen in screens]
-    saved = (globals()["dump"], globals()["tap"], time.sleep, time.monotonic)
-    globals()["dump"], globals()["tap"] = ui.dump, ui.tap
+    saved = (globals()["dump"], globals()["tap"], globals()["fill"], time.sleep, time.monotonic)
+    globals()["dump"], globals()["tap"], globals()["fill"] = ui.dump, ui.tap, ui.fill
     time.sleep, time.monotonic = ui.sleep, ui.monotonic
     try:
         return run(ui), ui
     finally:
-        globals()["dump"], globals()["tap"], time.sleep, time.monotonic = saved
+        globals()["dump"], globals()["tap"], globals()["fill"], time.sleep, time.monotonic = saved
 
 
 def test_wait_for_finds_a_dialog_that_appears_late():
@@ -905,7 +1056,126 @@ def test_irlwhatever_wizard_reports_a_stuck_screen():
         raise AssertionError("a stuck relay wizard was accepted")
 
 
+def test_irlwhatever_v2_uses_relay_not_the_add_one_help_text():
+    preview = [{"desc": "Connection: none. Add one"}, {"desc": "Go live, not set up yet"}]
+    wizard = [
+        {"text": "SKIP SETUP"},
+        {"text": "Tap ADD ONE in preview to return.", "clickable": False},
+        {"desc": "Use a relay or obs. Paste a link"},
+    ]
+    ready = [{"desc": "Connection: sls-srtla"}, {"desc": "Go live"}]
+    editor = [{"clazz": "android.widget.EditText"}, {"text": "Import"}]
+    link = irlwhatever_link("srtla", "10.0.2.2", "5000", "live_test", "200")
+    result, ui = _with_fake_ui(
+        [preview, wizard, [{"text": "Paste"}], editor, editor, ready],
+        lambda ui: irlwhatever_v2_setup(dump("first"), link),
+    )
+    assert result[0]["desc"] == "Go live", result
+    assert ui.taps == ["Connection: none. Add one", "Use a relay or obs. Paste a link",
+                       "Paste", "Import"], ui.taps
+    assert ui.fills == [(link, True)], ui.fills
+
+
+def test_irlwhatever_action_prefers_clickable_button_over_heading():
+    action, _ = _with_fake_ui(
+        [[{"text": "Import connection", "clickable": False},
+          {"text": "Import connection"}]],
+        lambda ui: irlwhatever_action(dump("first"), r"(?i)^import connection$"),
+    )
+    assert action["clickable"], action
+
+
+def test_irlwhatever_v2_confirms_a_direct_import():
+    ready = [{"desc": "Connection: sls-srtla"}, {"desc": "Go live"}]
+    result, ui = _with_fake_ui(
+        [[{"text": "Import connection"}], ready],
+        lambda ui: irlwhatever_v2_setup(dump("first"), "unused"),
+    )
+    assert result[0]["desc"] == "Go live", result
+    assert ui.taps == ["Import connection"] and not ui.fills, ui.taps
+
+
+def test_irlwhatever_v2_never_taps_unconfigured_go_live():
+    try:
+        _with_fake_ui(
+            [[{"desc": "Go live, not set up yet"}]],
+            lambda ui: irlwhatever_v2_setup(dump("first"), "unused"),
+        )
+    except SystemExit as exc:
+        assert "no relay/import action" in str(exc), exc
+    else:
+        raise AssertionError("unconfigured go-live was accepted")
+
+
+def test_irlwhatever_v2_stops_when_setup_does_not_advance():
+    try:
+        _with_fake_ui(
+            [[{"desc": "Use a relay or obs. Paste a link"}]],
+            lambda ui: irlwhatever_v2_setup(dump("first"), "unused"),
+        )
+    except SystemExit as exc:
+        assert "did not advance" in str(exc), exc
+    else:
+        raise AssertionError("unchanged setup screen was accepted")
+
+
+def test_irlwhatever_link_preserves_transport_key_and_profile_latency():
+    for transport in ("srt", "srtla"):
+        link = irlwhatever_link(transport, "10.0.2.2", "5000", "live_test", "200")
+        assert re.fullmatch(r"irlwhatever://import/[A-Za-z0-9_-]+", link), link
+        encoded = link.rsplit("/", 1)[1]
+        preset = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        assert preset == {
+            "destination": f"{transport}://10.0.2.2:5000?streamid=live_test",
+            "connectionName": "sls-srtla",
+            "srtLatency": 200,
+        }, preset
+
+
+
+def test_irlwhatever_v2_confirms_real_alpha31_import_with_add_1():
+    # Match the accessibility labels of the real CI import review screen.
+    review = [
+        {"text": "FOUND 1 CONNECTION FROM IRLWHATEVER", "clickable": False},
+        {"text": "Pick the ones to add. Nothing changes until you tap ADD.", "clickable": False},
+        {"desc": "sls-srtla, SRTLA · BONDED", "clickable": False},
+        {"desc": "Use this one now", "clickable": False},
+        {"text": "USE NOW", "clickable": False},
+        {"text": "CANCEL", "clickable": False},
+        {"text": "ADD 1", "clickable": False},
+    ]
+    ready = [{"desc": "Connection: sls-srtla"}, {"desc": "Go live"}]
+    result, ui = _with_fake_ui(
+        [review, ready],
+        lambda ui: irlwhatever_v2_setup(dump("import review"), "unused"),
+    )
+    assert result[0]["desc"] == "Go live", result
+    assert ui.taps == ["ADD 1"] and not ui.fills, ui.taps
+
+
+def test_irlwhatever_v2_refuses_import_review_without_selected_preset():
+    try:
+        _with_fake_ui(
+            [[{"text": "FOUND 1 CONNECTION FROM IRLWHATEVER"},
+              {"desc": "different connection, SRTLA · BONDED"},
+              {"text": "ADD 1"}]],
+            lambda ui: irlwhatever_v2_setup(dump("import review"), "unused"),
+        )
+    except SystemExit as exc:
+        assert "imported preset is not selected" in str(exc), exc
+    else:
+        raise AssertionError("an unrelated imported preset was accepted")
+
+
 def self_test():
+    test_irlwhatever_v2_uses_relay_not_the_add_one_help_text()
+    test_irlwhatever_v2_confirms_a_direct_import()
+    test_irlwhatever_action_prefers_clickable_button_over_heading()
+    test_irlwhatever_v2_never_taps_unconfigured_go_live()
+    test_irlwhatever_v2_stops_when_setup_does_not_advance()
+    test_irlwhatever_link_preserves_transport_key_and_profile_latency()
+    test_irlwhatever_v2_confirms_real_alpha31_import_with_add_1()
+    test_irlwhatever_v2_refuses_import_review_without_selected_preset()
     test_irlwhatever_wizard_uses_relay_not_camera_help()
     test_irlwhatever_wizard_does_not_tap_camera_help()
     test_irlwhatever_direct_link_form_is_distinct_from_manual_fields()
@@ -1041,6 +1311,10 @@ def main():
         tap(step)
         time.sleep(1)
         nodes = dump("after onboarding")
+
+    if PACKAGE.startswith(IRLWHATEVER_V2_PACKAGE):
+        irlwhatever_v2()
+        return
 
     if PACKAGE.startswith(IRLWHATEVER_PACKAGE):
         nodes = irlwhatever_open_form(nodes)

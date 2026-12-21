@@ -258,41 +258,50 @@ fn forward(
     injected
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Measurements {
     samples: usize,
+    buffer_samples: usize,
     peak_packets: i64,
     peak_bytes: i64,
     peak_ms: i64,
-    min_available_bytes: i64,
+    min_available_bytes: Option<i64>,
     reorder_distance: i64,
     reorder_tolerance: i64,
     last: Stats,
 }
 
-impl Default for Measurements {
-    fn default() -> Self {
-        Self {
-            samples: 0,
-            peak_packets: 0,
-            peak_bytes: 0,
-            peak_ms: 0,
-            min_available_bytes: i64::MAX,
-            reorder_distance: 0,
-            reorder_tolerance: 0,
-            last: Stats::default(),
-        }
-    }
-}
-
 impl Measurements {
     fn sample(&mut self, socket: &Socket) {
-        let stats = socket.stats().unwrap();
+        self.record(socket.stats().unwrap());
+    }
+
+    fn record(&mut self, stats: Stats) {
         self.samples += 1;
-        self.peak_packets = self.peak_packets.max(stats.pkt_rcv_buf);
-        self.peak_bytes = self.peak_bytes.max(stats.byte_rcv_buf);
-        self.peak_ms = self.peak_ms.max(stats.ms_rcv_buf);
-        self.min_available_bytes = self.min_available_bytes.min(stats.udp_rcv_buffer_avail);
+        // libsrt's CUDT::bstats (srtcore/core.cpp) uses tryEnterCS on
+        // m_ConnectionLock. If it cannot acquire the lock it zeroes ALL
+        // send/receive buffer gauges, even while the socket is healthy.
+        // A genuine full receive buffer (zero free bytes with other buffer
+        // gauges populated) must still contribute a zero minimum.
+        let unavailable = stats.udp_rcv_buffer_avail == 0
+            && stats.pkt_rcv_buf == 0
+            && stats.byte_rcv_buf == 0
+            && stats.ms_rcv_buf == 0
+            && stats.udp_snd_buffer_avail == 0
+            && stats.pkt_snd_buf == 0
+            && stats.byte_snd_buf == 0
+            && stats.ms_snd_buf == 0;
+        if !unavailable {
+            self.buffer_samples += 1;
+            self.peak_packets = self.peak_packets.max(stats.pkt_rcv_buf);
+            self.peak_bytes = self.peak_bytes.max(stats.byte_rcv_buf);
+            self.peak_ms = self.peak_ms.max(stats.ms_rcv_buf);
+            let available = stats.udp_rcv_buffer_avail;
+            self.min_available_bytes = Some(
+                self.min_available_bytes
+                    .map_or(available, |minimum| minimum.min(available)),
+            );
+        }
         self.reorder_distance = self.reorder_distance.max(stats.pkt_reorder_distance);
         self.reorder_tolerance = self.reorder_tolerance.max(stats.pkt_reorder_tolerance);
         self.last = stats;
@@ -400,6 +409,8 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
             "relay_swaps": injected.swaps,
             "relay_discarded": injected.discarded,
             "sample_count": metrics.samples,
+            "buffer_sample_count": metrics.buffer_samples,
+            "unavailable_buffer_sample_count": metrics.samples - metrics.buffer_samples,
             "peak_receive_buffer_packets": metrics.peak_packets,
             "peak_receive_buffer_bytes": metrics.peak_bytes,
             "peak_receive_buffer_ms": metrics.peak_ms,
@@ -426,7 +437,10 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
         "{metrics:?}"
     );
     assert!(metrics.peak_ms > 0, "{metrics:?}");
-    assert!(metrics.min_available_bytes > 0, "{metrics:?}");
+    assert!(
+        metrics.min_available_bytes.is_some_and(|bytes| bytes > 0),
+        "{metrics:?}"
+    );
     assert_eq!(
         overflows, 0,
         "libsrt rejected data outside its receive buffer"
@@ -456,6 +470,56 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
             assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
         }
     }
+}
+
+#[test]
+fn receive_buffer_regression_unavailable_snapshot_does_not_zero_minimum() {
+    let mut metrics = Measurements::default();
+    metrics.record(Stats {
+        pkt_rcv_loss_total: 1,
+        ..Stats::default()
+    });
+    assert_eq!(metrics.buffer_samples, 0);
+    assert_eq!(metrics.min_available_bytes, None);
+    assert_eq!(metrics.last.pkt_rcv_loss_total, 1);
+
+    metrics.record(Stats {
+        udp_rcv_buffer_avail: 25_302_000,
+        pkt_rcv_buf: 3078,
+        byte_rcv_buf: 4_050_648,
+        ms_rcv_buf: 2000,
+        udp_snd_buffer_avail: 30_487_500,
+        ..Stats::default()
+    });
+    metrics.record(Stats {
+        pkt_rcv_loss_total: 42,
+        pkt_reorder_distance: 1,
+        ..Stats::default()
+    });
+    assert_eq!(metrics.samples, 3);
+    assert_eq!(metrics.buffer_samples, 1);
+    assert_eq!(metrics.min_available_bytes, Some(25_302_000));
+    assert_eq!(metrics.peak_packets, 3078);
+    assert_eq!(metrics.last.pkt_rcv_loss_total, 42);
+    assert_eq!(metrics.reorder_distance, 1);
+}
+
+#[test]
+fn receive_buffer_regression_real_zero_available_bytes_is_retained() {
+    let mut metrics = Measurements::default();
+    metrics.record(Stats {
+        udp_rcv_buffer_avail: 1500,
+        ..Stats::default()
+    });
+    metrics.record(Stats {
+        udp_snd_buffer_avail: 30_487_500,
+        pkt_rcv_buf: 19_946,
+        ..Stats::default()
+    });
+    // A later unavailable snapshot must not erase genuine exhaustion.
+    metrics.record(Stats::default());
+    assert_eq!(metrics.buffer_samples, 2);
+    assert_eq!(metrics.min_available_bytes, Some(0));
 }
 
 #[test]

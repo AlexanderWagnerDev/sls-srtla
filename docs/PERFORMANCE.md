@@ -133,6 +133,13 @@ latency, buffer plan, peak receive buffer (packets, bytes, ms), minimum
 available receive-buffer bytes, maximum observed reorder distance/tolerance,
 loss, too-late drops, retransmissions, belated packets and delivery counts.
 The free-byte gauge is libsrt's `byteAvailRcvBuf`, not OS UDP socket memory.
+When libsrt cannot acquire its connection lock while sampling statistics, it
+sets every send and receive buffer gauge to zero. Such unavailable snapshots
+are excluded from the peak/minimum calculations and counted separately as
+`unavailable_buffer_sample_count`; `buffer_sample_count` reports usable
+snapshots. A real zero free-byte measurement with other buffer gauges populated
+still fails the availability assertion, and no usable snapshots also fails.
+Loss, reorder and drop counters are sampled independently of buffer availability.
 `pktRcvDropTotal` is read directly from the native statistics; it is **not**
 the API's `pkt_dropped_total` worker-pool counter. CI preserves the test log
 as `receive-buffer-regression-<runner>` on each Linux architecture, including
