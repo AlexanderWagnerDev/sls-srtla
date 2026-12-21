@@ -11,6 +11,8 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
 ### Security
 
 - `/stats` and the single-stream `stats.v1` bodies no longer include the stream's
@@ -41,11 +43,6 @@ workflow publishes exactly that section as the release notes.
   1-3 % loss, 6/5/4 Mbit/s caps, 7.4 Mbit/s video + AAC, 3000 ms sender
   latency), MPEG-TS continuity errors fell from 338 to 0 and decoded audio from
   11.712 s to 11.947 s, matching the OpenIRL fork receiver.
-
-## [0.1.3] - 2026-12-21
-
-### Fixed
-
 - `ingest`: a passphrase of 64 to 79 bytes was stored one byte longer than a
   standard SRT sender sends it (the NUL terminator was counted), so the key
   exchange failed for exactly those passphrases. Shorter ones were unaffected.
