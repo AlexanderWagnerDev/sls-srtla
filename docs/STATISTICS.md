@@ -37,14 +37,15 @@ database.
    determined is `null`, never an invented number.
 2. A link that stopped delivering is marked `stale`; its timing values become
    `null` instead of repeating the last sample.
-3. The schema is versioned by the `schema` field. `stats.v1` only ever gains
-   fields; a field is never renamed, removed or given another unit.
+3. The schema is versioned by the `schema` field. Fields are never renamed or
+   given another unit. The early 0.1 releases also carried `publisher` and
+   `stream_id`; both were removed because the publisher key is a publishing
+   credential and the stream id is internal.
 
 ## `stats.v1`
 
 ```json
-{"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
- "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
+{"schema":"stats.v1","bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
  "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
  "pkt_reorder_distance":2,"pkt_reorder_tolerance":2,"pkt_belated_total":1,
  "belated_avg_ms":14.2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,
@@ -55,8 +56,6 @@ database.
 | Field | Type | Unit | Meaning and source |
 |---|---|---|---|
 | `schema` | string | | Always `"stats.v1"`. |
-| `publisher` | string | | The stream's publisher key. |
-| `stream_id` | integer | | The stream's database id. |
 | `bitrate_kbps` | integer or `null` | kbit/s | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` during initial warm-up and while no publisher is connected. `0` when the connected publisher has not closed a window for three configured window lengths (at least 3 s), measured from connection time before the first window and from the last closed window thereafter. |
 | `throughput_kbps` | integer or `null` | kbit/s | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket. |
 | `pkt_loss_total` | integer | packets | Packets libsrt detected as missing since the current publisher connected (`pktRcvLossTotal`). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed. |

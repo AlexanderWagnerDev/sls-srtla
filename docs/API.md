@@ -311,17 +311,14 @@ No bearer token. The key is one of:
 - a player's own stats key (`sts_…`, one per player),
 - a player key, while `api.player_key_as_stats_key` is on (the default).
 
-All of them resolve to the stream that owns the key. A player key and a
-player stats key are stream-scoped credentials and get the same body,
-including the `publisher` field of `stats.v1`; set
-`api.player_key_as_stats_key = false` when player keys are handed to people who
-must not learn the publisher key. Without a flag the body is
+All of them resolve to the stream that owns the key. The body never contains the
+publisher key or the stream's internal database id, so a player or stats key
+cannot be used to learn the publishing credential. Without a flag the body is
 `stats.v1`, this server's own format, the one a new stats client would be
 written against:
 
 ```json
-{"schema":"stats.v1","publisher":"live_hsgif789","stream_id":1,
- "bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
+{"schema":"stats.v1","bitrate_kbps":1699,"throughput_kbps":1706,"pkt_loss_total":12,
  "pkt_loss_rate":0.4,"pkt_dropped_total":0,"pkt_retrans_total":11,
  "pkt_reorder_distance":2,"pkt_reorder_tolerance":2,"pkt_belated_total":1,
  "belated_avg_ms":14.2,"rtt_ms":41.2,"latency_ms":2000,"buffer_ms":1986,

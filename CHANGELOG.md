@@ -11,6 +11,13 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Security
+
+- `/stats` and `stats.v1` no longer include the stream's `publisher` key or
+  its internal `stream_id`. The publisher key is the credential that allows
+  publishing, so anyone holding a stats key, a player stats key or (by default)
+  a player key could read it from the stats body and take over the stream.
+
 ## [0.1.3] - 2026-12-21
 
 ### Fixed

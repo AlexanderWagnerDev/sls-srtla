@@ -263,8 +263,8 @@ echo
 
 fail=0
 if grep -q '"schema":"stats.v1"' "$WORK/stats.json" \
-   && grep -q "\"publisher\":\"$PUBLISHER_KEY\"" "$WORK/stats.json" \
-   && grep -q '"publisher_connected":true' "$WORK/stats.json"; then
+   && grep -q '"publisher_connected":true' "$WORK/stats.json" \
+   && ! grep -q "$PUBLISHER_KEY" "$WORK/stats.json"; then
   echo "ok: our /stats reports the third-party publisher as live"
 else
   echo "FAIL: /stats did not report the third-party publisher"

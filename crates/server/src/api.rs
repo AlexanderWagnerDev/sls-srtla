@@ -648,8 +648,6 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         .map(|stats| stats.iter().map(stats_to_link_stats).collect());
     stats::StreamStats {
         schema: SCHEMA.to_string(),
-        publisher: stream.publisher_key.clone(),
-        stream_id: stream.id,
         bitrate_kbps: bitrate,
         throughput_kbps: throughput,
         pkt_loss_total: srt.map_or(0, |s| s.sample.loss_total),
