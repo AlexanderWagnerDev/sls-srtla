@@ -11,7 +11,7 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-## [0.1.3] - 2026-12-21
+## [0.1.3] - 2026-12-22
 
 ### Security
 
