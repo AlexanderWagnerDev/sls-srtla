@@ -104,6 +104,67 @@ difference is the reason the buffers are computed rather than left at the defaul
 Measured peak RSS during the 30 s run: **62 MB** for one publisher, one player, one
 worker.
 
+## Receive buffer regression
+
+Run the deterministic loopback suite against the repository's linked libsrt:
+
+```bash
+cargo test --locked -p sls-srtla --test receive_buffer_regression -- --nocapture --test-threads=1
+```
+
+It creates listeners using `Config::default().ingest_options()` (120 ms
+minimum, 20 Mbit/s maximum) and real SRT callers. The clean and reordered
+profiles exercise both plain SRT and two registered links through the actual
+SRTLA bridge. The caller negotiates 2000 ms and sends 4000 numbered 1316-byte
+messages, paced at about 16.2 Mbit/s. A rootless UDP relay swaps selected
+adjacent data packets without impairing SRT control traffic. A separate 120 ms
+plain SRT profile permanently discards one numbered message including all
+retransmissions, proving that the drop counter is observable.
+
+The tests require exact in-order payload delivery (except the deliberately
+discarded message), positive receive-buffer samples, available buffer space,
+zero native buffer-overflow warnings and zero libsrt drops in the clean and
+reordered profiles. The high-latency profiles must exceed the previous broken
+buffer's 1234 packets in the receive buffer, and reordered profiles must show
+nonzero libsrt reorder distance; the loss profile must report loss and drops.
+
+Each profile prints one JSON record with the linked libsrt version, negotiated
+latency, buffer plan, peak receive buffer (packets, bytes, ms), minimum
+available receive-buffer bytes, maximum observed reorder distance/tolerance,
+loss, too-late drops, retransmissions, belated packets and delivery counts.
+The free-byte gauge is libsrt's `byteAvailRcvBuf`, not OS UDP socket memory.
+When libsrt cannot acquire its connection lock while sampling statistics, it
+sets every send and receive buffer gauge to zero. Such unavailable snapshots
+are excluded from the peak/minimum calculations and counted separately as
+`unavailable_buffer_sample_count`; `buffer_sample_count` reports usable
+snapshots. A real zero free-byte measurement with other buffer gauges populated
+still fails the availability assertion, and no usable snapshots also fails.
+Loss, reorder and drop counters are sampled independently of buffer availability.
+`pktRcvDropTotal` is read directly from the native statistics; it is **not**
+the API's `pkt_dropped_total` worker-pool counter. CI preserves the test log
+as `receive-buffer-regression-<runner>` on each Linux architecture, including
+failed runs when a log exists.
+
+Initial baseline: libsrt 1.5.7, [Ubuntu ARM64 CI run](https://github.com/AlexanderWagnerDev/sls-srtla/actions/runs/50696488554/job/156435365220).
+All five profiles passed (19.24 s total). These are observed values, not fixed
+assertion thresholds:
+
+| Profile | Peak buffered packets | Max reorder distance | Detected loss | Too-late drops | Delivered |
+|---|---:|---:|---:|---:|---:|
+| Clean SRT | 3078 | 0 | 0 | 0 | 4000/4000 |
+| Clean SRTLA | 3074 | 0 | 0 | 0 | 4000/4000 |
+| Reordered SRT | 3068 | 1 | 42 | 0 | 4000/4000 |
+| Reordered SRTLA | 3077 | 1 | 42 | 0 | 4000/4000 |
+| Permanent loss (SRT) | 185 | 0 | 1 | 1 | 999/1000 |
+
+All profiles observed zero buffer-overflow warnings. Both reordered profiles
+injected 42 swaps and received 14 retransmissions; all media was recovered.
+
+Compare these records across libsrt upgrades. No production settings are
+changed and no timing-sensitive exact reorder/loss-recovery count is required.
+This is a deterministic functional regression, not a reconstruction of actual
+mobile uplink conditions or a throughput benchmark.
+
 ## What is not measured yet
 
 - Throughput on dedicated hardware with `tc netem` for loss, jitter and delay.
