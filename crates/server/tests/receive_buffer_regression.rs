@@ -169,6 +169,29 @@ impl Drop for Relay {
     }
 }
 
+fn forward_return_path(
+    public: &UdpSocket,
+    links: &[UdpSocket],
+    client: Option<SocketAddr>,
+    buf: &mut [u8],
+) {
+    for (index, link) in links.iter().enumerate() {
+        for _ in 0..64 {
+            let n = match link.recv(buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("relay return path: {e}"),
+            };
+            if index == 0
+                && matches!(packet::classify(&buf[..n]), Datagram::SrtControl(_))
+                && let Some(client) = client
+            {
+                public.send_to(&buf[..n], client).unwrap();
+            }
+        }
+    }
+}
+
 fn forward(
     public: &UdpSocket,
     links: &[UdpSocket],
@@ -232,21 +255,7 @@ fn forward(
             links[link].send(&held).unwrap();
             injected.forwarded[link] += 1;
         }
-        for (index, link) in links.iter().enumerate() {
-            for _ in 0..64 {
-                let n = match link.recv(&mut buf) {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("relay return path: {e}"),
-                };
-                if index == 0
-                    && matches!(packet::classify(&buf[..n]), Datagram::SrtControl(_))
-                    && let Some(client) = client
-                {
-                    public.send_to(&buf[..n], client).unwrap();
-                }
-            }
-        }
+        forward_return_path(public, links, client, &mut buf);
         if bonded && keepalive.elapsed() >= Duration::from_secs(1) {
             for link in links {
                 link.send(&packet::keepalive_bare()).unwrap();
@@ -309,7 +318,7 @@ impl Measurements {
 }
 
 fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32, count: u32) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     init_log();
     let config = Config::default();
     let opts = config.ingest_options();
