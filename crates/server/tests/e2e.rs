@@ -615,16 +615,24 @@ fn every_stats_key_kind_reports_the_same_stream() {
         assert_eq!(status, 200, "{key}");
         assert_eq!(body["schema"], "stats.v1", "{key}");
         assert_eq!(body["publisher_connected"], true, "{key}");
+        // The publisher key is a publishing credential and the stream id is
+        // internal; a stats key, player stats key or player key must not learn
+        // either from the stats body.
+        assert!(body.get("publisher").is_none(), "{key}: {body}");
+        assert!(body.get("stream_id").is_none(), "{key}: {body}");
+        assert!(
+            !body.to_string().contains(&h.publisher_key),
+            "{key}: {body}"
+        );
         bodies.push(body);
     }
-    // uptime can tick between requests; what identifies the stream and the
-    // negotiated values must be identical.
+    // uptime can tick between requests; what describes the stream must be
+    // identical for every key kind.
     let identity = |v: &serde_json::Value| {
         (
-            v["stream_id"].clone(),
-            v["publisher"].clone(),
             v["latency_ms"].clone(),
             v["state"].clone(),
+            v["publisher_connected"].clone(),
         )
     };
     assert_eq!(identity(&bodies[0]), identity(&bodies[1]));

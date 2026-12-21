@@ -25,8 +25,6 @@ pub const SCHEMA: &str = "stats.v1";
 pub struct StreamStats {
     /// Always `stats.v1`.
     pub schema: String,
-    pub publisher: String,
-    pub stream_id: i64,
     /// Payload bitrate over the last window, in kbit/s.
     pub bitrate_kbps: Option<u64>,
     /// Average payload bitrate since the publisher connected, in kbit/s.
@@ -746,8 +744,6 @@ mod tests {
     fn sls_output_has_the_shape_noalbs_indexes() {
         let stats = StreamStats {
             schema: SCHEMA.into(),
-            publisher: "live_feed1".into(),
-            stream_id: 1,
             bitrate_kbps: Some(1700),
             throughput_kbps: Some(1800),
             pkt_loss_total: 2,
@@ -783,8 +779,6 @@ mod tests {
     fn openirl_output_has_the_shape_noalbs_openirl_adapter_indexes() {
         let stats = StreamStats {
             schema: SCHEMA.into(),
-            publisher: "live_feed1".into(),
-            stream_id: 1,
             bitrate_kbps: Some(1700),
             throughput_kbps: Some(1800),
             pkt_loss_total: 2,
@@ -843,8 +837,6 @@ mod tests {
     fn an_offline_stream_uses_the_sls_message() {
         let stats = StreamStats {
             schema: SCHEMA.into(),
-            publisher: "x".into(),
-            stream_id: 1,
             bitrate_kbps: None,
             throughput_kbps: None,
             pkt_loss_total: 0,
@@ -875,8 +867,6 @@ mod tests {
     fn unknown_values_stay_null_not_zero() {
         let stats = StreamStats {
             schema: SCHEMA.into(),
-            publisher: "x".into(),
-            stream_id: 1,
             bitrate_kbps: None,
             throughput_kbps: None,
             pkt_loss_total: 0,
@@ -901,6 +891,10 @@ mod tests {
         assert!(v["bitrate_kbps"].is_null());
         assert!(v["rtt_ms"].is_null());
         assert!(v["health"].is_null());
+        // The publisher key is a publishing credential and the stream id is
+        // internal: neither belongs in a stats body.
+        assert!(v.get("publisher").is_none());
+        assert!(v.get("stream_id").is_none());
     }
 
     #[test]

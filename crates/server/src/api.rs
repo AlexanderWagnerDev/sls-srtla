@@ -648,8 +648,6 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         .map(|stats| stats.iter().map(stats_to_link_stats).collect());
     stats::StreamStats {
         schema: SCHEMA.to_string(),
-        publisher: stream.publisher_key.clone(),
-        stream_id: stream.id,
         bitrate_kbps: bitrate,
         throughput_kbps: throughput,
         pkt_loss_total: srt.map_or(0, |s| s.sample.loss_total),
@@ -1558,18 +1556,30 @@ async fn kick_player(
 // Statistics
 // ---------------------------------------------------------------------------
 
+/// One entry of the admin aggregate: the `stats.v1` body plus the stream id so
+/// measurements stay attributable without exposing the publisher key.
+#[derive(Debug, Serialize)]
+struct AdminStreamStats {
+    stream_id: i64,
+    #[serde(flatten)]
+    stats: stats::StreamStats,
+}
+
 async fn all_stats(
     State(state): State<ApiState>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<Vec<stats::StreamStats>>, Problem> {
+) -> Result<Json<Vec<AdminStreamStats>>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
     let snapshot = state.shared.auth.snapshot();
     Ok(Json(
         snapshot
             .streams()
             .iter()
-            .map(|s| stream_stats(&state.shared, s))
+            .map(|s| AdminStreamStats {
+                stream_id: s.id,
+                stats: stream_stats(&state.shared, s),
+            })
             .collect(),
     ))
 }
@@ -1922,6 +1932,36 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert!(body.contains("\"stats_key\":\"sts_"), "{body}");
         assert!(body.contains("\"player_keys\":[\"play_a\"]"));
+    }
+
+    #[tokio::test]
+    async fn the_admin_stats_list_identifies_streams_without_publisher_keys() {
+        let (app, shared, admin, _dir) = app();
+        let create = r#"{"publisher_key":"live_stats","stats_key":"sts_stats123","player_keys":["play_stats"]}"#;
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", create).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+
+        let (status, body) = call(
+            &app,
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/stats")
+                    .header("authorization", format!("Bearer {admin}")),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let entries = list.as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{body}");
+        assert_eq!(entries[0]["stream_id"], id, "{body}");
+        assert_eq!(entries[0]["schema"], "stats.v1", "{body}");
+        assert!(entries[0].get("publisher").is_none(), "{body}");
+        assert!(!body.contains("live_stats"), "{body}");
     }
 
     #[tokio::test]
