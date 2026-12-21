@@ -305,7 +305,7 @@ jobs:
         if: matrix.client == 'srtla_send'
         env:
           # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
-          SRTLA_SEND_REF: 7999d493a7ce034718b2708f5875854c6537bff0
+          SRTLA_SEND_REF: a6a4322c93b530e218f67b6a3559363eac38bf1a
         run: |
           git init -q "$RUNNER_TEMP/srtla_send"
           git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
