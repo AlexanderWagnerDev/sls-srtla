@@ -318,7 +318,9 @@ impl Measurements {
 }
 
 fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32, count: u32) {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     init_log();
     let config = Config::default();
     let opts = config.ingest_options();
