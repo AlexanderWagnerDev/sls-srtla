@@ -13,7 +13,7 @@ routes; this document describes the bodies.
 | `GET /stats?key=<stats_key>&openirlstats` | as above | [OpenIRL shape](#openirl-shape-openirlstats) |
 | `GET /stats/{publisher}?key=<stats_key>` | as above, and `{publisher}` must be the key's own publisher | as above |
 | `GET /api/v1/stats/{publisher}` | bearer, `read` | `stats.v1` |
-| `GET /api/v1/stats` | bearer, `admin` | array of `stats.v1`, one per active stream |
+| `GET /api/v1/stats` | bearer, `admin` | array of `stats.v1` with `stream_id`, one per active stream |
 | `GET /metrics` | none | Prometheus text, see [`OPERATIONS.md`](OPERATIONS.md#monitoring) |
 
 `{publisher}` is always the stream's publisher key. The format flags only need to

@@ -299,7 +299,10 @@ Requires `read`. `stats.v1` for the stream whose publisher key is `{publisher}`;
 
 ### `GET /api/v1/stats`
 
-Requires `admin`. An array of `stats.v1`, one per active stream.
+Requires `admin`. An array of `stats.v1`, one per active stream, each with a
+top-level `stream_id` so the entries stay attributable. The publisher key is not
+included. The single-stream bodies (`/stats` and `/api/v1/stats/{publisher}`)
+carry no `stream_id` and no publisher key.
 
 ## The stats route (`/stats`)
 
