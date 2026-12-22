@@ -113,7 +113,7 @@ cargo test --locked -p sls-srtla --test receive_buffer_regression -- --nocapture
 ```
 
 It creates listeners using `Config::default().ingest_options()` (120 ms
-minimum, 20 Mbit/s maximum) and real SRT callers. The clean and reordered
+minimum, 50 Mbit/s maximum) and real SRT callers. The clean and reordered
 profiles exercise both plain SRT and two registered links through the actual
 SRTLA bridge. The caller negotiates 2000 ms and sends 4000 numbered 1316-byte
 messages, paced at about 16.2 Mbit/s. A rootless UDP relay swaps selected

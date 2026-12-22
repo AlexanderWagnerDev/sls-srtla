@@ -39,8 +39,8 @@ pub const MEASURE_EVERY: Duration = Duration::from_secs(1);
 /// delivered every packet; see `docs/CONFIGURATION.md`.
 pub const SRTLA_MIN_LOSS_REPORT: Duration = Duration::from_millis(300);
 
-/// Packet ceiling that covers [`SRTLA_MIN_LOSS_REPORT`] at the default
-/// `ingest.max_bitrate_kbps` of 20 Mbit/s (about 1900 packets/s).
+/// Packet ceiling that covers [`SRTLA_MIN_LOSS_REPORT`] up to about 35 Mbit/s
+/// (3300 packets/s); above that the ceiling shortens the wait.
 pub const SRTLA_MIN_LOSS_MAX_TTL: i32 = 1000;
 
 /// Effective `(loss_max_ttl, loss_report_max)` for one publisher.

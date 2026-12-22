@@ -31,6 +31,14 @@ workflow publishes exactly that section as the release notes.
   and OpenIRL `dropped_pkts` now carry the libsrt too-late drop total instead of
   the worker pool drop counter `pkt_dropped_total`.
 
+### Changed
+
+- `ingest`: the default of `ingest.max_bitrate_kbps` rises from 20000 to 50000,
+  so a publisher well above 20 Mbit/s at a high latency no longer overflows its
+  receive buffer. The value only sizes the SRT buffers and limits nothing. A
+  buffer that fills up completely can now take about 75 MB instead of 30 MB per
+  connection; set the old value to keep the lower ceiling.
+
 ### Fixed
 
 - `ingest`: a bonded SRTLA publisher kept the 30-packet / 50 ms loss-report
