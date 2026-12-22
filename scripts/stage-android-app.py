@@ -314,7 +314,8 @@ def self_test():
 def self_test_retries():
     """A host that fails once does not fail the cell; a real answer is final."""
     url, names, pat = "https://apps.example/dir/", ["IRL4YOU"], "IRL4YOU*"
-    page = '<a href="IRL4YOU_1.2.apk">x</a>'
+    package = "IRL4YOU_1.2.apk"
+    page = f'<a href="{package}">x</a>'
     real = globals()["_listing"], globals()["_download"]
     calls = []
 
@@ -329,7 +330,7 @@ def self_test_retries():
 
         def download(source, dest):
             calls.append("get")
-            if state["broken"] > 0 or not source.endswith("IRL4YOU_1.2.apk"):
+            if state["broken"] > 0 or not source.endswith(package):
                 state["broken"] -= 1
                 raise OSError("refused")
             return dest
@@ -344,9 +345,9 @@ def self_test_retries():
         finally:
             globals()["_listing"], globals()["_download"] = real
 
-    assert run([None, page]) == "IRL4YOU_1.2.apk", calls
+    assert run([None, page]) == package, calls
     assert calls.count("list") == 2, calls
-    assert run([page], broken_downloads=1) == "IRL4YOU_1.2.apk", calls
+    assert run([page], broken_downloads=1) == package, calls
     assert run([None]) == "error" and calls.count("list") == 3, calls
     assert run(['<a href="other.apk">x</a>']) is None and calls.count("list") == 1, calls
 
