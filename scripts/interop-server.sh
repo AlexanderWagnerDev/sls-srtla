@@ -18,8 +18,8 @@ STABLE_S=5
 # How many publishers may be lost during that check before the verdict is red.
 # 0 for every client but Moblin: its simulator freezes on the hosted macOS
 # runner, and the app gives up a connection after 5 s without a packet. The
-# STABLE_S of uninterrupted media are required all the same, within the same
-# deadline.
+# STABLE_S of uninterrupted media are required all the same. That interval must
+# start before the media deadline and may end after it; it is never shortened.
 MAX_DROPS=${PROFILE_MAX_DROPS:-0}
 #
 # The profile comes from the environment (the workflow matrix sets it):
@@ -214,6 +214,11 @@ assert)
     api /api/v1/stats 2>/dev/null |
       sed -n 's/.*"bitrate_kbps":\([0-9][0-9]*\).*/\1/p' | head -1
   }
+  # Bytes the current publisher has sent; a smaller number is a new publisher.
+  received() {
+    api /api/v1/sessions 2>/dev/null |
+      sed -n 's/.*"bytes_received":\([0-9][0-9]*\).*/\1/p' | head -1
+  }
   peak=
   result=fail
   while [[ "$SECONDS" -lt "$DEADLINE" ]]; do
@@ -226,9 +231,12 @@ assert)
           # connection without media is not a publisher.
           MEDIA_DEADLINE=$((SECONDS + ENCODER_START_S + 3 * WINDOW_S))
           drops=0
+          # 1 while the publisher lost in the stability check is still away.
+          gone=0
           while :; do
             result=no-media
             media_peak=
+            offline=0
             while [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; do
               sleep 1
               if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
@@ -243,8 +251,17 @@ assert)
                 # The app clients reconnect on their own; a gap is not a verdict
                 # until the media deadline has passed.
                 result=dropped
+                # Once stability has been checked, every further loss counts,
+                # also one before the next media; a longer gap is one loss.
+                if [[ "$drops" -gt 0 ]] && [[ "$offline" -eq 0 ]] && [[ "$gone" -eq 0 ]]; then
+                  drops=$((drops + 1))
+                  if [[ "$drops" -gt "$MAX_DROPS" ]]; then break; fi
+                fi
+                offline=1
                 continue
               fi
+              offline=0
+              gone=0
               m=$(measured)
               if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi
               if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
@@ -257,9 +274,12 @@ assert)
               fi
             done
             # Media alone is not stability: the publisher must stay live (and
-            # within its limit) for a while after its first measured window.
+            # within its limit) for a while after its first measured window, and
+            # its media must keep coming: the state stays live without any.
             if [[ "$result" = pass ]]; then
               STABLE_UNTIL=$((SECONDS + STABLE_S))
+              bytes=$(received)
+              advanced=$SECONDS
               while [[ "$SECONDS" -lt "$STABLE_UNTIL" ]]; do
                 sleep 1
                 if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
@@ -275,9 +295,29 @@ assert)
                   echo "the publisher dropped within ${STABLE_S} s of its first media"
                   result=dropped
                   drops=$((drops + 1))
+                  gone=1
+                  break
+                fi
+                b=$(received)
+                if [[ -n "$b" ]] && [[ "$b" -lt "${bytes:-0}" ]]; then
+                  echo "another connection replaced the publisher within ${STABLE_S} s of its first media"
+                  result=dropped
+                  drops=$((drops + 1))
+                  break
+                fi
+                if [[ "${b:-0}" -gt "${bytes:-0}" ]]; then
+                  bytes=$b
+                  advanced=$SECONDS
+                elif [[ $((SECONDS - advanced)) -ge "$WINDOW_S" ]]; then
+                  result=stalled
                   break
                 fi
               done
+            fi
+            # A pause is no lost connection, but the stable time starts over.
+            if [[ "$result" = stalled ]]; then
+              echo "the publisher is connected but sent no media for ${WINDOW_S} s"
+              if [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; then continue; fi
             fi
             # A client that is allowed to reconnect starts over with both checks.
             if [[ "$result" = dropped ]] && [[ "$drops" -gt 0 ]] &&
@@ -346,6 +386,10 @@ assert)
       ;;
     live:dropped)
       echo "::error::the publisher disconnected before media/stability checks completed"
+      exit 1
+      ;;
+    live:stalled)
+      echo "::error::the publisher stayed connected but never sent media for ${STABLE_S} s without a pause"
       exit 1
       ;;
     live:unverified)

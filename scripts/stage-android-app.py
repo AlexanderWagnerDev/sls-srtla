@@ -39,6 +39,8 @@ USER_AGENT = "sls-srtla-ci"
 # Pauses before the second and later rounds against the app host. Every Android
 # cell asks it at the same moment, and it has refused a single one of them.
 RETRY_WAITS = (10, 30, 60)
+# Seconds for all attempts together, well below the job's own limit.
+TOTAL_S = 1200
 
 
 def natural_key(name):
@@ -132,22 +134,26 @@ def listing_names(page):
 
 # HTTP goes through curl, the client the earlier staging step used
 # successfully against the app host.
-def _curl(args, timeout):
+def _curl(args, timeout, deadline=None):
+    # No --retry here: from_url repeats the request, and curl would append a
+    # repeated listing to the partial one it has already written.
+    if deadline is not None:
+        timeout = max(1, min(timeout, int(deadline - time.monotonic())))
     # The URL is configuration, not a command: only http(s) reaches curl, so a
     # value starting with "-" cannot become an option.
     if urllib.parse.urlsplit(args[-1]).scheme not in ("http", "https"):
         raise OSError(f"not an http(s) URL: {args[-1]}")
     return subprocess.run(
         ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
-         "--retry", "3", "--retry-all-errors", "--connect-timeout", "20", "-A", USER_AGENT, "--max-time", str(timeout), *args],
+         "--connect-timeout", "20", "-A", USER_AGENT, "--max-time", str(timeout), *args],
         capture_output=True,
         check=False,
     )
 
 
-def _listing(url):
+def _listing(url, deadline=None):
     """The directory's listing page, or None when the server shows none."""
-    result = _curl([url], 60)
+    result = _curl([url], 60, deadline)
     if result.returncode != 0:
         # Say what the host answered, so a missing listing can be told apart
         # from a wrong URL or a blocked runner.
@@ -169,8 +175,8 @@ def _listing(url):
     return result.stdout.decode("utf-8", "replace")
 
 
-def _download(url, dest):
-    result = _curl(["-o", dest, url], 600)
+def _download(url, dest, deadline=None):
+    result = _curl(["-o", dest, url], 600, deadline)
     if result.returncode != 0:
         if os.path.exists(dest):
             os.remove(dest)
@@ -196,20 +202,21 @@ def from_repo(repo, directory, names, pattern):
     return from_dir(directory, names, pattern)
 
 
-def from_url(url, directory, names, pattern, waits=RETRY_WAITS):
+def from_url(url, directory, names, pattern, waits=RETRY_WAITS, total=TOTAL_S):
     """_from_url, repeated while the host does not answer properly. A listing
     that names no matching package is an answer and is not asked for again."""
+    deadline = time.monotonic() + total
     for attempt, wait in enumerate((*waits, None), start=1):
         try:
-            return _from_url(url, directory, names, pattern)
+            return _from_url(url, directory, names, pattern, deadline)
         except OSError:
-            if wait is None:
+            if wait is None or time.monotonic() + wait >= deadline:
                 raise
             print(f"stage: attempt {attempt} failed; next one in {wait} s", file=sys.stderr)
             time.sleep(wait)
 
 
-def _from_url(url, directory, names, pattern):
+def _from_url(url, directory, names, pattern, deadline=None):
     """The downloaded package, or None when the URL does not offer one. Raises
     OSError when a request failed, which may be temporary."""
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
@@ -224,10 +231,10 @@ def _from_url(url, directory, names, pattern):
             print(f"stage: the URL names {tail}, not a package for {pattern}", file=sys.stderr)
             return None
         dest = os.path.join(directory, tail)
-        _download(url, dest)
+        _download(url, dest, deadline)
         return dest
     base = url if url.endswith("/") else url + "/"
-    page = _listing(base)
+    page = _listing(base, deadline)
     entries = listing_entries(page) if page else {}
     pick = choose(list(entries), names, pattern)
     if not pick:
@@ -243,7 +250,7 @@ def _from_url(url, directory, names, pattern):
     for name, source in tries:
         dest = os.path.join(directory, name)
         try:
-            _download(source, dest)
+            _download(source, dest, deadline)
             return dest
         except OSError:
             pass
@@ -319,16 +326,16 @@ def self_test_retries():
     real = globals()["_listing"], globals()["_download"]
     calls = []
 
-    def run(pages, broken_downloads=0):
+    def run(pages, broken_downloads=0, total=60):
         """Serve `pages` in turn (None: no listing); fail the first downloads."""
         calls.clear()
         state = {"broken": broken_downloads}
 
-        def listing(_url):
+        def listing(_url, _deadline):
             calls.append("list")
             return pages[min(calls.count("list"), len(pages)) - 1]
 
-        def download(source, dest):
+        def download(source, dest, _deadline):
             calls.append("get")
             if state["broken"] > 0 or not source.endswith(package):
                 state["broken"] -= 1
@@ -338,7 +345,7 @@ def self_test_retries():
         globals()["_listing"], globals()["_download"] = listing, download
         try:
             with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
-                found = from_url(url, tmp, names, pat, waits=(0, 0))
+                found = from_url(url, tmp, names, pat, waits=(0, 0), total=total)
             return os.path.basename(found) if found else None
         except OSError:
             return "error"
@@ -349,6 +356,7 @@ def self_test_retries():
     assert calls.count("list") == 2, calls
     assert run([page], broken_downloads=1) == package, calls
     assert run([None]) == "error" and calls.count("list") == 3, calls
+    assert run([None, page], total=0) == "error" and calls.count("list") == 1, calls
     assert run(['<a href="other.apk">x</a>']) is None and calls.count("list") == 1, calls
 
 
