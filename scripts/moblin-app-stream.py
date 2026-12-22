@@ -43,6 +43,16 @@ if TRANSPORT not in ("srtla", "srt"):
 CONFIRM = re.compile(r"(?i)^(import|ok|yes|accept|add|confirm|allow|continue|done)$")
 DISMISS = re.compile(r"(?i)^(skip|not now|later|close|got it|dismiss|allow while using app)$")
 GO_LIVE = re.compile(r"(?i)go ?live")
+
+# The simulator renders and encodes in software on a small macOS VM. At
+# Moblin's default 1080p30 the app has stalled for longer than the 5 s after
+# which it gives up a connection, so it kept reconnecting. A `live` cell only
+# needs media, not a picture size. The over-limit cell keeps the default,
+# because its threshold was measured with it.
+LIGHT_VIDEO = {"resolution": "640x360", "fps": 15}
+EXPECT = os.environ.get("PROFILE_EXPECT", "live")
+# Seconds the server's verdict waits for the first connection.
+CONNECT_WAIT_S = "120"
 os.makedirs(ARTIFACTS, exist_ok=True)
 
 
@@ -54,7 +64,10 @@ def settings_url():
                 "url": f"{TRANSPORT}://{SERVER_HOST}:{PORT}?streamid={KEY}",
                 "selected": True,
                 # Moblin validates 50 000..50 000 000 bit/s.
-                "video": {"bitrate": max(50_000, BITRATE_KBPS * 1000)},
+                "video": {
+                    "bitrate": max(50_000, BITRATE_KBPS * 1000),
+                    **(LIGHT_VIDEO if EXPECT == "live" else {}),
+                },
                 "srt": {"latency": LATENCY_MS, "adaptiveBitrateEnabled": False},
             }
         ]
@@ -71,7 +84,7 @@ if UDID:
 options.set_capability("noReset", True)
 # Keep the stream alive while the server evaluates media and stability.
 options.set_capability("shouldTerminateApp", False)
-options.set_capability("newCommandTimeout", 180)
+options.set_capability("newCommandTimeout", 600)
 options.set_capability("autoAcceptAlerts", True)
 # WebDriverAgent is prebuilt by the workflow; launching it on a cold simulator
 # can still take well over Appium's default 60 s.
@@ -99,9 +112,10 @@ driver = start_session()
 driver.implicitly_wait(1)
 
 
-def save(label):
-    with open(os.path.join(ARTIFACTS, f"ui-{label}.xml"), "w") as f:
-        f.write(driver.page_source)
+def save(label, tree=True):
+    if tree:
+        with open(os.path.join(ARTIFACTS, f"ui-{label}.xml"), "w") as f:
+            f.write(driver.page_source)
     driver.save_screenshot(os.path.join(ARTIFACTS, f"ui-{label}.png"))
 
 
@@ -157,7 +171,9 @@ def main():
             time.sleep(2)
             # Moblin may ask once more before it starts streaming.
             tap_matching(CONFIRM, "confirm go live")
-            save("after-go-live")
+            # Reading the UI tree blocks the app's main thread; the stream is
+            # already running, so only take the picture.
+            save("after-go-live", tree=False)
             return
         tap_matching(DISMISS, "dismiss")
     save("no-go-live")
@@ -173,7 +189,7 @@ if __name__ == "__main__":
         work = os.environ.get("INTEROP_WORK")
         if work:
             raise SystemExit(subprocess.run(
-                ["bash", "scripts/interop-server.sh", "assert", work, "60"],
+                ["bash", "scripts/interop-server.sh", "assert", work, CONNECT_WAIT_S],
                 check=False,
             ).returncode)
     finally:

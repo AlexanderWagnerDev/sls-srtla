@@ -19,7 +19,41 @@ SCENE_EDITOR = "Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.s
 WEBSOCKET = "Moblin/Various/Network/WebSocketClient.swift"
 AUDIO_UNIT = "Moblin/Media/HaishinKit/Media/Audio/AudioUnit.swift"
 
+LOGGER = "Moblin/Various/Logger.swift"
+
 PATCHES = [
+    # Test build only: Moblin prints its log to stdout, which is lost when
+    # Appium launches the app. In the simulator it also goes to a file in the
+    # app's container, so a red cell shows why Moblin disconnected.
+    (
+        LOGGER,
+        """        #if DEBUG
+        print(message)
+        #endif
+""",
+        """        #if DEBUG
+        print(message)
+        #endif
+        #if targetEnvironment(simulator)
+        EasyLogger.simulatorLog?.write(Data((message + "\\n").utf8))
+        #endif
+""",
+    ),
+    (
+        LOGGER,
+        """    private func makeTimestamp() -> String {
+""",
+        """    #if targetEnvironment(simulator)
+    private static let simulatorLog: FileHandle? = {
+        let path = NSHomeDirectory() + "/Documents/moblin-ci.log"
+        FileManager.default.createFile(atPath: path, contents: nil)
+        return FileHandle(forWritingAtPath: path)
+    }()
+    #endif
+
+    private func makeTimestamp() -> String {
+""",
+    ),
     # The type checker cannot handle the chained expression in reasonable time.
     (
         SCENE_EDITOR,

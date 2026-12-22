@@ -160,6 +160,11 @@ jobs:
             # which compress to about 15-25 kbit/s whatever the setting. The
             # floor only has to prove that media flows (a bare connection is 0).
             min_kbps: 10
+            # The simulator freezes for seconds on the hosted VM and Moblin
+            # then reconnects: more time and a few reconnects, but the same
+            # uninterrupted media at the end (scripts/interop-server.sh).
+            encoder_start: 120
+            max_drops: 5
           # What each profile sets and expects. limit is
           # limits.max_bitrate_kbps; bitrate is what the client is asked to
           # send (srtla_send, moblin).
@@ -222,6 +227,9 @@ jobs:
       PROFILE_EXPECT: ${{ matrix.expect }}
       # Media the server must measure for "live"; empty means 50 kbit/s.
       PROFILE_MIN_KBPS: ${{ matrix.min_kbps }}
+      # Empty means the verdict's defaults (30 s, no drop).
+      PROFILE_ENCODER_START_S: ${{ matrix.encoder_start }}
+      PROFILE_MAX_DROPS: ${{ matrix.max_drops }}
       # Empty outside link-flap: the driver's defaults apply.
       DURATION_S: ${{ matrix.duration }}
       FLAP_DOWN_S: ${{ matrix.flap_down }}
@@ -487,7 +495,7 @@ jobs:
         run: |
           set -uo pipefail
           WORK=$(mktemp -d)
-          trap 'bash scripts/interop-server.sh stop "$WORK"; kill -9 ${APPIUM:-} ${SIMLOG:-} 2>/dev/null || true' EXIT
+          trap 'bash scripts/interop-server.sh stop "$WORK"; kill -9 ${APPIUM:-} 2>/dev/null || true' EXIT
           bash scripts/interop-server.sh start target/release/sls-srtla "$WORK" || exit 1
           . "$WORK/env"
           appium --port 4723 > "$WORK/appium.log" 2>&1 &
@@ -509,18 +517,17 @@ jobs:
           fi
           echo "$TRANSPORT target for Moblin: $SERVER_HOST:$PUBLISH_PORT"
           export SERVER_HOST TRANSPORT
-          # The simulator's system log for Moblin (capture and audio session
-          # errors) goes into the artifacts: it shows why a connected Moblin
-          # sends no media.
-          xcrun simctl spawn "$SIMULATOR_UDID" log stream --style compact --level debug \
-            --predicate 'process == "Moblin" OR process == "Mobs"' > "$ARTIFACT_DIR/simulator.log" 2>&1 &
-          SIMLOG=$!
+          echo "load before the run: $(sysctl -n hw.ncpu) CPUs, $(uptime)"
           rc=0
           INTEROP_WORK="$WORK" "$RUNNER_TEMP/venv/bin/python" scripts/moblin-app-stream.py \
             "$MOBLIN_BUNDLE" "$KEY" "$PUBLISH_PORT" "$ARTIFACT_DIR" || rc=$?
-          kill "$SIMLOG" 2>/dev/null || true
-          echo "--- simulator log (audio, capture, stream) ---"
-          grep -i -E 'audio|capture|microphone|mpegts|srt|stream|error' "$ARTIFACT_DIR/simulator.log" | tail -60 || true
+          echo "load after the run: $(uptime)"
+          # Moblin's own log (patch-moblin-source.py writes it to a file in the
+          # simulator): it shows why Moblin disconnected or sent no media.
+          APP_DATA=$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$MOBLIN_BUNDLE" data || true)
+          cp "$APP_DATA/Documents/moblin-ci.log" "$ARTIFACT_DIR/moblin.log" || echo "Moblin wrote no log"
+          echo "--- Moblin log (stream, srt, audio) ---"
+          grep -i -E 'stream|srt|audio|error' "$ARTIFACT_DIR/moblin.log" | tail -60 || true
           cp "$WORK/server.log" "$WORK/config.toml" "$WORK/appium.log" "$ARTIFACT_DIR/" 2>/dev/null || true
           exit $rc
 

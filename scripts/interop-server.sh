@@ -10,10 +10,17 @@
 WINDOW_S=2
 # How long a client may take after connecting before its first media arrives
 # (encoder start, first keyframe). The app clients on a simulator/emulator can
-# reconnect for tens of seconds on a loaded runner before media flows.
-ENCODER_START_S=30
+# reconnect for tens of seconds on a loaded runner before media flows. The
+# matrix raises it for Moblin (PROFILE_ENCODER_START_S).
+ENCODER_START_S=${PROFILE_ENCODER_START_S:-30}
 # How long a publisher must stay live after its first measured media.
 STABLE_S=5
+# How many publishers may be lost during that check before the verdict is red.
+# 0 for every client but Moblin: its simulator freezes on the hosted macOS
+# runner, and the app gives up a connection after 5 s without a packet. The
+# STABLE_S of uninterrupted media are required all the same, within the same
+# deadline.
+MAX_DROPS=${PROFILE_MAX_DROPS:-0}
 #
 # The profile comes from the environment (the workflow matrix sets it):
 #   PROFILE_TRANSPORT    srtla (default) - the client publishes through the
@@ -217,58 +224,69 @@ assert)
           # reports a rate only once a bitrate window has closed with media
           # in it, and a client may start its encoder after connecting. A
           # connection without media is not a publisher.
-          result=no-media
-          media_peak=
           MEDIA_DEADLINE=$((SECONDS + ENCODER_START_S + 3 * WINDOW_S))
-          while [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; do
-            sleep 1
-            if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
-              result=over-limit
-              break
-            fi
-            if ! snapshot=$(streams); then
-              # A timed-out API request is not evidence that the publisher left.
-              continue
-            fi
-            if ! grep -q '"state":"live"' <<< "$snapshot"; then
-              # The app clients reconnect on their own; a gap is not a verdict
-              # until the media deadline has passed.
-              result=dropped
-              continue
-            fi
-            m=$(measured)
-            if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi
-            if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
-            # 10#: [[ ]] compares arithmetically, where a leading 0 is octal.
-            # The sign is stripped first: 10#+50 is an arithmetic error.
-            min_kbps=${PROFILE_MIN_KBPS:-50}
-            if [[ $((10#${m:-0})) -ge $((10#${min_kbps#+})) ]]; then
-              result=pass
-              break
-            fi
-          done
-          # Media alone is not stability: the publisher must stay live (and
-          # within its limit) for a while after its first measured window.
-          if [[ "$result" = pass ]]; then
-            STABLE_UNTIL=$((SECONDS + STABLE_S))
-            while [[ "$SECONDS" -lt "$STABLE_UNTIL" ]]; do
+          drops=0
+          while :; do
+            result=no-media
+            media_peak=
+            while [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; do
               sleep 1
               if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
                 result=over-limit
                 break
               fi
               if ! snapshot=$(streams); then
-                echo "publisher stability could not be verified: API request failed"
-                result=unverified
-                break
+                # A timed-out API request is not evidence that the publisher left.
+                continue
               fi
               if ! grep -q '"state":"live"' <<< "$snapshot"; then
-                echo "the publisher dropped within ${STABLE_S} s of its first media"
+                # The app clients reconnect on their own; a gap is not a verdict
+                # until the media deadline has passed.
                 result=dropped
+                continue
+              fi
+              m=$(measured)
+              if [[ -n "$m" ]] && { [[ -z "$media_peak" ]] || [[ "$m" -gt "$media_peak" ]]; }; then media_peak=$m; fi
+              if [[ -n "$m" ]] && { [[ -z "$peak" ]] || [[ "$m" -gt "$peak" ]]; }; then peak=$m; fi
+              # 10#: [[ ]] compares arithmetically, where a leading 0 is octal.
+              # The sign is stripped first: 10#+50 is an arithmetic error.
+              min_kbps=${PROFILE_MIN_KBPS:-50}
+              if [[ $((10#${m:-0})) -ge $((10#${min_kbps#+})) ]]; then
+                result=pass
                 break
               fi
             done
-          fi
+            # Media alone is not stability: the publisher must stay live (and
+            # within its limit) for a while after its first measured window.
+            if [[ "$result" = pass ]]; then
+              STABLE_UNTIL=$((SECONDS + STABLE_S))
+              while [[ "$SECONDS" -lt "$STABLE_UNTIL" ]]; do
+                sleep 1
+                if grep -q 'bitrate limit exceeded' "$WORK/server.log"; then
+                  result=over-limit
+                  break
+                fi
+                if ! snapshot=$(streams); then
+                  echo "publisher stability could not be verified: API request failed"
+                  result=unverified
+                  break
+                fi
+                if ! grep -q '"state":"live"' <<< "$snapshot"; then
+                  echo "the publisher dropped within ${STABLE_S} s of its first media"
+                  result=dropped
+                  drops=$((drops + 1))
+                  break
+                fi
+              done
+            fi
+            # A client that is allowed to reconnect starts over with both checks.
+            if [[ "$result" = dropped ]] && [[ "$drops" -gt 0 ]] &&
+              [[ "$drops" -le "$MAX_DROPS" ]] && [[ "$SECONDS" -lt "$MEDIA_DEADLINE" ]]; then
+              echo "waiting for the publisher to come back (drop $drops of $MAX_DROPS allowed)"
+              continue
+            fi
+            break
+          done
           break
         fi
         ;;
