@@ -11,7 +11,7 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
-## [0.1.3] - 2026-12-21
+## [0.1.3] - 2026-12-22
 
 ### Security
 
@@ -30,6 +30,14 @@ workflow publishes exactly that section as the release notes.
   keys; `/api/v1/sessions` players include the matching `id`. SLS `pktRcvDrop`
   and OpenIRL `dropped_pkts` now carry the libsrt too-late drop total instead of
   the worker pool drop counter `pkt_dropped_total`.
+
+### Changed
+
+- `ingest`: the default of `ingest.max_bitrate_kbps` rises from 20000 to 50000,
+  so a publisher well above 20 Mbit/s at a high latency no longer overflows its
+  receive buffer. The value only sizes the SRT buffers and limits nothing. A
+  buffer that fills up completely can now take about 75 MB instead of 30 MB per
+  connection; set the old value to keep the lower ceiling.
 
 ### Fixed
 

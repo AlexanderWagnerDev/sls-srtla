@@ -1,7 +1,7 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version, as of 0.1.1 (alpha): the server works and is tested on real
+short version, as of 0.1.3 (alpha): the server works and is tested on real
 sockets and with real clients; NOALBS reads it through its existing SLS and
 OpenIRL adapters. A native NOALBS adapter and dedicated-hardware measurements
 remain open.
@@ -160,7 +160,11 @@ projects.
   for a separate build job. A `live` cell waits up to 30 s for the
   client's encoder plus three bitrate windows (2 s each in the matrix
   config) for the server's first measurement; a reconnect in that phase
-  does not end the wait early. Verified
+  does not end the wait early. Moblin gets 120 s and may lose up to five
+  connections, because the simulator freezes for seconds on the hosted macOS
+  runner and Moblin drops a connection after 5 s without a packet; the final
+  5 s of uninterrupted media are required all the same. Its `live` cells
+  encode 640x360 at 15 fps to keep the load down. Verified
   locally for `srtla_send` on Linux, including the negative checks (an
   over-limit publisher in a `live` profile and a client that never publishes
   are both red). The app cells are verified only in CI.
@@ -202,7 +206,8 @@ projects.
   directory URL's listing: HTML index, JSON index or S3 ListBucket, downloaded
   from the listed href or full S3 key; a listed name is reduced to its file
   name (no path escape) and only http(s) URLs are fetched, redirects included; without a
-  listing the step logs the host's HTTP status and server), Xcode 26.3 (held back: the newest Xcode crashes the Swift
+  listing the step logs the host's HTTP status and server; a failed request is
+  repeated up to three times over 100 s), Xcode 26.3 (held back: the newest Xcode crashes the Swift
   compiler on Moblin) and the emulator's Android API level.
 - NOALBS stats compatibility (`scripts/noalbs-stats-check.sh`, CI job
   `noalbs-stats`): the default, SLS and OpenIRL shapes are fetched from a live

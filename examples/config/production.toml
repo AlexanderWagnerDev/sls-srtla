@@ -24,8 +24,9 @@ loss_max_ttl = 30
 # 300 ms; 0 keeps loss_max_ttl fixed and disables the floor (same for a 0 TTL).
 loss_report_max_ms = 50
 payload_size = 1316
-# Sizes the receive buffers. Set to your highest expected stream bitrate.
-max_bitrate_kbps = 20000
+# Sizes the SRT buffers, limits nothing (see [limits] for that). Set to your
+# highest expected stream bitrate.
+max_bitrate_kbps = 50000
 # Refuse unencrypted publishers. Turn this on only after every stream has a
 # passphrase, otherwise existing senders stop working.
 allow_unencrypted = true

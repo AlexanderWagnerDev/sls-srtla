@@ -351,7 +351,7 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
     assert_eq!(receiver.get_int(ffi::SRTO_RCVLATENCY).unwrap(), latency_ms);
 
     // 1316 bytes every 650 us ~= 16.2 Mbit/s, below the configured maximum
-    // of 20 Mbit/s. At 2 s latency this fills well beyond the old 1234-slot
+    // of 50 Mbit/s. At 2 s latency this fills well beyond the old 1234-slot
     // buffer even though the listener's latency minimum is still 120 ms.
     let interval = Duration::from_micros(650);
     let start = Instant::now();

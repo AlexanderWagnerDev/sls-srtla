@@ -99,7 +99,7 @@ pub struct IngestConfig {
     pub loss_report_max_ms: u32,
     /// `SRTO_PAYLOADSIZE`; 1316 is seven MPEG-TS packets.
     pub payload_size: i32,
-    /// Assumed maximum bitrate per publisher; sizes the buffers.
+    /// Assumed maximum bitrate per publisher; sizes the buffers, limits nothing.
     pub max_bitrate_kbps: u32,
     /// Unencrypted connections are refused unless explicitly allowed.
     pub allow_unencrypted: bool,
@@ -138,7 +138,7 @@ impl Default for IngestConfig {
             loss_max_ttl: 30,
             loss_report_max_ms: 50,
             payload_size: 1316,
-            max_bitrate_kbps: 20_000,
+            max_bitrate_kbps: 50_000,
             allow_unencrypted: true,
             passphrase: None,
             peer_idle_timeout_ms: None,
@@ -739,9 +739,9 @@ mod tests {
         cfg.ingest.max_latency_ms = 3000;
         assert_eq!(cfg.ingest_buffer_latency_ms(), 3000);
         let bounded = cfg.ingest_options().buffers;
-        // (3000 + 400) ms at 2.5 MB/s with 25 % headroom, in 1316-byte packets.
+        // (3000 + 400) ms at 6.25 MB/s with 25 % headroom, in 1316-byte packets.
         assert!(
-            (8070..=8080).contains(&bounded.flight_window),
+            (20_180..=20_190).contains(&bounded.flight_window),
             "{bounded:?}"
         );
 
