@@ -12,12 +12,14 @@
 //! 3. **No I/O in the media path.** The media threads only ever touch the
 //!    `AuthSnapshot`; this module owns the single writer.
 
+use crate::audit::AuditLog;
 use crate::secret::{self, API_PREFIX, GeneratedKey, STATS_PREFIX, SecretBox, SecretError};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Schema version this binary understands.
 ///
@@ -150,13 +152,52 @@ impl Permissions {
 pub struct AuthSnapshot {
     /// Hashes presented API and stats keys the way the stored ones were hashed.
     hasher: Arc<secret::KeyHasher>,
-    streams: Vec<StreamDef>,
+    streams: Vec<Arc<StreamDef>>,
     stats_keys: Vec<(String, i64)>,
     /// Stats-key hashes of the players, each resolving to its stream.
     player_stats_keys: Vec<(String, i64)>,
     api_keys: Vec<(String, ApiKey)>,
+    /// What a presented stats key resolves to, see [`StatsIndex`].
+    stats_index: StatsIndex,
     /// `PRAGMA data_version` at the time of the snapshot.
     pub data_version: i64,
+}
+
+/// Streams by the keyed hash of every key `/stats` accepts.
+///
+/// The lookup key is the HMAC-SHA-256 of the presented key under the server's
+/// secret ([`secret::KeyHasher`]). A caller cannot predict that value, so how
+/// long the map takes to compare it tells nothing about a stored key, and one
+/// lookup, unlike a scan, does not take longer with more streams.
+#[derive(Debug, Default)]
+struct StatsIndex {
+    /// Stream stats keys and the players' own stats keys.
+    stats_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
+    /// The player keys themselves (`api.player_key_as_stats_key`).
+    player_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
+}
+
+impl StatsIndex {
+    fn build(hasher: &secret::KeyHasher, streams: &[Arc<StreamDef>]) -> Self {
+        let mut index = Self::default();
+        // Stream keys first: a player's entry wins if a hash is there twice.
+        for stream in streams {
+            if let Some(digest) = secret::parse_digest(&stream.stats_key_hash) {
+                index.stats_keys.insert(digest, Arc::clone(stream));
+            }
+        }
+        for stream in streams {
+            for player in &stream.player_keys {
+                if let Some(digest) = secret::parse_digest(&player.stats_key_hash) {
+                    index.stats_keys.insert(digest, Arc::clone(stream));
+                }
+                index
+                    .player_keys
+                    .insert(hasher.digest(&player.key), Arc::clone(stream));
+            }
+        }
+        index
+    }
 }
 
 impl Default for AuthSnapshot {
@@ -169,6 +210,7 @@ impl Default for AuthSnapshot {
             stats_keys: Vec::new(),
             player_stats_keys: Vec::new(),
             api_keys: Vec::new(),
+            stats_index: StatsIndex::default(),
             data_version: 0,
         }
     }
@@ -185,6 +227,7 @@ impl AuthSnapshot {
     #[must_use]
     pub fn with_hasher(mut self, hasher: Arc<secret::KeyHasher>) -> Self {
         self.hasher = hasher;
+        self.stats_index = StatsIndex::build(&self.hasher, &self.streams);
         self
     }
 
@@ -197,13 +240,30 @@ impl AuthSnapshot {
     /// Find a stream by its publisher key.
     #[must_use]
     pub fn stream_by_publisher(&self, key: &str) -> Option<&StreamDef> {
-        self.streams.iter().find(|s| s.publisher_key == key)
+        self.streams
+            .iter()
+            .find(|s| s.publisher_key == key)
+            .map(Arc::as_ref)
     }
 
     /// Find a stream by one of its player keys.
     #[must_use]
     pub fn stream_by_player(&self, key: &str) -> Option<&StreamDef> {
-        self.streams.iter().find(|s| s.has_player(key))
+        self.streams
+            .iter()
+            .find(|s| s.has_player(key))
+            .map(Arc::as_ref)
+    }
+
+    /// The stream a key presented on `/stats` belongs to: its stats key, a
+    /// player's own stats key or, with `player_keys`, a player key.
+    #[must_use]
+    pub fn stream_by_stats_key(&self, key: &str, player_keys: bool) -> Option<&Arc<StreamDef>> {
+        let digest = self.hasher.digest(key);
+        // Both maps are always asked, so which kind of key matched does not show.
+        let stats = self.stats_index.stats_keys.get(&digest);
+        let player = self.stats_index.player_keys.get(&digest);
+        player.filter(|_| player_keys).or(stats)
     }
 
     /// Resolve a stats key hash to the stream id.
@@ -260,7 +320,7 @@ impl AuthSnapshot {
 
     /// Every stream definition.
     #[must_use]
-    pub fn streams(&self) -> &[StreamDef] {
+    pub fn streams(&self) -> &[Arc<StreamDef>] {
         &self.streams
     }
 
@@ -290,7 +350,8 @@ impl AuthSnapshot {
                     .map(move |p| (p.stats_key_hash.clone(), s.id))
             })
             .collect();
-        self.streams = streams;
+        self.streams = streams.into_iter().map(Arc::new).collect();
+        self.stats_index = StatsIndex::build(&self.hasher, &self.streams);
         self
     }
 
@@ -299,18 +360,6 @@ impl AuthSnapshot {
     pub fn with_api_key(mut self, hash_hex: String, key: ApiKey) -> Self {
         self.api_keys.push((hash_hex, key));
         self
-    }
-
-    /// Raw (hash, stream id) pairs for constant-time lookup.
-    #[must_use]
-    pub fn stats_keys_public(&self) -> Vec<(String, i64)> {
-        self.stats_keys.clone()
-    }
-
-    /// Raw (hash, stream id) pairs of the players' own stats keys.
-    #[must_use]
-    pub fn player_stats_keys_public(&self) -> Vec<(String, i64)> {
-        self.player_stats_keys.clone()
     }
 
     /// Raw (hash, key) pairs. The hash never leaves the process; the API only uses
@@ -479,14 +528,32 @@ pub fn check(
     Ok(report)
 }
 
+/// Access log rows deleted per step of the retention.
+const PRUNE_STEP: u32 = 5_000;
+
 /// The store: one connection behind a mutex, plus a swappable snapshot.
 #[derive(Debug)]
 pub struct Store {
-    conn: Mutex<Connection>,
+    /// Access log rows and `last_used` updates, written in the background. First,
+    /// so that dropping the store finishes them before the connection closes.
+    audit: AuditLog,
+    /// When each API key's `last_used` was last queued.
+    keys_used: Mutex<HashMap<i64, Instant>>,
+    conn: Arc<Mutex<Connection>>,
     path: PathBuf,
     /// Hashes API and stats keys; its secret lives next to the database.
     hasher: Arc<secret::KeyHasher>,
     snapshot: arc_swap::ArcSwap<AuthSnapshot>,
+    /// The active webhook rows, so that an event on a media thread neither
+    /// waits for the database lock nor reads the disk.
+    webhooks: arc_swap::ArcSwap<Vec<WebhookRow>>,
+}
+
+/// An active webhook as stored, its secret still encrypted.
+#[derive(Debug)]
+struct WebhookRow {
+    subscription: crate::webhooks::Subscription,
+    secret_enc: Option<Vec<u8>>,
 }
 
 impl Store {
@@ -676,11 +743,15 @@ impl Store {
         report.api_keys =
             conn.query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get::<_, i64>(0))? as usize;
 
+        let conn = Arc::new(Mutex::new(conn));
         let store = Arc::new(Self {
-            conn: Mutex::new(conn),
+            audit: AuditLog::spawn(Arc::clone(&conn))?,
+            keys_used: Mutex::new(HashMap::new()),
+            conn,
             path: path.to_path_buf(),
             hasher,
             snapshot: arc_swap::ArcSwap::from_pointee(AuthSnapshot::default()),
+            webhooks: arc_swap::ArcSwap::default(),
         });
         // The snapshot must be built *after* the admin key insert above, otherwise
         // the first start would hand out a key that the running process cannot
@@ -779,8 +850,11 @@ impl Store {
             rows.collect::<Result<_, _>>()?
         };
 
+        self.reload_webhooks(&conn)?;
+        let streams: Vec<_> = streams.into_iter().map(Arc::new).collect();
         self.snapshot.store(Arc::new(AuthSnapshot {
             hasher: Arc::clone(&self.hasher),
+            stats_index: StatsIndex::build(&self.hasher, &streams),
             streams,
             stats_keys,
             player_stats_keys,
@@ -1287,25 +1361,10 @@ impl Store {
         Ok(())
     }
 
-    /// Record an API call for the access log.
-    ///
-    /// # Errors
-    /// Propagates SQLite failures; a failed audit insert must not abort the
-    /// request, so callers log and continue.
-    pub fn log_access(
-        &self,
-        api_key_id: Option<i64>,
-        endpoint: &str,
-        method: &str,
-        ip: Option<&str>,
-        status: u16,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO access_logs(api_key_id, endpoint, method, ip_address, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![api_key_id, endpoint, method, ip, status],
-        )?;
-        Ok(())
+    /// The access log queue.
+    #[must_use]
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
     }
 
     /// Delete access log rows older than `days`.
@@ -1316,12 +1375,22 @@ impl Store {
         if days == 0 {
             return Ok(0);
         }
-        let conn = self.conn.lock();
-        let removed = conn.execute(
-            "DELETE FROM access_logs WHERE at < datetime('now', ?1)",
-            params![format!("-{days} days")],
-        )?;
-        Ok(removed)
+        // In steps, so that a day's worth of statistics polls does not keep every
+        // other user of the connection waiting for the whole delete.
+        let mut removed = 0;
+        loop {
+            let conn = self.conn.lock();
+            let step = conn.execute(
+                "DELETE FROM access_logs WHERE id IN (SELECT id FROM access_logs \
+                 WHERE at < datetime('now', ?1) ORDER BY at LIMIT ?2)",
+                params![format!("-{days} days"), PRUNE_STEP],
+            )?;
+            MutexGuard::unlock_fair(conn);
+            removed += step;
+            if step < PRUNE_STEP as usize {
+                return Ok(removed);
+            }
+        }
     }
 
     /// The hasher for API and stats keys, so a caller can hash a key it
@@ -1347,16 +1416,17 @@ impl Store {
     }
 
     /// Mark an API key as used, at most once per minute per key.
-    ///
-    /// # Errors
-    /// Propagates SQLite failures.
-    pub fn touch_api_key(&self, id: i64) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE api_keys SET last_used = datetime('now') WHERE id = ?1 AND (last_used IS NULL OR last_used < datetime('now', '-60 seconds'))",
-            params![id],
-        )?;
-        Ok(())
+    pub fn api_key_used(&self, id: i64, now: Instant) {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let mut used = self.keys_used.lock();
+        let due = used
+            .get(&id)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= INTERVAL);
+        if due {
+            used.insert(id, now);
+            drop(used);
+            self.audit.key_used(id);
+        }
     }
 
     /// Update the editable fields of a stream.
@@ -1435,7 +1505,9 @@ impl Store {
     /// # Errors
     /// Propagates SQLite failures.
     pub fn stream(&self, id: i64) -> Result<Option<StreamDef>, DbError> {
-        Ok(self.snapshot().streams.iter().find(|s| s.id == id).cloned())
+        let snapshot = self.snapshot();
+        let stream = snapshot.streams.iter().find(|s| s.id == id);
+        Ok(stream.map(|s| StreamDef::clone(s)))
     }
 
     /// Flush the write-ahead log into the main database.
@@ -1492,7 +1564,9 @@ impl Store {
             "INSERT INTO webhooks(url, secret_enc, events, active) VALUES (?1, ?2, ?3, 1)",
             params![url, secret_enc, events.join(",")],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        self.reload_webhooks(&conn)?;
+        Ok(id)
     }
 
     /// List webhook subscriptions.
@@ -1524,66 +1598,74 @@ impl Store {
         if changed == 0 {
             return Err(DbError::Invalid(format!("webhook {id} does not exist")));
         }
+        self.reload_webhooks(&conn)
+    }
+
+    fn reload_webhooks(&self, conn: &Connection) -> Result<(), DbError> {
+        let mut stmt =
+            conn.prepare("SELECT id, url, secret_enc, events FROM webhooks WHERE active = 1")?;
+        let rows = stmt.query_map([], |r| {
+            let events: String = r.get(3)?;
+            Ok(WebhookRow {
+                subscription: crate::webhooks::Subscription {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    events: events.split(',').map(str::to_string).collect(),
+                    active: true,
+                },
+                secret_enc: r.get(2)?,
+            })
+        })?;
+        let rows = rows.collect::<Result<_, _>>()?;
+        self.webhooks.store(Arc::new(rows));
         Ok(())
     }
 
     /// Webhooks that want an event, with their secret decrypted.
     ///
+    /// Called on the media and accept threads, so it does not touch the database.
+    /// A subscription another process adds to the file counts from the next
+    /// [`Self::reload`], like a stream does.
+    ///
     /// A subscription whose secret cannot be decrypted is skipped and logged: a
     /// webhook that would be delivered unsigned must not be delivered at all.
-    ///
-    /// # Errors
-    /// Propagates SQLite failures.
-    pub fn webhooks_for(
-        &self,
-        kind: crate::webhooks::EventKind,
-    ) -> Result<Vec<(String, Option<Vec<u8>>)>, DbError> {
+    #[must_use]
+    pub fn webhooks_for(&self, kind: crate::webhooks::EventKind) -> Vec<(String, Option<Vec<u8>>)> {
+        let webhooks = self.webhooks.load();
+        let mut wanted = webhooks
+            .iter()
+            .filter(|w| w.subscription.wants(kind))
+            .peekable();
+        if wanted.peek().is_none() {
+            return Vec::new();
+        }
         let box_ = SecretBox::from_key_file(&self.path.with_extension("key")).ok();
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT id, url, secret_enc, events FROM webhooks WHERE active = 1")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            let (id, url, secret_enc, events) = row?;
-            let subscription = crate::webhooks::Subscription {
-                id,
-                url: url.clone(),
-                events: events.split(',').map(str::to_string).collect(),
-                active: true,
-            };
-            if !subscription.wants(kind) {
-                continue;
-            }
-            let secret = match secret_enc {
-                None => None,
-                Some(enc) => match &box_ {
-                    Some(b) => match b.open(&enc) {
-                        Ok(s) => Some(s.into_bytes()),
-                        Err(e) => {
-                            tracing::warn!(webhook = id, error = %e, "webhook secret cannot be decrypted; skipping");
-                            continue;
-                        }
-                    },
-                    None => {
-                        tracing::warn!(
-                            webhook = id,
-                            "webhook secret present but no key file; skipping"
-                        );
+        for WebhookRow {
+            subscription,
+            secret_enc,
+        } in wanted
+        {
+            let secret = match (secret_enc, &box_) {
+                (None, _) => None,
+                (Some(enc), Some(b)) => match b.open(enc) {
+                    Ok(s) => Some(s.into_bytes()),
+                    Err(e) => {
+                        tracing::warn!(webhook = subscription.id, error = %e, "webhook secret cannot be decrypted; skipping");
                         continue;
                     }
                 },
+                (Some(_), None) => {
+                    tracing::warn!(
+                        webhook = subscription.id,
+                        "webhook secret present but no key file; skipping"
+                    );
+                    continue;
+                }
             };
-            out.push((url, secret));
+            out.push((subscription.url.clone(), secret));
         }
-        Ok(out)
+        out
     }
 }
 

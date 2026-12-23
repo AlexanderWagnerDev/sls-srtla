@@ -175,7 +175,30 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
 /// Deliberately not derived `Debug`, like [`SecretBox`].
 #[derive(Clone)]
 pub struct KeyHasher {
-    key: [u8; 32],
+    /// The HMAC state after the secret went in; every hash starts from a copy.
+    keyed: Hmac<Sha256>,
+}
+
+/// HMAC-SHA-256 of a key under the server's secret, as raw bytes.
+pub type KeyDigest = [u8; 32];
+
+/// The bytes of a stored lowercase-hex hash; `None` for any other form.
+#[must_use]
+pub fn parse_digest(hash_hex: &str) -> Option<KeyDigest> {
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = hash_hex.as_bytes().as_chunks::<2>();
+    let mut digest = KeyDigest::default();
+    if !rest.is_empty() || pairs.len() != digest.len() {
+        return None;
+    }
+    for (byte, [high, low]) in digest.iter_mut().zip(pairs) {
+        *byte = nibble(*high)? << 4 | nibble(*low)?;
+    }
+    Some(digest)
 }
 
 impl std::fmt::Debug for KeyHasher {
@@ -205,13 +228,13 @@ impl KeyHasher {
                         ),
                     )
                 })?;
-                Ok((Self { key }, false))
+                Ok((Self::new(&key), false))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
                 let mut key = [0u8; 32];
                 getrandom::fill(&mut key).map_err(|_| std::io::Error::other("no CSPRNG"))?;
                 write_private(path, &key)?;
-                Ok((Self { key }, true))
+                Ok((Self::new(&key), true))
             }
             Err(e) => Err(e),
         }
@@ -226,20 +249,31 @@ impl KeyHasher {
     pub fn ephemeral() -> Self {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).expect("the OS CSPRNG is available");
-        Self { key }
+        Self::new(&key)
+    }
+
+    fn new(key: &[u8; 32]) -> Self {
+        // A 32-byte secret is padded to HMAC's 64-byte block, as RFC 2104 says.
+        let mut block = [0u8; 64];
+        block[..key.len()].copy_from_slice(key);
+        Self {
+            keyed: <Hmac<Sha256> as KeyInit>::new(&block.into()),
+        }
+    }
+
+    /// HMAC-SHA-256 of `key` under the secret.
+    #[must_use]
+    pub fn digest(&self, key: &str) -> KeyDigest {
+        let mut mac = self.keyed.clone();
+        mac.update(key.as_bytes());
+        mac.finalize().into_bytes().into()
     }
 
     /// HMAC-SHA-256 of `key` under the secret, lowercase hex.
     #[must_use]
     pub fn hash(&self, key: &str) -> String {
-        let Ok(mut mac) = <Hmac<Sha256>>::new_from_slice(&self.key) else {
-            // HMAC accepts keys of any length; this branch cannot be taken.
-            return String::new();
-        };
-        mac.update(key.as_bytes());
-        let digest = mac.finalize().into_bytes();
         let mut out = String::with_capacity(64);
-        for byte in digest {
+        for byte in self.digest(key) {
             use std::fmt::Write;
             let _ = write!(out, "{byte:02x}");
         }
@@ -471,6 +505,31 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
         assert_eq!(h, hasher.hash("ak_example"));
+    }
+
+    #[test]
+    fn a_key_hash_is_plain_hmac_sha256_under_the_secret() {
+        // Stored hashes must stay valid, so the value is pinned:
+        // printf %s sts_example | openssl dgst -sha256 -mac HMAC -macopt hexkey:0707…07
+        let hasher = KeyHasher::new(&[7; 32]);
+        let hex = "278931fffcb93063b21920b97cbb8020c74c7c4cd06845d6281dab9494558603";
+        assert_eq!(hasher.hash("sts_example"), hex);
+        assert_eq!(parse_digest(hex), Some(hasher.digest("sts_example")));
+    }
+
+    #[test]
+    fn only_64_lowercase_hex_digits_are_a_digest() {
+        assert_eq!(parse_digest(&"0f".repeat(32)), Some([0x0f; 32]));
+        for wrong in [
+            "",
+            "0f",
+            &"0f".repeat(33),
+            &"0F".repeat(32),
+            &"0g".repeat(32),
+        ] {
+            assert_eq!(parse_digest(wrong), None, "{wrong}");
+        }
+        assert_eq!(parse_digest(&"0f".repeat(32)[1..]), None, "odd length");
     }
 
     #[test]

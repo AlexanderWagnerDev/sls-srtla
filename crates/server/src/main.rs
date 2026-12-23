@@ -293,6 +293,8 @@ fn main() -> std::process::ExitCode {
     srv.shutdown();
     let _ = maintenance.join();
     rt.shutdown_timeout(Duration::from_secs(2));
+    // Requests were still answered while the server drained.
+    store.audit().flush();
     std::process::ExitCode::SUCCESS
 }
 

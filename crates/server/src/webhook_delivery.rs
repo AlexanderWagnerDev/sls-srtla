@@ -69,13 +69,7 @@ impl WebhookHandle {
         let Some(kind) = kind else {
             return;
         };
-        let subscriptions = match store.webhooks_for(kind) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot read webhook subscriptions");
-                return;
-            }
-        };
+        let subscriptions = store.webhooks_for(kind);
         if subscriptions.is_empty() {
             return;
         }

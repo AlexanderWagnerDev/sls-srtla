@@ -569,7 +569,8 @@ impl Server {
         drop(self.internal.take());
         drop(self.egress.take());
 
-        // 5. Checkpoint the WAL so a restart does not have to recover it.
+        // 5. Store the queued access log rows, then checkpoint the WAL so a restart does not have to recover it.
+        self.shared.store.audit().flush();
         if let Err(e) = self.shared.store.checkpoint() {
             tracing::warn!(error = %e, "WAL checkpoint failed");
         }
