@@ -235,7 +235,7 @@ fn main() -> std::process::ExitCode {
 
     // Bind before reporting ready: a port that is taken must stop the start, not
     // leave a server that looks healthy and has no API.
-    let api_listener = match rt.block_on(bind_api(api_listen)) {
+    let api_listener = match rt.block_on(async { server::api::bind(api_listen) }) {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!("sls-srtla: cannot bind the HTTP API on {api_listen}: {e}");
@@ -464,11 +464,6 @@ fn ctrlc_lite(handler: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Bind the HTTP API listener.
-async fn bind_api(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(addr).await
-}
-
 async fn serve_api(
     shared: Arc<server::runtime::Shared>,
     listener: tokio::net::TcpListener,
@@ -490,7 +485,7 @@ async fn serve_api(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_api, libsrt_log_level};
+    use super::libsrt_log_level;
     use tracing::level_filters::LevelFilter;
 
     #[test]
@@ -513,8 +508,8 @@ mod tests {
             .unwrap();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = taken.local_addr().unwrap();
-        assert!(rt.block_on(bind_api(addr)).is_err());
+        assert!(rt.block_on(async { server::api::bind(addr) }).is_err());
         drop(taken);
-        assert!(rt.block_on(bind_api(addr)).is_ok());
+        assert!(rt.block_on(async { server::api::bind(addr) }).is_ok());
     }
 }

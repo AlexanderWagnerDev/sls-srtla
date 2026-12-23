@@ -344,6 +344,44 @@ impl IntoResponse for Problem {
     }
 }
 
+/// Bind the API port.
+///
+/// TCP keepalive is set on the listener, and accepted connections inherit it. A
+/// client that vanished without closing (a phone that lost its network) would
+/// otherwise keep its socket and its task for as long as the server runs. The
+/// probes are answered by the peer's kernel, so a client that is only idle or
+/// slow is never cut off, however long it takes.
+///
+/// The accept queue is as long as the kernel allows (`net.core.somaxconn`, 4096
+/// on Linux). `TcpListener::bind` asks for 128: when more clients than that
+/// connect at once, for example after a restart, the kernel drops their
+/// handshakes and they wait a second or more for the retransmission.
+///
+/// # Errors
+/// Fails when the address cannot be bound.
+pub fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    const BACKLOG: u32 = 4096;
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    // A restart must not wait for old connections in TIME_WAIT. Windows gives
+    // the option another meaning: it would let two servers share the port.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    let listener = socket.listen(BACKLOG)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(IDLE)
+        .with_interval(INTERVAL);
+    if let Err(e) = socket2::SockRef::from(&listener).set_tcp_keepalive(&keepalive) {
+        tracing::warn!(error = %e, "no TCP keepalive on the HTTP API");
+    }
+    Ok(listener)
+}
+
 /// An authenticated caller.
 #[derive(Debug, Clone, Copy)]
 struct Caller {
@@ -1912,6 +1950,35 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
         req
+    }
+
+    #[tokio::test]
+    async fn a_vanished_client_is_found_by_tcp_keepalive() {
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
+    }
+
+    /// The kernel finishes a handshake as long as the accept queue has room, so
+    /// these connect although nothing accepts them. With a queue of 128 the rest
+    /// would time out. Linux only: other systems cap the queue at 128.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_burst_of_new_clients_does_not_overflow_the_accept_queue() {
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect_all = async {
+            let mut clients = Vec::new();
+            for _ in 0..400 {
+                clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+            }
+            clients.len()
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let connected = tokio::time::timeout(wait, connect_all).await;
+        assert_eq!(connected, Ok(400));
     }
 
     /// A bonded publisher with fixed values, seen through the real router.

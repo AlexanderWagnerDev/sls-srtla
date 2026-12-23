@@ -46,6 +46,7 @@ parking_lot = "0.13"
 crossbeam-channel = "0.5"
 arc-swap = "1"
 
+socket2 = "0.6"
 sha2 = "0.11"
 subtle = "2.6"
 hmac = "0.13"
