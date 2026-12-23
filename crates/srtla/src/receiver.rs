@@ -903,6 +903,8 @@ pub struct Receiver {
     rate: RateLimiter,
     next_key: u64,
     counters: Counters,
+    /// Bumped with every change of the groups or their links.
+    topology: u64,
     /// Monotonic origin for the relative one-way delay clock.
     started: Instant,
     /// Earliest moment of the next quality evaluation.
@@ -927,6 +929,7 @@ impl Receiver {
             rate,
             next_key: 0,
             counters: Counters::default(),
+            topology: 0,
             started: now,
             quality_at: now + QUALITY_PERIOD,
         }
@@ -940,6 +943,17 @@ impl Receiver {
     /// Every group the receiver knows, pending and established.
     pub fn groups(&self) -> Vec<GroupKey> {
         self.groups.keys().copied().collect()
+    }
+
+    /// Number of groups, pending ones included.
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Changes whenever a group or a link is added or removed, so a caller can
+    /// keep what it derived from them until then.
+    pub fn topology(&self) -> u64 {
+        self.topology
     }
 
     /// How many links a group has.
@@ -1093,6 +1107,7 @@ impl Receiver {
             }
             self.registered.remove(&address);
             self.counters.links_removed += 1;
+            self.topology += 1;
         }
 
         let empty_groups: Vec<GroupKey> = self
@@ -1334,6 +1349,7 @@ impl Receiver {
             return None;
         }
         group.links.insert(from, Link::new(now));
+        self.topology += 1;
         group.state = GroupState::Established;
         self.pending_sources.remove(&from);
         self.registered.insert(from, key);
@@ -1470,6 +1486,7 @@ impl Receiver {
         );
         self.pending_sources.insert(from, key);
         self.counters.groups_created += 1;
+        self.topology += 1;
         actions.push(Action::Send {
             to: from,
             datagram: packet::reg2(sender_id, &receiver_id.0).to_vec(),
@@ -1539,6 +1556,7 @@ impl Receiver {
         }
         group.links.insert(from, Link::new(now));
         self.counters.links_added += 1;
+        self.topology += 1;
         let pending_from = match group.state {
             GroupState::Pending { from, .. } => Some(from),
             GroupState::Established => None,
@@ -1564,6 +1582,7 @@ impl Receiver {
             return;
         };
         self.counters.groups_removed += 1;
+        self.topology += 1;
         self.by_receiver_id.remove(&group.receiver_id);
         for address in group.links.keys() {
             self.registered.remove(address);
@@ -1747,6 +1766,31 @@ mod tests {
         let mut datagram = vec![0u8; 16];
         datagram[0..4].copy_from_slice(&(sequence & 0x7FFF_FFFF).to_be_bytes());
         datagram
+    }
+
+    #[test]
+    fn topology_moves_with_groups_and_links_but_not_with_media() {
+        let (mut receiver, now) = harness();
+        let mut seen = receiver.topology();
+        let mut moved = |receiver: &Receiver| {
+            let before = std::mem::replace(&mut seen, receiver.topology());
+            before != receiver.topology()
+        };
+        let id = register_link(&mut receiver, addr(1), now);
+        assert!(moved(&receiver), "a new group");
+        let _ = join_link(&mut receiver, addr(1), &id, now);
+        assert!(moved(&receiver), "its first link");
+        let _ = join_link(&mut receiver, addr(2), &id, now);
+        assert!(moved(&receiver), "a second link");
+        for sequence in 0..20 {
+            let _ = handle(&mut receiver, addr(1), &data_packet(sequence), now);
+        }
+        receiver.tick(now, &mut Actions::default());
+        assert!(!moved(&receiver), "media and ticks");
+        assert_eq!(receiver.group_count(), 1);
+        receiver.tick(now + Duration::from_secs(3600), &mut Actions::default());
+        assert!(moved(&receiver), "everything timed out");
+        assert_eq!(receiver.group_count(), 0);
     }
 
     #[test]

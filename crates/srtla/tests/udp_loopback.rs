@@ -152,6 +152,36 @@ fn udp_registration_handshake() {
 }
 
 #[test]
+fn udp_topology_moves_whenever_the_bindings_do() {
+    let mut harness = Harness::new(Config::default());
+    let link = harness.link();
+    let listen = harness.listen();
+    let mut topology = harness.driver.topology();
+    let mut bindings = harness.driver.group_bindings();
+    let id = register(&mut harness.driver, &link, listen);
+    let steps: [&dyn Fn(&mut Driver); 2] = [
+        &|driver| join(driver, &link, listen, &id),
+        // The first data packet opens the upstream socket at the latest.
+        &|driver| {
+            link.send_to(&data_packet(1), listen).expect("send data");
+            pump(driver, Duration::from_millis(50));
+        },
+    ];
+    for step in steps {
+        step(&mut harness.driver);
+        let (now, bound) = (harness.driver.topology(), harness.driver.group_bindings());
+        assert!(
+            now != topology || bound == bindings,
+            "{bindings:?} -> {bound:?}"
+        );
+        (topology, bindings) = (now, bound);
+    }
+    assert_eq!(bindings.len(), 1);
+    pump(&mut harness.driver, Duration::from_millis(50));
+    assert_eq!(harness.driver.topology(), topology, "nothing changed");
+}
+
+#[test]
 fn udp_keepalive_is_echoed() {
     let mut harness = Harness::new(Config::default());
     let link = harness.link();
