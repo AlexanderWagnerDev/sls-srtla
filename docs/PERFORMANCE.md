@@ -165,6 +165,60 @@ changed and no timing-sensitive exact reorder/loss-recovery count is required.
 This is a deterministic functional regression, not a reconstruction of actual
 mobile uplink conditions or a throughput benchmark.
 
+## Statistics requests
+
+How many `/stats` and `/api/v1/stats` requests the server answers, and what they do
+to running streams.
+
+```bash
+cargo build --release -p sls-srtla --bins --examples
+python3 scripts/bench-stats.py --repeat 3 --out new.json          # all scenarios
+python3 scripts/bench-stats.py --only idle-max,mixed-max          # some of them
+python3 scripts/bench-stats.py --server /path/to/old/sls-srtla    # compare a build
+python3 scripts/bench-stats.py --soak 3600 --soak-load 5000       # long run
+```
+
+The script starts the server with its own database and rate limits off, publishes
+and plays real SRT and SRTLA streams (`media_load`) and sends the requests
+(`stats_load`) on a fixed schedule. A latency counts from the moment the request was
+due, so a server that falls behind cannot hide it.
+
+Measured on 4 vCPUs (Intel Xeon 2.1 GHz, shared with both load generators), Linux
+6.18, against 0.1.3 with the two builds taking turns. Median of three runs, lowest
+and highest in brackets:
+
+| Load | | Before | After |
+|---|---|---|---|
+| 100 clients, 1 000/s | p99 | 9.1 ms (6.0–11.1) | 2.6 ms (2.5–2.9) |
+| 500 clients, 5 000/s | p99 | 52 ms (28–739) | 12 ms (6–17) |
+| 1 000 clients, 10 000/s | p99 | 990 ms (914–1 038) | 29 ms (21–34) |
+| 5 000 clients, 50 000/s | answered/s | 6 560 (5 873–7 968) | 49 490 (49 290–49 617) |
+| 64 clients, no pause | answered/s | 13 690 (12 583–18 198) | 99 990 (91 004–113 326) |
+| the same, 500 streams configured | answered/s | 6 191 (5 441–6 938) | 100 400 (96 004–106 659) |
+| the same, 10 streams running | answered/s | 10 490 (8 662–11 580) | 65 920 (65 319–67 267) |
+| the same, `/api/v1/stats` | answered/s | 6 046 (5 326–7 028) | 21 500 (20 165–22 084) |
+| 64 clients, no pause | HTTP CPU per request | 101 µs (81–109) | 20 µs (17–21) |
+
+The streams were not affected in either build: with ten SRT and SRTLA streams and
+HTTP at its maximum, no message was lost and the p99.9 latency through the server
+stayed at 413 ms before and 420 ms after, of which 400 ms are the two configured SRT
+latencies; repeated runs of one build differ by more than that. Memory was the
+same or up to 3 MB lower, and 5 MB higher with 5 000 clients, which are now all served.
+
+What each change is worth, measured by switching one off:
+
+| Without | Effect |
+|---|---|
+| the access log queue | 90 000 → 15 000 requests/s |
+| the stats key index | 90 000 → 45 000 requests/s, 8 000 with 500 streams |
+| the longer accept queue | p99 with 1 000 new clients 29 → 827 ms |
+| the cached webhook subscriptions | an event on a media thread waits up to 13 ms (p99 8.9 ms, now 0.05 ms) while HTTP is busy |
+| the topology check in the SRTLA thread | its CPU rises from 6.2 to 7.4 % of a core with five bonded streams |
+
+The rest of a request is HTTP itself: of about 8 µs in the server's own code,
+1.4 µs are JSON. Two threads serve HTTP (`server.control_threads`); at the maximum
+they are the limit.
+
 ## What is not measured yet
 
 - Throughput on dedicated hardware with `tc netem` for loss, jitter and delay.

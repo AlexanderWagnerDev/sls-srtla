@@ -246,7 +246,7 @@ lowering the limit.
 | `create_if_missing` | `false` | Off in production: a missing file is more often a failed mount than a first start. |
 | `import_sls` | `true` | Import an existing SLS database once. |
 | `backup_before_import` | `true` | Write `streams.db.bak-<ts>` before importing. |
-| `access_log_retention_days` | `30` | `0` keeps logs forever. |
+| `access_log_retention_days` | `30` | `0` keeps logs forever. Every `/stats` and `/api/v1` request is one row of about 100 bytes, so 100 requests/s for 30 days are about 25 GB; lower it if you poll that much. |
 | `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. |
 
 Two secrets live next to the database, both 32 random bytes with mode `0600`:
