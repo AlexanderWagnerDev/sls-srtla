@@ -508,7 +508,10 @@ mod tests {
     fn a_key_hash_is_plain_hmac_sha256_under_the_secret() {
         // Stored hashes must stay valid, so the value is pinned:
         // printf %s sts_example | openssl dgst -sha256 -mac HMAC -macopt hexkey:0707…07
-        let hasher = KeyHasher::new(&[7; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streams.hashkey");
+        std::fs::write(&path, [7; 32]).unwrap();
+        let (hasher, _) = KeyHasher::from_key_file(&path, false).unwrap();
         let hex = "278931fffcb93063b21920b97cbb8020c74c7c4cd06845d6281dab9494558603";
         assert_eq!(hasher.hash("sts_example"), hex);
         assert_eq!(parse_digest(hex), Some(hasher.digest("sts_example")));

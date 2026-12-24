@@ -358,6 +358,14 @@ def line(r):
             f"lat p99.9 {f(media.get('latency_p999_ms'))} max {f(media.get('latency_max_ms'))}")
 
 
+def chosen(parser, only):
+    names = only.split(",") if only else list(SCENARIOS)
+    unknown = [n for n in names if n not in SCENARIOS]
+    if unknown:
+        parser.error(f"unknown: {unknown}; choose from {list(SCENARIOS)}")
+    return names
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", maxsplit=1)[0])
     parser.add_argument("--compare", action="store_true",
@@ -372,10 +380,7 @@ def main():
     if args.soak:
         print(json.dumps(soak(SOAKS[args.soak], args.soak_load)))
         return
-    names = args.only.split(",") if args.only else list(SCENARIOS)
-    unknown = [n for n in names if n not in SCENARIOS]
-    if unknown:
-        parser.error(f"unknown: {unknown}; choose from {list(SCENARIOS)}")
+    names = chosen(parser, args.only)
     for _ in range(args.repeat):
         for name in names:
             for build in BUILDS if args.compare else ["current"]:
