@@ -208,10 +208,10 @@ latencies; repeated runs of one build differ by more than that. Memory was the
 same or up to 3 MB lower, and 5 MB higher with 5 000 clients, which are now all served.
 
 One hour with 500 clients, 5 000 requests/s and ten running streams answered all
-17.7 million requests. The p99 stayed between 2.4 and 3.3 ms, memory was 66 MB after
-5 and 30 minutes and 68 MB at the end, and no message was lost (p99.9 latency
-405 ms). Ten seconds after the load every client socket was closed, the HTTP threads
-used no CPU, and memory was down to 33 MB. The access log had grown by 1.5 GB, see
+17.7 million requests. The p99 stayed between 2.4 and 3.3 ms, memory was 65 MB
+after 5 minutes, 64 MB after 30 and 66 MB at the end, and no message was lost (p99.9
+latency 405 ms). Ten seconds after the load every client socket was closed, the HTTP
+threads used no CPU, and memory was down to 32 MB. The access log had grown by 1.5 GB, see
 [CONFIGURATION.md](CONFIGURATION.md).
 
 What each change is worth, measured by switching one off:

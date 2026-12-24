@@ -360,10 +360,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", maxsplit=1)[0])
     parser.add_argument("--compare", action="store_true",
                         help="also run target/baseline/sls-srtla, taking turns")
-    parser.add_argument("--seconds", type=int, default=8, help="HTTP load per scenario")
+    parser.add_argument("--seconds", type=int, default=8, choices=range(3, 61),
+                        metavar="3..60", help="HTTP load per scenario")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--only", help="comma separated scenario names")
-    parser.add_argument("--soak", type=int, help="one run of this many seconds instead")
+    parser.add_argument("--soak", type=int, choices=range(20, 86401), metavar="20..86400",
+                        help="one run of this many seconds instead")
     parser.add_argument("--soak-load", choices=LEVELS, default="1000")
     args = parser.parse_args()
     if args.soak:
