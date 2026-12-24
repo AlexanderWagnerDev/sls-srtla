@@ -27,12 +27,13 @@ LEVELS=("$@")
 pick_ports() {
   python3 - <<'PY'
 import socket
-socks = []
+held = []
 ports = []
-for _ in range(6):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM,
+             socket.SOCK_DGRAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM):
+    s = socket.socket(socket.AF_INET, kind)
     s.bind(("127.0.0.1", 0))
-    socks.append(s)
+    held.append(s)
     ports.append(s.getsockname()[1])
 print(*ports)
 PY
@@ -205,8 +206,11 @@ for level in "${LEVELS[@]}"; do
   # Run in this shell (not a pipeline subshell) so child PIDs reach cleanup.
   RESULT_FILE=$(mktemp)
   if run_one "$level" > "$RESULT_FILE"; then :; else fail=1; fi
-  cat "$RESULT_FILE" >> "$OUT"
-  cat "$RESULT_FILE"
+  if ! cat "$RESULT_FILE" >> "$OUT"; then
+    echo "FAIL: cannot append results to $OUT" >&2
+    fail=1
+  fi
+  cat "$RESULT_FILE" || true
   rm -f "$RESULT_FILE"
   RESULT_FILE=""
 done

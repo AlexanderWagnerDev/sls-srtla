@@ -327,8 +327,10 @@ pub enum SecretError {
 ///
 /// Deliberately not derived `Debug`: a derived implementation on a cipher would
 /// print key material if the type is ever logged.
+#[derive(Clone)]
 pub struct SecretBox {
     cipher: ChaCha20Poly1305,
+    key: [u8; 32],
 }
 
 impl std::fmt::Debug for SecretBox {
@@ -382,15 +384,15 @@ impl SecretBox {
                 "encryption key file must contain exactly 32 bytes",
             ));
         }
-        let key = Key::try_from(bytes).map_err(|_| {
+        let key: [u8; 32] = bytes.try_into().map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "encryption key file must contain exactly 32 bytes",
             )
         })?;
-        Ok(Self {
-            cipher: ChaCha20Poly1305::new(&key),
-        })
+        let cipher_key = Key::from(key);
+        let cipher = ChaCha20Poly1305::new(&cipher_key);
+        Ok(Self { cipher, key })
     }
 
     /// Build from raw key material, for tests.
@@ -398,9 +400,16 @@ impl SecretBox {
     /// # Errors
     /// Fails when the key is not 32 bytes.
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let cipher_key = Key::from(*bytes);
         Self {
-            cipher: ChaCha20Poly1305::new(&Key::from(*bytes)),
+            cipher: ChaCha20Poly1305::new(&cipher_key),
+            key: *bytes,
         }
+    }
+
+    /// Whether two boxes hold the exact same key material.
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        bool::from(self.key.ct_eq(&other.key))
     }
 
     /// Encrypt a passphrase. Output is `nonce || ciphertext`.
@@ -472,6 +481,22 @@ pub fn redact(secret: &str) -> String {
     let keep = rest.chars().count().saturating_sub(1).min(4);
     let visible: String = rest.chars().take(keep).collect();
     format!("{prefix}{visible}…")
+}
+
+/// Validate a per-stream passphrase before any encryption key is created.
+///
+/// The listen hook sets it on the publisher's connection, so it must be one
+/// libsrt accepts (10..79 bytes): a stream with another length could never
+/// connect.
+///
+/// # Errors
+/// Returns the reason as a user-facing message.
+pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
+    if (10..=79).contains(&passphrase.len()) {
+        Ok(())
+    } else {
+        Err("passphrase must be 10..79 bytes (libsrt's limit)".into())
+    }
 }
 
 /// Strip the query string from a URL or path, keeping the path.

@@ -623,10 +623,11 @@ impl Registry {
             if state == StreamState::Draining && since >= exit_delay {
                 // Re-check under the state lock: set_publisher() and
                 // clear_publisher_if_current() change it under the same lock.
+                // Keep `last_change`: the idle timeout counts from when the
+                // stream lost its publisher, not from the draining transition.
                 let mut current = entry.state.write();
                 if *current == StreamState::Draining {
                     *current = StreamState::Gone;
-                    *entry.last_change.write() = now;
                 }
             }
             let state_now = entry.state();
@@ -992,6 +993,18 @@ mod tests {
         assert!(r.kick_stream(1));
         assert!(s.kick.load(Ordering::Relaxed));
         assert!(p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_stream_is_removed_at_idle_timeout_measured_from_publisher_disconnect() {
+        let r = Registry::new(10, Duration::from_millis(5), Duration::from_millis(20));
+        let e = r.entry(1, "pub");
+        r.set_publisher(&e, test_session());
+        r.clear_publisher(&e);
+        // Past both the exit delay and the idle timeout since the publisher left.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(r.tick(), vec![1]);
+        assert!(r.get(1).is_none());
     }
 
     #[test]

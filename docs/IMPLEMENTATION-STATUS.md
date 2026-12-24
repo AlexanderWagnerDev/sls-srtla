@@ -92,6 +92,16 @@ projects.
 
 ## Verified by running
 
+- Audit run-2 (branch `audit/run-2-fixes`, rebased on `e06f680`, 2026-12-25):
+  Linux x86_64 WSL (Ubuntu, rustc 1.100.1) — `cargo test --workspace
+  --no-fail-fast` all green, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo fmt --all -- --check`, `cargo deny check`, `scripts/docs-check.sh`,
+  `scripts/yaml-check.py` (+ self-test), the six script self-tests,
+  `scripts/conformance-check.sh` and `scripts/smoke-test.sh` passed. Locally
+  inspected only: listener-hook replacement lifetime, access-log path-key
+  redaction, and JSON extractor error shape remain open (see the run-2 audit
+  ledger; not published). Platform coverage here is Linux loopback only, not
+  mobile uplinks or macOS/Windows builds.
 - The multi-arch CI matrix (`.github/workflows/abi-matrix.yml`, Alpine
   container per platform) builds and links the server for all eight shipped
   Docker architectures: amd64, arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6

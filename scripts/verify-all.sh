@@ -25,6 +25,7 @@ step "tests (workspace)" cargo test --workspace
 step "doc tests" cargo test --workspace --doc
 step "docs match the code" bash scripts/docs-check.sh
 step "workflows are valid and pinned" python3 scripts/yaml-check.py
+step "workflow YAML self-test" python3 scripts/yaml-check.py --self-test
 step "cargo-deny (all checks)" cargo deny check
 step "REUSE compliance" reuse lint
 step "release build" cargo build --release --bin sls-srtla

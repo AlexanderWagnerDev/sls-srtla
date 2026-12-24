@@ -1720,20 +1720,29 @@ impl Store {
     #[must_use]
     pub fn webhooks_for(&self, kind: crate::webhooks::EventKind) -> Vec<(String, Option<Vec<u8>>)> {
         let webhooks = self.webhooks.load();
-        let mut wanted = webhooks
+        let wanted: Vec<&WebhookRow> = webhooks
             .iter()
-            .filter(|w| w.subscription.wants(kind))
-            .peekable();
-        if wanted.peek().is_none() {
+            .map(|row| &**row)
+            .filter(|row| row.subscription.wants(kind))
+            .collect();
+        if wanted.is_empty() {
             return Vec::new();
         }
-        let box_ = SecretBox::from_key_file(&self.path.with_extension("key")).ok();
+        // Never create the key here: an unsigned webhook needs none, and a
+        // missing key just means encrypted secrets cannot be opened.
+        let box_ = if wanted.iter().any(|row| row.secret_enc.is_some()) {
+            SecretBox::open_if_exists(&self.path.with_extension("key"))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let mut out = Vec::new();
         for row in wanted {
             let WebhookRow {
                 subscription,
                 secret_enc,
-            } = &**row;
+            } = row;
             let secret = match (secret_enc, &box_) {
                 (None, _) => None,
                 (Some(enc), Some(b)) => match b.open(enc) {

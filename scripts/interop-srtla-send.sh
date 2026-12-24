@@ -39,11 +39,12 @@ cleanup() {
 trap cleanup EXIT
 
 # Allocate every port together so none can be handed out twice.
+# API_PORT is TCP (the HTTP listener); the media ports are UDP.
 read -r API_PORT INGEST_PORT EGRESS_PORT SRTLA_PORT SENDER_SRT_PORT <<<"$(python3 - <<'PY'
 import socket
 socks, ports = [], []
-for _ in range(5):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for kind in (socket.SOCK_STREAM,) + (socket.SOCK_DGRAM,) * 4:
+    s = socket.socket(socket.AF_INET, kind)
     s.bind(("127.0.0.1", 0))
     socks.append(s)
     ports.append(s.getsockname()[1])

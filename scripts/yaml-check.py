@@ -22,6 +22,53 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fail = 0
 
 
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys instead of taking the last."""
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError as e:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark, "found unhashable key",
+                key_node.start_mark,
+            ) from e
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark,
+                f"found duplicate key {key!r}", key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def self_test():
+    bad = "version: 1\nversion: 2\nupdates: []\n"
+    try:
+        yaml.load(bad, Loader=UniqueKeySafeLoader)
+    except yaml.YAMLError:
+        pass
+    else:
+        raise AssertionError("a duplicate YAML key was accepted")
+    assert yaml.load("a: 1\nb: 2\n", Loader=UniqueKeySafeLoader) == {"a": 1, "b": 2}
+    print("yaml-check: self-test passed")
+
+
+if "--self-test" in sys.argv:
+    self_test()
+    sys.exit(0)
+
+
 def fail_with(path, message):
     global fail
     print(f"FAIL {path}: {message}")
@@ -31,7 +78,7 @@ def fail_with(path, message):
 def check_workflow(path):
     with open(path, encoding="utf-8") as f:
         try:
-            doc = yaml.safe_load(f)
+            doc = yaml.load(f, Loader=UniqueKeySafeLoader)
         except yaml.YAMLError as e:
             fail_with(path, f"invalid YAML: {e}")
             return
@@ -111,7 +158,7 @@ dependabot = os.path.join(root, ".github", "dependabot.yml")
 if os.path.exists(dependabot):
     with open(dependabot, encoding="utf-8") as f:
         try:
-            doc = yaml.safe_load(f)
+            doc = yaml.load(f, Loader=UniqueKeySafeLoader)
         except yaml.YAMLError as e:
             fail_with(dependabot, f"invalid YAML: {e}")
         else:

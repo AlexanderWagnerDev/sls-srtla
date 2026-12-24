@@ -1099,18 +1099,25 @@ async fn create_stream(
     let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, None)?;
     let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
     let key_path = state.shared.config.database.path.with_extension("key");
+    if let Some(passphrase) = body.passphrase.as_deref().filter(|p| !p.is_empty()) {
+        crate::secret::validate_passphrase(passphrase).map_err(Problem::bad_request)?;
+    }
     let needs_key = body
         .passphrase
         .as_deref()
         .is_some_and(|passphrase| !passphrase.is_empty());
     let secrets = if needs_key {
         Some(
-            crate::secret::SecretBox::from_key_file(&key_path).map_err(|e| {
-                Problem::server(format!(
-                    "cannot use the passphrase encryption key {}: {e}",
-                    key_path.display()
-                ))
-            })?,
+            state
+                .shared
+                .auth
+                .secrets_for_write(&key_path)
+                .map_err(|e| {
+                    Problem::server(format!(
+                        "cannot use the passphrase encryption key {}: {e}",
+                        key_path.display()
+                    ))
+                })?,
         )
     } else {
         None
@@ -1142,9 +1149,6 @@ async fn create_stream(
             }
             other => store_problem(other),
         })?;
-    if let Some(secrets) = secrets {
-        state.shared.auth.install_secrets(secrets);
-    }
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok((
         StatusCode::CREATED,
@@ -1214,6 +1218,14 @@ async fn patch_stream(
         return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
     }
     let key_path = state.shared.config.database.path.with_extension("key");
+    if let Some(passphrase) = body
+        .passphrase
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .filter(|p| !p.is_empty())
+    {
+        crate::secret::validate_passphrase(passphrase).map_err(Problem::bad_request)?;
+    }
     let needs_key = body
         .passphrase
         .as_ref()
@@ -1221,12 +1233,16 @@ async fn patch_stream(
         .is_some_and(|passphrase| !passphrase.is_empty());
     let secrets = if needs_key {
         Some(
-            crate::secret::SecretBox::from_key_file(&key_path).map_err(|e| {
-                Problem::server(format!(
-                    "cannot use the passphrase encryption key {}: {e}",
-                    key_path.display()
-                ))
-            })?,
+            state
+                .shared
+                .auth
+                .secrets_for_write(&key_path)
+                .map_err(|e| {
+                    Problem::server(format!(
+                        "cannot use the passphrase encryption key {}: {e}",
+                        key_path.display()
+                    ))
+                })?,
         )
     } else {
         None
@@ -1245,9 +1261,6 @@ async fn patch_stream(
             secrets.as_ref(),
         )
         .map_err(store_problem)?;
-    if let Some(secrets) = secrets {
-        state.shared.auth.install_secrets(secrets);
-    }
     state.shared.auth.reload(state.shared.store.snapshot());
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot

@@ -189,16 +189,22 @@ def main(root: str, skip_missing: bool = False) -> int:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
-        # Moblin changed its mixer startup from setRunning to updateMixerTimer.
-        # Support both pinned revisions without skipping the simulator audio patch.
-        if rel == AUDIO_UNIT and old not in text:
-            alternate = old.replace("self.mixer?.setRunning(true)", "self.updateMixerTimer()")
-            if alternate in text:
-                old = alternate
-                new = new.replace("self.mixer?.setRunning(true)", "self.updateMixerTimer()")
-        if new in text:
+        alt_old = alt_new = None
+        if rel == AUDIO_UNIT:
+            # Moblin changed its mixer startup from setRunning to
+            # updateMixerTimer. Support both pinned revisions and recognize
+            # either already-patched form on a rerun.
+            alt_old = old.replace(
+                "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+            )
+            alt_new = new.replace(
+                "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+            )
+        if new in text or (alt_new is not None and alt_new in text):
             print(f"{path}: already patched, skipped")
             continue
+        if alt_old is not None and alt_old in text:
+            old, new = alt_old, alt_new
         if old not in text:
             if skip_missing:
                 print(f"{path}: patch no longer applies, skipped")
@@ -213,29 +219,37 @@ def main(root: str, skip_missing: bool = False) -> int:
 
 def self_test() -> int:
     """Every patch is idempotent: a second run leaves the tree unchanged."""
-    with tempfile.TemporaryDirectory() as root:
-        by_file = {}
-        for rel, old, _new in PATCHES:
-            by_file.setdefault(rel, []).append(old)
-        for rel, olds in by_file.items():
-            path = os.path.join(root, rel)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(olds) + "\n")
-        with contextlib.redirect_stdout(io.StringIO()):
-            if main(root) != 0:
-                return 1
-        after_first = {}
-        for rel in by_file:
-            with open(os.path.join(root, rel), encoding="utf-8") as f:
-                after_first[rel] = f.read()
-        with contextlib.redirect_stdout(io.StringIO()):
-            if main(root) != 0:
-                return 1
-        for rel, text in after_first.items():
-            with open(os.path.join(root, rel), encoding="utf-8") as f:
-                if f.read() != text:
+    for alternate_audio in (False, True):
+        with tempfile.TemporaryDirectory() as root:
+            by_file = {}
+            for rel, old, _new in PATCHES:
+                if rel == AUDIO_UNIT and alternate_audio:
+                    old = old.replace(
+                        "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+                    )
+                by_file.setdefault(rel, []).append(old)
+            for rel, olds in by_file.items():
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(olds) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                if main(root) != 0:
                     return 1
+            after_first = {}
+            for rel in by_file:
+                with open(os.path.join(root, rel), encoding="utf-8") as f:
+                    after_first[rel] = f.read()
+            with contextlib.redirect_stdout(io.StringIO()):
+                if main(root) != 0:
+                    return 1
+            for rel, text in after_first.items():
+                with open(os.path.join(root, rel), encoding="utf-8") as f:
+                    if f.read() != text:
+                        return 1
+            audio_text = after_first[AUDIO_UNIT]
+            if alternate_audio and "updateMixerTimer()" not in audio_text:
+                return 1
     print("patch-moblin-source: self-test passed")
     return 0
 

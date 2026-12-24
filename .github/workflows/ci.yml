@@ -102,7 +102,7 @@ jobs:
       - run: bash scripts/docs-check.sh
       # A broken workflow is invisible until it is pushed, and a tag-pinned action
       # can move under us. Both are checked here.
-      - run: 'pip install --only-binary=:all: pyyaml==6.0.5 && python3 scripts/yaml-check.py'
+      - run: 'pip install --only-binary=:all: pyyaml==6.0.5 && python3 scripts/yaml-check.py --self-test && python3 scripts/yaml-check.py'
       # Which uploaded app file the interop matrix picks (plain name, highest
       # version, directory listings).
       - run: python3 scripts/stage-android-app.py --self-test

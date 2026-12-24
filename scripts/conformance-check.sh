@@ -12,11 +12,12 @@ cleanup() { [[ -n "${PID:-}" ]] && kill -9 "$PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 # Allocate all four ports together so no port is handed out twice.
+# The API is TCP; the three SRT/SRTLA listeners are UDP.
 read -r API ING EGR SRTLA <<<"$(python3 - <<'PY'
 import socket
 socks, ports = [], []
-for _ in range(4):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM):
+    s = socket.socket(socket.AF_INET, kind)
     s.bind(("127.0.0.1", 0))
     socks.append(s)
     ports.append(s.getsockname()[1])

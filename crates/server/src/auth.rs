@@ -177,12 +177,41 @@ impl Auth {
         }
     }
 
-    /// Install the passphrase encryption key after it is first created.
+    /// Return the passphrase key for a write, creating it once under the
+    /// cache lock when absent.
     ///
-    /// The API mints `streams.key` when the first passphrase is stored; the
-    /// media path must see it immediately, not only after a restart.
-    pub fn install_secrets(&self, secrets: secret::SecretBox) {
-        *self.secrets.write() = Some(secrets);
+    /// Existing ciphertext depends on the first key: once loaded, a cached key
+    /// is kept even if the file was replaced or removed, and concurrent first
+    /// writes share one initialized key instead of racing on file creation.
+    ///
+    /// # Errors
+    /// Fails when a key file must be created or an existing file is unreadable
+    /// or malformed.
+    pub fn secrets_for_write(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<secret::SecretBox, std::io::Error> {
+        let cached = self.secrets.read().as_ref().cloned();
+        if let Some(cached) = cached {
+            return match secret::SecretBox::open_if_exists(path)? {
+                Some(on_disk) if cached.same_key(&on_disk) => Ok(cached),
+                Some(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the passphrase key file changed while the server is running",
+                )),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the passphrase key file disappeared while the server is running",
+                )),
+            };
+        }
+        let mut guard = self.secrets.write();
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+        let secrets = secret::SecretBox::from_key_file(path)?;
+        *guard = Some(secrets.clone());
+        Ok(secrets)
     }
 
     /// Replace the snapshot. Called after every write and on external changes.
@@ -411,6 +440,32 @@ mod tests {
 
     fn ip() -> IpAddr {
         "198.51.100.9".parse().unwrap()
+    }
+
+    #[test]
+    fn concurrent_first_passphrase_writes_share_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streams.key");
+        let a = Arc::new(auth());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let a = Arc::clone(&a);
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let secret = a.secrets_for_write(&path).expect("initialized key");
+                    secret.seal("passphrase").unwrap()
+                })
+            })
+            .collect();
+        let sealed: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let shared = a.secrets_for_write(&path).unwrap();
+        for bytes in sealed {
+            assert_eq!(shared.open(&bytes).unwrap(), "passphrase");
+        }
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
     }
 
     #[test]

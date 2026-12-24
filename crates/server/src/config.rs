@@ -483,12 +483,15 @@ impl Config {
             ));
         }
 
-        if self.egress.listen == self.ingest.listen {
+        if self.ingest.listen.port() != 0 && self.egress.listen == self.ingest.listen {
             return Err(ConfigError::Invalid(
                 "ingest.listen and egress.listen are the same address".into(),
             ));
         }
-        if self.srtla.enabled && self.srtla.listen == self.ingest.listen {
+        if self.srtla.enabled
+            && self.ingest.listen.port() != 0
+            && self.srtla.listen == self.ingest.listen
+        {
             return Err(ConfigError::Invalid(
                 "srtla.listen collides with ingest.listen".into(),
             ));
@@ -678,6 +681,16 @@ mod tests {
             cfg.validate().is_err(),
             "equal explicit listeners are a clash"
         );
+    }
+
+    #[test]
+    fn equal_ephemeral_listeners_are_not_a_collision() {
+        let mut cfg = Config::default();
+        cfg.ingest.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.egress.listen = cfg.ingest.listen;
+        cfg.srtla.listen = cfg.ingest.listen;
+        cfg.validate()
+            .expect("port 0 is assigned a distinct port by the OS per listener");
     }
 
     #[test]

@@ -58,8 +58,12 @@ def version_key(name):
     (`1.1.53`) instead, and keep the tail so prerelease numbers break ties.
     """
     match = _VERSION.search(name)
-    start = match.start() if match else len(name) - len(name.lstrip("0123456789"))
-    return natural_key(name[start:])
+    if match:
+        return natural_key(name[match.start():])
+    # A single-number version (`IRL-Pro_9`): skip leading non-digits so 9
+    # sorts numerically against 10 rather than comparing name text.
+    first_digit = name.find(next((c for c in name if c.isdigit()), ""))
+    return natural_key(name[first_digit:] if first_digit >= 0 else name)
 
 
 def plain_names(names):
@@ -319,6 +323,8 @@ def self_test():
     # The alias's own digit (`IRL4YOU`) must not outrank the real version.
     assert choose([irl4you, "IRL4YOU+Cam_1.1.9_APKPure.apk"], i4_names, i4_pat) == irl4you
     assert choose(["IRL4YOU-Cam_1.1.9.apk", "IRL4YOU+Cam_1.1.53.apk"], i4_names, i4_pat) == "IRL4YOU+Cam_1.1.53.apk"
+    # Single-number versions sort numerically against dotted ones.
+    assert choose(["IRL-Pro_9.apk", "IRL-Pro_10.0.apk"], names, pat) == "IRL-Pro_10.0.apk"
     assert choose(["IRL4YOU+Cam-+IRL+Streaming+App_1.1.9_APKPure.apk", irl4you], i4_names, i4_pat) == irl4you
     assert choose([irl4you, "IRL4YOU.apk"], i4_names, i4_pat) == "IRL4YOU.apk"
     assert choose([irl4you], *whatever) is None
