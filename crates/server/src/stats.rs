@@ -546,7 +546,7 @@ impl SrtSample {
         let loss = now.loss.saturating_sub(prev.loss);
         let drop = now.drop.saturating_sub(prev.drop);
         let expected = unique.saturating_add(loss);
-        let pct = |part: u64| (expected > 0).then(|| part as f64 * 100.0 / expected as f64);
+        let pct = |part: u64| (expected > 0).then_some(part as f64 * 100.0 / expected as f64);
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
         Self {
             loss_total: now.loss,
