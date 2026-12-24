@@ -8,7 +8,7 @@ samples the server process from /proc. Linux only, standard library only.
     cargo build --release --bin sls-srtla --example stats_load --example media_load
     python3 scripts/bench-stats.py > results.jsonl               # every scenario
     python3 scripts/bench-stats.py --only idle-1000,srtla-1      # some of them
-    python3 scripts/bench-stats.py --soak 3600 > soak.jsonl      # one long run
+    python3 scripts/bench-stats.py --soak 1h > soak.jsonl        # one long run
 
 Every result is one line of JSON on stdout, with a summary on stderr. With
 `--compare`, each scenario also runs with an older build that was copied to
@@ -40,6 +40,8 @@ LEVELS = {
     "10": (1, 10), "100": (10, 100), "1000": (100, 1000), "5000": (500, 5000),
     "10000": (1000, 10000), "50000": (5000, 50000), "max": (64, 0),
 }
+# How long a soak runs, in seconds.
+SOAKS = {"1m": 60, "5m": 300, "30m": 1800, "1h": 3600, "6h": 21600, "24h": 86400}
 
 
 def scenario(streams=(), players=1, load="1000", path="one", loss=0, reorder=0,
@@ -360,16 +362,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", maxsplit=1)[0])
     parser.add_argument("--compare", action="store_true",
                         help="also run target/baseline/sls-srtla, taking turns")
-    parser.add_argument("--seconds", type=int, default=8, choices=range(3, 61),
-                        metavar="3..60", help="HTTP load per scenario")
+    parser.add_argument("--quick", action="store_true",
+                        help="3 instead of 8 seconds of HTTP load per scenario")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--only", help="comma separated scenario names")
-    parser.add_argument("--soak", type=int, choices=range(20, 86401), metavar="20..86400",
-                        help="one run of this many seconds instead")
+    parser.add_argument("--soak", choices=SOAKS, help="one long run instead")
     parser.add_argument("--soak-load", choices=LEVELS, default="1000")
     args = parser.parse_args()
     if args.soak:
-        print(json.dumps(soak(args.soak, args.soak_load)))
+        print(json.dumps(soak(SOAKS[args.soak], args.soak_load)))
         return
     names = args.only.split(",") if args.only else list(SCENARIOS)
     unknown = [n for n in names if n not in SCENARIOS]
@@ -378,7 +379,7 @@ def main():
     for _ in range(args.repeat):
         for name in names:
             for build in BUILDS if args.compare else ["current"]:
-                result = measure(build, name, args.seconds)
+                result = measure(build, name, 3 if args.quick else 8)
                 print(json.dumps(result), flush=True)
                 print(line(result), file=sys.stderr, flush=True)
 

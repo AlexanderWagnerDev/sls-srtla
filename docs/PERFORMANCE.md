@@ -175,7 +175,7 @@ cargo build --release -p sls-srtla --bins --examples
 python3 scripts/bench-stats.py --repeat 3 > results.jsonl         # all scenarios
 python3 scripts/bench-stats.py --only idle-max,mixed-max          # some of them
 python3 scripts/bench-stats.py --compare --repeat 3 > both.jsonl  # against an older build
-python3 scripts/bench-stats.py --soak 3600 --soak-load 5000       # long run
+python3 scripts/bench-stats.py --soak 1h --soak-load 5000         # long run
 ```
 
 The script starts the server with its own database and rate limits off, publishes
