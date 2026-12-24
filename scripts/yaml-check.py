@@ -9,6 +9,7 @@ It uses only the standard library plus PyYAML, and reports clearly when PyYAML i
 missing instead of failing obscurely.
 """
 import os
+import re
 import sys
 
 try:
@@ -88,11 +89,15 @@ def check_workflow(path):
             # Locally referenced scripts must exist.
             if "run" in step:
                 run = str(step["run"])
-                for token in run.split():
-                    if token.endswith(".sh") and "/" in token and not token.startswith("-"):
-                        candidate = os.path.join(root, token)
+                for token in re.findall(r"[^\s'\"();|&]+", run):
+                    token = token.rstrip(".,:;")
+                    if "scripts/" not in token:
+                        continue
+                    rel = token[token.index("scripts/"):]
+                    if rel.endswith((".sh", ".py", ".js")):
+                        candidate = os.path.join(root, rel)
                         if not os.path.exists(candidate):
-                            fail_with(path, f"script '{token}' does not exist")
+                            fail_with(path, f"script '{rel}' does not exist")
     print(f"ok   {os.path.relpath(path, root)}")
 
 
@@ -101,6 +106,24 @@ if os.path.isdir(workflows):
     for name in sorted(os.listdir(workflows)):
         if name.endswith((".yml", ".yaml")):
             check_workflow(os.path.join(workflows, name))
+
+dependabot = os.path.join(root, ".github", "dependabot.yml")
+if os.path.exists(dependabot):
+    with open(dependabot, encoding="utf-8") as f:
+        try:
+            doc = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            fail_with(dependabot, f"invalid YAML: {e}")
+        else:
+            if (
+                not isinstance(doc, dict)
+                or doc.get("version") != 2
+                or not isinstance(doc.get("updates"), list)
+                or not doc["updates"]
+            ):
+                fail_with(dependabot, "must have version: 2 and a non-empty updates list")
+            else:
+                print(f"ok   {os.path.relpath(dependabot, root)}")
 
 for extra in ["deny.toml", "REUSE.toml"]:
     pass  # TOML, not YAML; covered by cargo-deny and reuse lint.

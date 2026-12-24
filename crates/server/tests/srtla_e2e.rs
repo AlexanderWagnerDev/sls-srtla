@@ -353,6 +353,11 @@ fn the_internal_srtla_listener_rejects_a_publisher_over_the_latency_maximum() {
         entry.publisher.read().is_none(),
         "the internal listener accepted a publisher above ingest.max_latency_ms"
     );
+    assert!(
+        server.srtla_status().bindings().is_empty(),
+        "a handshake rejected at accept must not keep the stream bound to its group: {:?}",
+        server.srtla_status().bindings()
+    );
 
     // Positive control: the same path accepts 500 ms, so the rejection above
     // was the latency gate and not the SRTLA peer rule.

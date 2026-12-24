@@ -65,7 +65,7 @@ echo "== health"
 curl -fsS "http://127.0.0.1:$PORT_API/healthz" | tee "$WORK/health.json"
 grep -q '"status":"ok"' "$WORK/health.json"
 
-ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/out.log" | head -1)
+ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/out.log" | head -1 || true)
 if [[ -z "$ADMIN" ]]; then echo "no admin key in the log"; cat "$WORK/out.log"; exit 1; fi
 
 echo
@@ -97,7 +97,8 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/stats"
 [[ "$code" = "404" ]] || { echo "expected 404, got $code"; exit 1; }
 
 echo "== metrics"
-curl -fsS "http://127.0.0.1:$PORT_API/metrics" | tee "$WORK/metrics.txt" | head -5
+curl -fsS "http://127.0.0.1:$PORT_API/metrics" > "$WORK/metrics.txt"
+head -5 "$WORK/metrics.txt"
 grep -q '# TYPE srt_server_up gauge' "$WORK/metrics.txt"
 
 echo

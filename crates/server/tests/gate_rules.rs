@@ -17,7 +17,7 @@ use server::egress::{Egress, PlayerGate};
 use server::ingest::{GateKind, PublisherGate};
 use server::registry::Registry;
 use server::srtla_glue::RealPeer;
-use srt::HandshakeInfo;
+use srt::{HandshakeInfo, Socket};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -463,6 +463,48 @@ fn a_replacement_keeps_the_slot_while_the_old_publisher_leaves_during_the_check(
     flapper.join().unwrap();
 }
 
+#[test]
+fn concurrent_free_handshakes_do_not_bypass_the_takeover_policy() {
+    for policy in [0, 1] {
+        let (g, registry) = gate_over(vec![stream_with(1, "live_takeover", policy)], 10);
+        // Both hooks run while no publisher is registered yet.
+        let first = g
+            .authenticate(&on(1, "198.51.100.9:5000", "live_takeover"))
+            .unwrap();
+        let second = g
+            .authenticate(&on(2, "198.51.100.10:5000", "live_takeover"))
+            .unwrap();
+        let counters = Arc::new(server::stats::StreamCounters::default());
+        server::ingest::hand_off(
+            &[],
+            &first,
+            srt::Socket::new().unwrap(),
+            &registry,
+            Arc::clone(&counters),
+        );
+        server::ingest::hand_off(
+            &[],
+            &second,
+            srt::Socket::new().unwrap(),
+            &registry,
+            Arc::clone(&counters),
+        );
+        let entry = registry.get(1).expect("entry");
+        let current = entry
+            .publisher
+            .read()
+            .as_ref()
+            .cloned()
+            .expect("the first publisher must stay registered");
+        assert_eq!(
+            current.peer_ip.to_string(),
+            "198.51.100.9",
+            "policy {policy} must not be bypassed by two in-flight handshakes"
+        );
+        assert!(!current.kick.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 /// A player for a stream that is not live is told 404, whether the stream was
 /// never published since start or its publisher has left. 503 is reserved for a
 /// server-side fault, so a player retrying an offline stream does not look like
@@ -522,4 +564,78 @@ fn the_player_listener_carries_the_configured_player_latency() {
         config.egress.latency_ms as i32,
         "the listener must carry egress.latency_ms, not ingest.latency_ms"
     );
+}
+
+/// A player's `latency=` request must reach the socket before its handshake
+/// completes; changing latency on an accepted socket is refused by libsrt.
+#[test]
+fn a_player_latency_request_reaches_the_accepted_socket() {
+    let config = Config::default();
+    assert_eq!(config.egress.latency_ms, 2000);
+    let auth = auth_over(vec![stream()]);
+    let registry = Arc::new(Registry::new(
+        10,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ));
+    let publisher_gate = PublisherGate::new(
+        Arc::clone(&auth),
+        Arc::clone(&registry),
+        RealPeer::new(),
+        GateKind::Public,
+        10,
+    );
+    let accepted = publisher_gate
+        .authenticate(&on(1, "198.51.100.9:5000", "live_test_a"))
+        .unwrap();
+    let _entry = go_live(&registry, &accepted);
+    let players = Arc::new(PlayerGate::new(
+        auth,
+        Arc::clone(&registry),
+        10,
+        config.egress.latency_ms,
+        config.egress.min_latency_ms,
+        config.egress.max_latency_ms,
+        10,
+    ));
+    let egress = Egress::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &config.egress_options(),
+        8,
+        players,
+    )
+    .expect("player listener binds");
+    let addr = egress.local_addr().unwrap();
+
+    let caller = Socket::new().unwrap();
+    caller
+        .set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)
+        .unwrap();
+    caller.set_int(srt::ffi::SRTO_RCVLATENCY, 120).unwrap();
+    caller.set_int(srt::ffi::SRTO_PEERLATENCY, 120).unwrap();
+    caller
+        .set_string(srt::ffi::SRTO_STREAMID, "play_a?latency=1000")
+        .unwrap();
+    caller.set_bool(srt::ffi::SRTO_RCVSYN, false).unwrap();
+    caller.set_bool(srt::ffi::SRTO_SNDSYN, false).unwrap();
+    caller.set_int(srt::ffi::SRTO_CONNTIMEO, 2000).unwrap();
+    caller.connect(&addr).expect("connect syscall failed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let (socket, accepted, _) = loop {
+        match egress.accept() {
+            Ok(accepted) => break accepted,
+            Err(e) if e.is(srt::ffi::SRT_EASYNCRCV) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    assert_eq!(accepted.player_key, "play_a");
+    assert_eq!(accepted.latency_ms, 1000);
+    assert_eq!(
+        socket.get_int(srt::ffi::SRTO_RCVLATENCY).unwrap(),
+        1000,
+        "the requested player latency must be set on the accepted socket"
+    );
+    assert_eq!(socket.get_int(srt::ffi::SRTO_PEERLATENCY).unwrap(), 1000);
 }

@@ -12,8 +12,11 @@ Usage: patch-moblin-source.py [--skip-missing] <Moblin checkout>
 follows decides whether anything is still broken.
 """
 
+import contextlib
+import io
 import os
 import sys
+import tempfile
 
 SCENE_EDITOR = "Moblin/View/ControlBar/QuickButton/SceneEditor/SceneEditorView.swift"
 WEBSOCKET = "Moblin/Various/Network/WebSocketClient.swift"
@@ -193,8 +196,8 @@ def main(root: str, skip_missing: bool = False) -> int:
             if alternate in text:
                 old = alternate
                 new = new.replace("self.mixer?.setRunning(true)", "self.updateMixerTimer()")
-        if skip_missing and new in text:
-            print(f"{path}: already fixed upstream, skipped")
+        if new in text:
+            print(f"{path}: already patched, skipped")
             continue
         if old not in text:
             if skip_missing:
@@ -208,8 +211,39 @@ def main(root: str, skip_missing: bool = False) -> int:
     return 0
 
 
+def self_test() -> int:
+    """Every patch is idempotent: a second run leaves the tree unchanged."""
+    with tempfile.TemporaryDirectory() as root:
+        by_file = {}
+        for rel, old, _new in PATCHES:
+            by_file.setdefault(rel, []).append(old)
+        for rel, olds in by_file.items():
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(olds) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            if main(root) != 0:
+                return 1
+        after_first = {}
+        for rel in by_file:
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                after_first[rel] = f.read()
+        with contextlib.redirect_stdout(io.StringIO()):
+            if main(root) != 0:
+                return 1
+        for rel, text in after_first.items():
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                if f.read() != text:
+                    return 1
+    print("patch-moblin-source: self-test passed")
+    return 0
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args == ["--self-test"]:
+        raise SystemExit(self_test())
     skip = "--skip-missing" in args
     args = [a for a in args if a != "--skip-missing"]
     if len(args) != 1:

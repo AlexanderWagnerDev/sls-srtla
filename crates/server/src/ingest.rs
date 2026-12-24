@@ -36,6 +36,8 @@ pub struct AcceptedPublisher {
     /// True when the publisher arrived through the internal SRTLA listener;
     /// its socket uses the bonded reorder hold floor.
     pub via_srtla: bool,
+    /// Loopback port of the internal SRTLA connection, when `via_srtla`.
+    pub loopback_port: Option<u16>,
     /// `SRTO_RCVLATENCY` negotiated on the accepted socket, in milliseconds.
     /// `None` when it could not be read; the stats then use the configured value.
     pub negotiated_latency_ms: Option<u32>,
@@ -123,8 +125,8 @@ impl PublisherGate {
         }
 
         let peer = info.peer.ok_or(RejectReason::Forbidden)?;
-        let (peer_ip, via_srtla) = match self.kind {
-            GateKind::Public => (peer.ip(), false),
+        let (peer_ip, via_srtla, loopback_port) = match self.kind {
+            GateKind::Public => (peer.ip(), false, None),
             GateKind::Internal => {
                 // The internal listener is loopback-only; anything else reaching
                 // it would mean a misconfiguration, and is refused.
@@ -132,7 +134,7 @@ impl PublisherGate {
                     return Err(RejectReason::Forbidden);
                 }
                 match self.real_peer.primary(peer) {
-                    Some(ip) => (ip, true),
+                    Some(ip) => (ip, true, Some(peer.port())),
                     // A loopback peer with no group is a local process abusing the
                     // internal port, not an SRTLA publisher.
                     None => return Err(RejectReason::Forbidden),
@@ -169,12 +171,9 @@ impl PublisherGate {
                     self.registry.release_publisher_slot(info.socket);
                     return Err(RejectReason::NotFound);
                 };
-                // Bind the group's port to the stream so `stats.v1` can report
-                // its links. Only the internal gate reaches here with `via_srtla`,
-                // and only then is the port meaningful.
-                if via_srtla && let Some(status) = &self.srtla_status {
-                    status.bind_stream(peer.port(), stream.id);
-                }
+                // Bind the group's port to the stream only after the handshake
+                // is accepted below, so a refused key exchange or latency check
+                // cannot leave stale link statistics behind.
                 Ok(AcceptedPublisher {
                     stream,
                     peer_ip,
@@ -186,6 +185,7 @@ impl PublisherGate {
                         publisher_key
                     },
                     via_srtla,
+                    loopback_port,
                     negotiated_latency_ms: None,
                 })
             }
@@ -204,6 +204,13 @@ impl PublisherGate {
     /// connection was closed after accept.
     pub fn release_slot(&self, socket: i32) {
         self.registry.release_publisher_slot(socket);
+    }
+
+    /// Attribute an accepted internal SRTLA connection to its stream.
+    fn bind_stream(&self, loopback_port: u16, stream_id: i64) {
+        if let Some(status) = &self.srtla_status {
+            status.bind_stream(loopback_port, stream_id);
+        }
     }
 }
 
@@ -334,6 +341,9 @@ impl Ingest {
                     );
                 }
             }
+            if let Some(port) = accepted.loopback_port {
+                self.gate.bind_stream(port, accepted.stream.id);
+            }
             return Ok((socket, accepted, peer));
         }
     }
@@ -359,6 +369,7 @@ pub fn publisher_session(
         peer_ip: accepted.peer_ip,
         started: Instant::now(),
         worker,
+        via_srtla: accepted.via_srtla,
         bytes_received: AtomicU64::new(0),
         packets_received: AtomicU64::new(0),
         rtt_ms: AtomicU64::new(0),
@@ -396,7 +407,15 @@ pub fn hand_off(
     let worker = worker_of(&accepted.stream.publisher_key, workers.len());
     let entry = registry.entry(accepted.stream.id, &accepted.stream.publisher_key);
     let session = publisher_session(accepted, worker, &counters);
-    registry.set_publisher(&entry, Arc::clone(&session));
+    if !registry.try_set_publisher(
+        &entry,
+        Arc::clone(&session),
+        accepted.peer_ip,
+        accepted.stream.takeover,
+    ) {
+        let _ = socket.close();
+        return;
+    }
     if let Some(handle) = workers.get(worker) {
         handle.send(crate::worker::Command::AddPublisher {
             entry,

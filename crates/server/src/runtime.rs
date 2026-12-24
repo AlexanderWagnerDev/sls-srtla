@@ -278,6 +278,7 @@ impl Server {
         let api_runtime = Arc::new(arc_swap::ArcSwap::from_pointee(
             crate::config::ApiRuntime::from_config(&config),
         ));
+        let shared_srtla = config.srtla.enabled.then(|| Arc::clone(&srtla_status));
 
         Ok(Self {
             shared: Arc::new(Shared {
@@ -289,7 +290,7 @@ impl Server {
                 counters: Arc::clone(&counters),
                 started: Instant::now(),
                 draining,
-                srtla: None,
+                srtla: shared_srtla,
                 webhooks: None,
                 api_runtime,
             }),
@@ -332,15 +333,24 @@ impl Server {
         if next.egress.listen != before.egress.listen {
             needs_restart.push("egress.listen");
         }
-        if next.srtla.listen != before.srtla.listen || next.srtla.enabled != before.srtla.enabled {
+        if next.srtla.listen != before.srtla.listen
+            || next.srtla.enabled != before.srtla.enabled
+            || next.srtla.internal_port != before.srtla.internal_port
+        {
             needs_restart.push("srtla");
         }
         if next.api.listen != before.api.listen {
             needs_restart.push("api.listen");
         }
+        if next.api.max_body_bytes != before.api.max_body_bytes {
+            needs_restart.push("api.max_body_bytes");
+        }
         if next.ingest.latency_ms != before.ingest.latency_ms
             || next.ingest.max_latency_ms != before.ingest.max_latency_ms
+            || next.ingest.peer_latency_ms != before.ingest.peer_latency_ms
             || next.egress.latency_ms != before.egress.latency_ms
+            || next.egress.min_latency_ms != before.egress.min_latency_ms
+            || next.egress.max_latency_ms != before.egress.max_latency_ms
             || next.ingest.passphrase != before.ingest.passphrase
         {
             needs_restart.push("latency or passphrase");
@@ -350,11 +360,59 @@ impl Server {
         {
             needs_restart.push("ingest.loss_max_ttl or ingest.loss_report_max_ms");
         }
+        if next.ingest.max_bitrate_kbps != before.ingest.max_bitrate_kbps
+            || next.ingest.payload_size != before.ingest.payload_size
+            || next.ingest.allow_unencrypted != before.ingest.allow_unencrypted
+            || next.ingest.peer_idle_timeout_ms != before.ingest.peer_idle_timeout_ms
+            || next.ingest.max_streams != before.ingest.max_streams
+            || next.ingest.backlog != before.ingest.backlog
+            || next.egress.backlog != before.egress.backlog
+        {
+            needs_restart.push("ingest listener options or backlog");
+        }
+        if next.egress.max_players_per_stream != before.egress.max_players_per_stream
+            || next.egress.max_players_total != before.egress.max_players_total
+            || next.egress.slow_player_drop_ratio != before.egress.slow_player_drop_ratio
+            || next.egress.slow_player_window != before.egress.slow_player_window
+        {
+            needs_restart.push("egress limits");
+        }
+        if next.limits.max_bitrate_kbps != before.limits.max_bitrate_kbps
+            || next.limits.bitrate_window != before.limits.bitrate_window
+            || next.limits.bitrate_action != before.limits.bitrate_action
+        {
+            needs_restart.push("limits");
+        }
         if next.server.worker_threads != before.server.worker_threads {
             needs_restart.push("server.worker_threads");
         }
-        if next.egress.latency_ms != before.egress.latency_ms {
-            needs_restart.push("egress.latency_ms");
+        if next.server.control_threads != before.server.control_threads
+            || next.server.shutdown_grace != before.server.shutdown_grace
+            || next.server.webhook_queue != before.server.webhook_queue
+        {
+            needs_restart.push("server thread or shutdown settings");
+        }
+        let receiver_changed = next.srtla.receiver.max_links_per_group
+            != before.srtla.receiver.max_links_per_group
+            || next.srtla.receiver.max_groups != before.srtla.receiver.max_groups
+            || next.srtla.receiver.link_timeout != before.srtla.receiver.link_timeout
+            || next.srtla.receiver.group_timeout != before.srtla.receiver.group_timeout
+            || next.srtla.receiver.reg_burst != before.srtla.receiver.reg_burst
+            || next.srtla.receiver.reg_per_sec != before.srtla.receiver.reg_per_sec
+            || next.srtla.receiver.max_rate_sources != before.srtla.receiver.max_rate_sources
+            || next.srtla.receiver.ack_throttle != before.srtla.receiver.ack_throttle
+            || next.srtla.log_links != before.srtla.log_links;
+        if receiver_changed {
+            needs_restart.push("srtla.receiver");
+        }
+        if next.database.path != before.database.path
+            || next.database.create_if_missing != before.database.create_if_missing
+            || next.database.import_sls != before.database.import_sls
+            || next.database.backup_before_import != before.database.backup_before_import
+            || next.database.access_log_retention_days != before.database.access_log_retention_days
+            || next.database.admin_key_file != before.database.admin_key_file
+        {
+            needs_restart.push("database");
         }
         needs_restart
     }
@@ -457,7 +515,7 @@ impl Server {
                     draining: Arc::clone(&old.draining),
                     // The runtime owns the status object from the start, so the API
                     // sees the same one the internal gate writes to.
-                    srtla: Some(Arc::clone(&self.srtla_status)),
+                    srtla: old.srtla.clone(),
                     webhooks: Some(handle),
                     api_runtime: Arc::clone(&old.api_runtime),
                 })
@@ -688,6 +746,65 @@ mod tests {
 
     fn brute_force() -> crate::auth::BruteForce {
         crate::auth::BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60))
+    }
+
+    #[test]
+    fn the_shared_srtla_status_matches_whether_srtla_is_enabled() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+            let auth = Arc::new(Auth::new(
+                store.snapshot(),
+                None,
+                brute_force(),
+                brute_force(),
+                brute_force(),
+            ));
+            let mut config = Config::default();
+            let free_port = || {
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            };
+            config.ingest.listen = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+            config.egress.listen = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+            config.srtla.enabled = enabled;
+            config.srtla.listen = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+            config.server.worker_threads = 1;
+            config.server.shutdown_grace = Duration::ZERO;
+            config.validate().unwrap();
+            let mut server =
+                Server::start(config, store, auth, crate::srtla_glue::RealPeer::new()).unwrap();
+            assert_eq!(server.shared().srtla.is_some(), enabled);
+            let shared = server.start_webhooks();
+            assert_eq!(
+                shared.srtla.is_some(),
+                enabled,
+                "the API's shared state must match srtla.enabled"
+            );
+            let mut next = server.shared().config.clone();
+            next.ingest.peer_latency_ms += 1;
+            next.egress.min_latency_ms += 1;
+            next.api.max_body_bytes += 1;
+            next.limits.max_bitrate_kbps += 1;
+            let needs_restart = server.apply_reload(&next);
+            assert!(
+                needs_restart.iter().any(|name| name.contains("latency")),
+                "a latency change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.contains(&"api.max_body_bytes"),
+                "a body limit change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.iter().any(|name| name.contains("limits")),
+                "a limit change must be reported: {needs_restart:?}"
+            );
+            server.shutdown();
+        }
     }
 
     #[test]

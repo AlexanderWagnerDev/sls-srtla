@@ -114,22 +114,11 @@ fn main() -> std::process::ExitCode {
     }
 
     let secret_path = config.database.path.with_extension("key");
-    let secrets = if config.ingest.allow_unencrypted {
-        // A passphrase can still be configured per stream, so the key must exist.
-        match SecretBox::from_key_file(&secret_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("sls-srtla: cannot use {}: {e}", secret_path.display());
-                return std::process::ExitCode::from(EXIT_CONFIG);
-            }
-        }
-    } else {
-        match SecretBox::from_key_file(&secret_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("sls-srtla: cannot use {}: {e}", secret_path.display());
-                return std::process::ExitCode::from(EXIT_CONFIG);
-            }
+    let secrets = match SecretBox::open_if_exists(&secret_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("sls-srtla: cannot use {}: {e}", secret_path.display());
+            return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
 

@@ -93,6 +93,12 @@ pub trait Admitted {
     fn passphrase(&self) -> Option<&str> {
         None
     }
+
+    /// Latency in milliseconds to apply to this connection before its
+    /// handshake completes; `None` keeps the listener's.
+    fn latency_ms(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Install `authenticate` as the listener's hook and return where its results
@@ -113,9 +119,10 @@ where
     listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
         match authenticate(info) {
             Ok(accepted) => {
-                let decision = match accepted.passphrase() {
-                    Some(passphrase) => Decision::AcceptWithPassphrase(passphrase.to_owned()),
-                    None => Decision::Accept,
+                let decision = match (accepted.passphrase(), accepted.latency_ms()) {
+                    (Some(passphrase), _) => Decision::AcceptWithPassphrase(passphrase.to_owned()),
+                    (None, Some(latency_ms)) => Decision::AcceptWithLatency(latency_ms),
+                    (None, None) => Decision::Accept,
                 };
                 hook_pending.insert(info.socket, accepted);
                 decision

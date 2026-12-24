@@ -1,5 +1,6 @@
-# Minimal production configuration. Every value shown is the default unless noted;
-# the defaults are safe, so a shortened file is valid too.
+# Minimal production configuration. This is a complete example, not just the
+# defaults: where a value differs from the built-in default it is noted below.
+# The defaults are safe, so a shortened file is valid too.
 #
 # Enforcement: `--check` validates this file and the database, then exits 78 on
 # error. There is no fallback path.
@@ -50,6 +51,8 @@ listen = "0.0.0.0:5000"
 log_links = false
 
 [srtla.receiver]
+# Non-default limits for this deployment: the defaults are 32 links per group,
+# 1024 groups, registration burst 16 and 8/s, and 1024 rate-table sources.
 max_links_per_group = 16
 max_groups = 4096
 # Never below 4 s: TMO-01 in the protocol spec.

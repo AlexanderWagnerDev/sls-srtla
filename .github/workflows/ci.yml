@@ -113,6 +113,8 @@ jobs:
       - run: bash scripts/matrix-srtla-send.sh --self-test
       # The rules a release tag is checked against (VERSIONING.md).
       - run: python3 scripts/release-check.py --self-test
+      # The pinned Moblin patches are idempotent on repeated runs.
+      - run: python3 scripts/patch-moblin-source.py --self-test
 
   conformance:
     name: SRTLA protocol conformance

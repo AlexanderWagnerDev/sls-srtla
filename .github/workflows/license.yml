@@ -10,10 +10,12 @@ on:
   workflow_dispatch:
   workflow_call:
 
-# A newer run of this workflow on the same ref supersedes the running one.
+# A newer run on the same branch supersedes the running one. Manual release
+# dispatches and reusable-workflow calls serialize their license gate instead of
+# cancelling a release run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -36,4 +38,4 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       - name: Run cargo-deny
-        run: cargo deny check licenses bans sources
+        run: cargo deny check

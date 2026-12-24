@@ -9,7 +9,7 @@
 use crate::db::{AuthSnapshot, Permissions, StreamDef};
 use crate::secret;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -65,13 +65,22 @@ pub enum ApiAuth {
     Banned,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    count: u32,
+    /// First failure in the current counting window.
+    window_start: Instant,
+    /// Set when `count` reached the threshold; the ban lasts from then.
+    banned_until: Option<Instant>,
+}
+
 /// Brute-force tracking for one subject kind.
 ///
 /// SRT handshakes, stats requests and API calls are counted separately: an
 /// attacker hammering one must not lock out a legitimate sender on another.
 #[derive(Debug)]
 pub struct BruteForce {
-    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    failures: Mutex<HashMap<IpAddr, Failure>>,
     max_failures: u32,
     window: Duration,
     ban: Duration,
@@ -92,21 +101,35 @@ impl BruteForce {
     /// Record a failure and report whether the address is now banned.
     pub fn fail(&self, ip: IpAddr, now: Instant) -> bool {
         let mut map = self.failures.lock();
-        let entry = map.entry(ip).or_insert((0, now));
-        if now.saturating_duration_since(entry.1) > self.window {
-            *entry = (0, now);
+        let entry = map.entry(ip).or_insert(Failure {
+            count: 0,
+            window_start: now,
+            banned_until: None,
+        });
+        if entry.banned_until.is_some_and(|until| now < until) {
+            return true;
         }
-        entry.0 += 1;
-        entry.0 >= self.max_failures
+        if now.saturating_duration_since(entry.window_start) > self.window {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.banned_until = None;
+        }
+        entry.count += 1;
+        if entry.count >= self.max_failures {
+            entry.banned_until = Some(now + self.ban);
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the address is currently banned.
     #[must_use]
     pub fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
         let map = self.failures.lock();
-        map.get(&ip).is_some_and(|(n, at)| {
-            *n >= self.max_failures && now.saturating_duration_since(*at) < self.ban
-        })
+        map.get(&ip)
+            .and_then(|entry| entry.banned_until)
+            .is_some_and(|until| now < until)
     }
 
     /// Clear the counter after a success.
@@ -117,8 +140,11 @@ impl BruteForce {
     /// Drop expired entries. Called by the control-plane tick.
     pub fn prune(&self, now: Instant) {
         let mut map = self.failures.lock();
-        let ban = self.ban;
-        map.retain(|_, (_, at)| now.saturating_duration_since(*at) < ban.max(self.window));
+        let keep_for = self.ban.max(self.window);
+        map.retain(|_, entry| {
+            entry.banned_until.is_some_and(|until| now < until)
+                || now.saturating_duration_since(entry.window_start) < keep_for
+        });
     }
 }
 
@@ -129,7 +155,7 @@ pub struct Auth {
     srt: BruteForce,
     api: BruteForce,
     stats: BruteForce,
-    secrets: Option<secret::SecretBox>,
+    secrets: RwLock<Option<secret::SecretBox>>,
 }
 
 impl Auth {
@@ -147,8 +173,16 @@ impl Auth {
             srt,
             api,
             stats,
-            secrets,
+            secrets: RwLock::new(secrets),
         }
+    }
+
+    /// Install the passphrase encryption key after it is first created.
+    ///
+    /// The API mints `streams.key` when the first passphrase is stored; the
+    /// media path must see it immediately, not only after a restart.
+    pub fn install_secrets(&self, secrets: secret::SecretBox) {
+        *self.secrets.write() = Some(secrets);
     }
 
     /// Replace the snapshot. Called after every write and on external changes.
@@ -182,16 +216,19 @@ impl Auth {
         }
         let passphrase = match stream.passphrase_enc.as_ref() {
             None => None,
-            Some(enc) => match &self.secrets {
-                Some(s) => match s.open(enc) {
+            Some(enc) => {
+                let secrets = self.secrets.read();
+                let Some(s) = secrets.as_ref() else {
+                    return PublisherAuth::PassphraseUnavailable;
+                };
+                match s.open(enc) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         tracing::error!(stream = stream.id, error = %e, "cannot decrypt a stream passphrase");
                         return PublisherAuth::PassphraseUnavailable;
                     }
-                },
-                None => return PublisherAuth::PassphraseUnavailable,
-            },
+                }
+            }
         };
         self.srt.clear(ip);
         PublisherAuth::Accepted {
@@ -254,6 +291,21 @@ impl Auth {
                 ApiAuth::Invalid
             }
         }
+    }
+
+    /// Resolve a valid bearer token to its key id without recording a failure
+    /// or touching the database. Used by the access-log middleware.
+    #[must_use]
+    pub fn api_key_id(&self, token: &str) -> Option<i64> {
+        let snapshot = self.snapshot.load();
+        let hash = snapshot.hash_key(token);
+        if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
+            return Some(key.id);
+        }
+        snapshot
+            .legacy_api_key(token)
+            .filter(|k| k.active)
+            .map(|k| k.id)
     }
 
     /// Resolve a stats key to a stream (`DATABASE-AUTH-API.md` §2.1).
@@ -429,6 +481,22 @@ mod tests {
             a.publisher("live_test_a", ip(), now),
             PublisherAuth::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn a_ban_starts_when_the_threshold_is_reached() {
+        let a = auth();
+        let now = Instant::now();
+        assert!(!a.srt.fail(ip(), now));
+        assert!(!a.srt.fail(ip(), now + Duration::from_secs(59)));
+        assert!(a.srt.fail(ip(), now + Duration::from_secs(59)));
+        assert!(a.srt.is_banned(ip(), now + Duration::from_secs(60)));
+        a.srt.prune(now + Duration::from_secs(70));
+        assert!(
+            a.srt.is_banned(ip(), now + Duration::from_secs(100)),
+            "a pruning tick must not end an active ban"
+        );
+        assert!(!a.srt.is_banned(ip(), now + Duration::from_secs(120)));
     }
 
     #[test]

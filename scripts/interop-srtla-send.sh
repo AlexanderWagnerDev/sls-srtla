@@ -28,21 +28,28 @@ done
 
 WORK=$(mktemp -d)
 PIDS=()
+CALLER_SRC=crates/server/examples/interop_caller.rs
 cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
   sleep 0.3
   for pid in "${PIDS[@]:-}"; do kill -9 "$pid" 2>/dev/null || true; done
+  rm -f "$CALLER_SRC"
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
-
-API_PORT=$(free_port)
-INGEST_PORT=$(free_port)
-EGRESS_PORT=$(free_port)
-SRTLA_PORT=$(free_port)
-SENDER_SRT_PORT=$(free_port)
+# Allocate every port together so none can be handed out twice.
+read -r API_PORT INGEST_PORT EGRESS_PORT SRTLA_PORT SENDER_SRT_PORT <<<"$(python3 - <<'PY'
+import socket
+socks, ports = [], []
+for _ in range(5):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+    ports.append(s.getsockname()[1])
+print(*ports)
+PY
+)"
 
 echo "== sender $("$SENDER" -v 2>&1 | head -1)"
 echo "== server $("$SERVER" --version 2>&1 | head -1)"
@@ -156,8 +163,11 @@ echo "ok: registration established before the encoder starts"
 # The encoder is a libsrt caller built from this repository, not ffmpeg: ffmpeg's
 # SRT caller in this environment is refused by the sender's handshake window
 # regardless of the receiver, so using it would test the wrong thing.
+# The source file lives in the crate only while cargo builds the example;
+# cleanup removes it on every exit path.
+CALLER_SRC=crates/server/examples/interop_caller.rs
 mkdir -p crates/server/examples
-cat > crates/server/examples/interop_caller.rs <<'RSEOF'
+cat > "$CALLER_SRC" <<'RSEOF'
 //! Throwaway encoder used by `scripts/interop-srtla-send.sh`.
 //!
 //! Connects to an SRT listener, waits for CONNECTED, then sends a fixed number of
@@ -247,7 +257,7 @@ for _ in $(seq 1 100); do
 done
 sleep 1
 ENCODER_OUT=$(cat "$WORK/encoder.log")
-rm -f crates/server/examples/interop_caller.rs
+rm -f "$CALLER_SRC"
 echo "$ENCODER_OUT" | sed 's/^/   /'
 if ! echo "$ENCODER_OUT" | grep -q 'state after connect: 5'; then
   echo "FAIL: the encoder never reached CONNECTED through the sender"

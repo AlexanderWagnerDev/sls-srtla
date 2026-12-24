@@ -225,8 +225,9 @@ traffic.
 - the auth snapshot, so a stream or key added by another process becomes visible
 - `server.publisher_exit_delay`, `server.idle_streams_timeout` on the next transition
 
-These need a restart, because they were consumed while binding a socket: every
-`listen` address, `srtla.enabled`, the latencies, `ingest.passphrase` and
+These need a restart, because they were consumed while binding a socket or
+building a listener: every `listen` address, `srtla.enabled`, the latencies,
+`ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings and
 `server.worker_threads`. The log names them:
 
 ```

@@ -483,7 +483,7 @@ impl Config {
             ));
         }
 
-        if self.ingest.listen.ip().is_unspecified() && self.egress.listen == self.ingest.listen {
+        if self.egress.listen == self.ingest.listen {
             return Err(ConfigError::Invalid(
                 "ingest.listen and egress.listen are the same address".into(),
             ));
@@ -671,6 +671,13 @@ mod tests {
         let mut cfg = Config::default();
         cfg.srtla.listen = cfg.ingest.listen;
         assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.ingest.listen = "127.0.0.1:4001".parse().unwrap();
+        cfg.egress.listen = cfg.ingest.listen;
+        assert!(
+            cfg.validate().is_err(),
+            "equal explicit listeners are a clash"
+        );
     }
 
     #[test]

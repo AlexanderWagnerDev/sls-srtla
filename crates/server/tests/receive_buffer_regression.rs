@@ -188,17 +188,21 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
     let expected = count as usize - if permanent_loss { 1 } else { 0 };
     while Instant::now() < end {
         let now = Instant::now();
-        if sent < count && now >= next {
+        // Send every packet that is due, not one per sleep: a short timer sleep
+        // on a busy runner would otherwise cap the sender below the workload's
+        // intended rate. Bound the catch-up burst after a scheduler pause.
+        for _ in 0..32 {
+            if sent >= count || now < next {
+                break;
+            }
             payload[..4].copy_from_slice(&sent.to_be_bytes());
             match caller.send(&payload) {
                 Ok(n) => {
                     assert_eq!(n, PAYLOAD);
                     sent += 1;
-                    // Cap catch-up after a scheduler pause: don't turn the
-                    // workload into an unbounded burst on a busy CI runner.
-                    next = (next + interval).max(now - interval);
+                    next += interval;
                 }
-                Err(e) if e.is(ffi::SRT_EASYNCSND) => {}
+                Err(e) if e.is(ffi::SRT_EASYNCSND) => break,
                 Err(e) => panic!("send failed: {e}; {metrics:?}"),
             }
         }
