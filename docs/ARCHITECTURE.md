@@ -39,6 +39,7 @@ nothing else.
 | `srtla_glue` | Group→uplink map, internal listener, SRTLA thread |
 | `auth` | Key checks, brute force, passphrase decryption |
 | `db` | SQLite, migrations, SLS import, snapshot |
+| `audit` | Access log queue, batched by its own thread |
 | `secret` | Key generation, hashing, passphrase encryption |
 | `api` | REST v1, SLS stats route, health, metrics |
 | `stats` | `stats.v1` shapes, rate windows, SLS conversion |
@@ -103,8 +104,9 @@ safe:
 2. The hook refuses any loopback peer whose port is not a live group, so a local
    process cannot publish with a stolen stream id.
 
-The group→uplink map is refreshed by the SRTLA thread after every poll and cleared
-on shutdown, so a reused port cannot authorise anything.
+The group→uplink map is brought up to date by the SRTLA thread whenever a group or
+a link came or went (`Driver::topology`), before it polls again, and cleared on
+shutdown, so a reused port cannot authorise anything.
 
 ## 6. Control plane
 
@@ -122,11 +124,36 @@ on shutdown, so a reused port cannot authorise anything.
   `live_…`, generated player keys `play_…`. A wrong
   key and an unknown stream both answer 404, so a probe learns nothing.
 
+### What a statistics request touches
+
+`/stats` can be polled by many clients at any rate, so nothing it does may hold up
+the media:
+
+| Data | Written by | Read by HTTP |
+|---|---|---|
+| Which stream a key belongs to | snapshot rebuild | one hash map lookup in the auth snapshot |
+| Bitrate, bytes, RTT, drops | media worker, atomics | atomic loads |
+| libsrt receive sample (`SrtReceive`) | media worker, once per bitrate window | `ArcSwap` load; libsrt itself is never called |
+| SRTLA links (`SrtlaStatus`) | SRTLA thread, after every poll | `ArcSwap` load |
+| Current publisher, players | accept threads and workers, on connect and leave | short `RwLock` read, no work under it |
+| Access log row, `last_used` | `audit` thread, batched | pushed to a queue |
+
+- The answer is computed and serialised from these for every request. There is no
+  time-based cache.
+- The map is keyed by the HMAC of the presented key under the server's secret, so
+  a lookup reveals nothing about stored keys through its timing.
+- The access log keeps one row per request. A row reaches SQLite about 100 ms
+  after its request; a crash can lose the rows of that time, a normal stop writes
+  them. A write that fails is tried again. Meanwhile 200 000 entries wait, and
+  further ones are dropped with a warning.
+- Webhook subscriptions are read from memory: an event is published on a media or
+  accept thread, which must not wait for the database.
+
 ## 7. Shutdown
 
 `SIGTERM` → `/healthz` reports `draining` → accept threads join → grace period →
-workers close every socket → SRTLA thread stops and clears its map → WAL
-checkpoint → exit 0.
+workers close every socket → SRTLA thread stops and clears its map → access log
+queue is written → WAL checkpoint → exit 0.
 
 The order matters: dropping a listener while an accept thread still calls
 `srt_accept` on it is a segmentation fault in libsrt, not an error. `Drop` repeats

@@ -269,45 +269,19 @@ impl Auth {
         ip: IpAddr,
         now: Instant,
         player_key_as_stats_key: bool,
-    ) -> Option<StreamDef> {
+    ) -> Option<Arc<StreamDef>> {
         if self.stats.is_banned(ip, now) {
             return None;
         }
         let snapshot = self.snapshot.load();
-        // Constant-time comparison against every stored hash: the number of
-        // streams must not leak through timing. No early exit, so which class
-        // matched is not visible either.
-        let hash = snapshot.hash_key(key);
-        let mut found = None;
-        for (stored, id) in &snapshot.raw_stats_keys() {
-            if secret::constant_time_eq(stored, &hash) {
-                found = Some(*id);
-            }
-        }
-        for (stored, id) in &snapshot.raw_player_stats_keys() {
-            if secret::constant_time_eq(stored, &hash) {
-                found = Some(*id);
-            }
-        }
-        if player_key_as_stats_key {
-            for stream in snapshot.streams() {
-                for player in &stream.player_keys {
-                    if secret::constant_time_eq(&player.key, key) {
-                        found = Some(stream.id);
-                    }
-                }
-            }
-        }
+        let found = snapshot.stream_by_stats_key(key, player_key_as_stats_key);
         match found {
-            Some(id) => {
-                self.stats.clear(ip);
-                snapshot.streams().iter().find(|s| s.id == id).cloned()
-            }
+            Some(_) => self.stats.clear(ip),
             None => {
                 self.stats.fail(ip, now);
-                None
             }
         }
+        found.cloned()
     }
 
     /// Prune expired brute-force entries.
@@ -324,19 +298,6 @@ impl Auth {
     }
 }
 
-impl AuthSnapshot {
-    /// Raw (hash, stream id) pairs, for constant-time stats-key lookup.
-    #[must_use]
-    pub fn raw_stats_keys(&self) -> Vec<(String, i64)> {
-        self.stats_keys_public()
-    }
-
-    /// Raw (hash, stream id) pairs of the players' stats keys.
-    #[must_use]
-    pub fn raw_player_stats_keys(&self) -> Vec<(String, i64)> {
-        self.player_stats_keys_public()
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

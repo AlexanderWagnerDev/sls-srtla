@@ -14,6 +14,7 @@
 //! Everything is built from `axum` extractors; no handler touches the database
 //! directly except through the store's methods, which serialise writes.
 
+use crate::audit::AccessRow;
 use crate::db::{Permissions, PlayerKey, StreamDef};
 use crate::registry::StreamState;
 use crate::runtime::Shared;
@@ -247,7 +248,9 @@ async fn rate_limit(
 /// The caller is not known to middleware, because `authenticate` runs inside the
 /// handler after the request has been destructured. The row is therefore written
 /// here for every completed request that carried a bearer token, and the handler
-/// records the permission when it authenticates.
+/// records the permission when it authenticates. Queuing the row never waits and
+/// never fails the request (`DB-006`): an audit table problem must not take the
+/// API down.
 async fn record_access(
     State(state): State<ApiState>,
     request: axum::extract::Request,
@@ -264,7 +267,9 @@ async fn record_access(
         // Only authenticated endpoints are logged: `/healthz` and `/metrics` are
         // not part of the audit trail and would only add noise.
         if path.starts_with("/api/v1") || path.starts_with("/stats") {
-            state.log_unauthenticated(&method, &path, ip, response.status().as_u16());
+            // `path` has no query string, which can carry a stats key.
+            let row = AccessRow::now(path, method, ip, response.status().as_u16());
+            state.shared.store.audit().access(row);
         }
     }
     response
@@ -339,22 +344,42 @@ impl IntoResponse for Problem {
     }
 }
 
-impl ApiState {
-    /// Record a request in the access log.
-    ///
-    /// Failure to write never fails the request (`DB-006`): an audit table problem
-    /// must not take the API down.
-    fn log_unauthenticated(&self, method: &str, path: &str, ip: std::net::IpAddr, status: u16) {
-        // The endpoint is the redacted path: a query string can carry a stats key.
-        let endpoint = crate::secret::redacted_url(path);
-        if let Err(e) =
-            self.shared
-                .store
-                .log_access(None, endpoint, method, Some(&ip.to_string()), status)
-        {
-            tracing::debug!(error = %e, "access log write failed");
-        }
+/// Bind the API port.
+///
+/// TCP keepalive is set on the listener, and accepted connections inherit it. A
+/// client that vanished without closing (a phone that lost its network) would
+/// otherwise keep its socket and its task for as long as the server runs. The
+/// probes are answered by the peer's kernel, so a client that is only idle or
+/// slow is never cut off, however long it takes.
+///
+/// The accept queue is as long as the kernel allows (`net.core.somaxconn`, 4096
+/// on Linux), up to 4096. `TcpListener::bind` asks for 128: when more clients than that
+/// connect at once, for example after a restart, the kernel drops their
+/// handshakes and they wait a second or more for the retransmission.
+///
+/// # Errors
+/// Fails when the address cannot be bound.
+pub fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    const BACKLOG: u32 = 4096;
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    // A restart must not wait for old connections in TIME_WAIT. Windows gives
+    // the option another meaning: it would let two servers share the port.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    let listener = socket.listen(BACKLOG)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(IDLE)
+        .with_interval(INTERVAL);
+    if let Err(e) = socket2::SockRef::from(&listener).set_tcp_keepalive(&keepalive) {
+        tracing::warn!(error = %e, "no TCP keepalive on the HTTP API");
     }
+    Ok(listener)
 }
 
 /// An authenticated caller.
@@ -394,8 +419,7 @@ fn authenticate(
             if !permissions.allows(required) {
                 return Err(Problem::forbidden());
             }
-            // Recording usage is best effort: a failure must not fail the request.
-            let _ = state.shared.store.touch_api_key(key_id);
+            state.shared.store.api_key_used(key_id, Instant::now());
             Ok(Caller { key_id })
         }
         crate::auth::ApiAuth::Invalid => Err(Problem::unauthorized()),
@@ -596,58 +620,40 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 
 /// Build a `stats.v1` snapshot for one stream.
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
+    use std::sync::atomic::Ordering::Relaxed;
     let entry = shared.registry.get(stream.id);
     let counters = shared.counters.get(stream.id);
-    let (state, player_drops, uptime, publisher_connected, rates, rtt, srt) = match &entry {
+    // The publisher and the state change together under the publisher lock, so
+    // both are read under it. Everything else is read from the session after the
+    // lock is gone: the worker and the accept threads need it for a reconnect.
+    let (publisher, state) = match &entry {
         Some(e) => {
             let publisher = e.publisher.read();
-            let state = e.state();
-            let uptime = publisher.as_ref().map_or(0, |p| p.uptime().as_secs());
-            let connected = state == StreamState::Live && publisher.is_some();
-            // bitrate_kbps is the last bitrate window the worker closed for
-            // this publisher; throughput_kbps the average since it connected.
-            let now = Instant::now();
-            let rates = publisher.as_ref().map(|p| {
-                let window =
-                    p.bitrate
-                        .kbps_since(now, p.started, shared.config.limits.bitrate_window);
-                let average = average_kbps(
-                    p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
-                    p.uptime(),
-                );
-                (window, average)
-            });
-            // libsrt's own RTT estimate, refreshed by the worker with each
-            // bitrate window, so it is present whenever a publisher is.
-            let rtt = publisher.as_ref().and_then(|p| p.rtt_ms());
-            // libsrt's receive counters, sampled at the same moment.
-            let srt = publisher.as_ref().and_then(|p| p.srt.read(now));
-            let mut player_drops: Vec<stats::PlayerDrops> = e
-                .players
-                .read()
-                .iter()
-                .map(|(id, p)| stats::PlayerDrops {
-                    id: *id,
-                    packets_dropped: p.packets_dropped.load(std::sync::atomic::Ordering::Relaxed),
-                })
-                .collect();
-            player_drops.sort_by_key(|p| p.id);
-            (state, player_drops, uptime, connected, rates, rtt, srt)
+            (publisher.clone(), e.state())
         }
-        None => (StreamState::Gone, Vec::new(), 0, false, None, None, None),
+        None => (None, StreamState::Gone),
     };
-    // A sample belongs to the connected publisher only.
-    let srt = srt.filter(|_| publisher_connected);
-    let (bitrate, throughput) = rates.unwrap_or((None, None));
-    // The negotiated latency of the current publisher; the configured value
-    // only when the socket could not report one (or nobody is connected).
-    let negotiated_latency = entry.as_ref().and_then(|e| {
-        let publisher = e.publisher.read();
-        publisher.as_ref().and_then(|p| p.latency_ms)
-    });
-    let dropped = counters.as_ref().map_or(0, |c| {
-        c.packets_dropped.load(std::sync::atomic::Ordering::Relaxed)
-    });
+    let publisher = publisher.as_deref();
+    let publisher_connected = state == StreamState::Live && publisher.is_some();
+    let now = Instant::now();
+    let uptime = publisher.map_or(std::time::Duration::ZERO, |p| p.uptime());
+    // libsrt's receive counters, sampled with each bitrate window. A sample
+    // belongs to the connected publisher only.
+    let srt = publisher
+        .filter(|_| publisher_connected)
+        .and_then(|p| p.srt.read(now));
+    let mut player_drops: Vec<stats::PlayerDrops> = entry
+        .as_ref()
+        .map(|e| {
+            let players = e.players.read();
+            let drops = players.iter().map(|(id, p)| stats::PlayerDrops {
+                id: *id,
+                packets_dropped: p.packets_dropped.load(Relaxed),
+            });
+            drops.collect()
+        })
+        .unwrap_or_default();
+    player_drops.sort_unstable_by_key(|p| p.id);
     // SRTLA link statistics, when the receiver knows this stream. A plain SRT
     // publisher has no links, so the field stays `None` rather than an empty list:
     // the schema distinguishes "not applicable" from "none currently".
@@ -657,25 +663,37 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         .and_then(|s| s.links_for(stream.id))
         .map(|stats| stats.iter().map(stats_to_link_stats).collect());
     stats::StreamStats {
-        schema: SCHEMA.to_string(),
-        bitrate_kbps: bitrate,
-        throughput_kbps: throughput,
+        schema: SCHEMA.into(),
+        // The last bitrate window the worker closed for this publisher.
+        bitrate_kbps: publisher.and_then(|p| {
+            p.bitrate
+                .kbps_since(now, p.started, shared.config.limits.bitrate_window)
+        }),
+        // The average since it connected.
+        throughput_kbps: publisher
+            .and_then(|p| average_kbps(p.bytes_received.load(Relaxed), uptime)),
         pkt_loss_total: srt.map_or(0, |s| s.sample.loss_total),
         pkt_loss_rate: srt.and_then(|s| s.loss_rate_pct()),
         pkt_rcv_drop_total: srt.map_or(0, |s| s.sample.drop_total),
-        pkt_dropped_total: dropped,
+        pkt_dropped_total: counters.map_or(0, |c| c.packets_dropped.load(Relaxed)),
         pkt_retrans_total: srt.map_or(0, |s| s.sample.retrans_total),
         pkt_reorder_distance: srt.map_or(0, |s| s.sample.reorder_distance),
         pkt_reorder_tolerance: srt.map_or(0, |s| s.sample.reorder_tolerance),
         pkt_belated_total: srt.map_or(0, |s| s.sample.belated_total),
         belated_avg_ms: srt.and_then(|s| s.sample.belated_avg_ms),
-        rtt_ms: rtt,
-        latency_ms: negotiated_latency.unwrap_or(shared.config.ingest.latency_ms),
+        // libsrt's own RTT estimate, refreshed by the worker with each bitrate
+        // window, so it is present whenever a publisher is.
+        rtt_ms: publisher.and_then(|p| p.rtt_ms()),
+        // The negotiated latency of the current publisher; the configured value
+        // only when the socket could not report one (or nobody is connected).
+        latency_ms: publisher
+            .and_then(|p| p.latency_ms)
+            .unwrap_or(shared.config.ingest.latency_ms),
         buffer_ms: srt.and_then(|s| s.buffer_ms()),
-        uptime_s: uptime,
+        uptime_s: uptime.as_secs(),
         players: player_drops.len() as u32,
         player_drops,
-        state: state.as_str().to_string(),
+        state: state.as_str().into(),
         publisher_connected,
         links,
         health: srt.and_then(|s| s.health()),
@@ -691,7 +709,7 @@ fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
     let stale = matches!(l.state, srtla::receiver::LinkState::Stale);
     stats::LinkStats {
         link_id: format!("{:08x}", l.link_id as u32),
-        state: if stale { "stale" } else { "active" }.to_string(),
+        state: if stale { "stale" } else { "active" }.into(),
         stale,
         age_ms: l.age_ms,
         uptime_s: l.uptime_ms / 1000,
@@ -705,7 +723,7 @@ fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
         jitter_ms: l.jitter_ms,
         owd_rel_ms: l.owd_rel_ms.map(|v| v as f64),
         rtt_est_ms: l.rtt_ms,
-        rtt_est_method: l.rtt_ms.map(|_| "keepalive".to_string()),
+        rtt_est_method: l.rtt_ms.map(|_| "keepalive".into()),
         ack_stride: l.ack_stride,
     }
 }
@@ -950,8 +968,8 @@ fn resolve_players(
         })
         .map(|s| {
             s.player_keys
-                .into_iter()
-                .map(|p| (p.key.clone(), p))
+                .iter()
+                .map(|p| (p.key.clone(), p.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -1633,6 +1651,11 @@ async fn list_api_keys(
 ) -> Result<Json<Vec<ApiKeyView>>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
     let snapshot = state.shared.auth.snapshot();
+    let mut last_used = state
+        .shared
+        .store
+        .api_keys_last_used()
+        .map_err(|e| Problem::server(e.to_string()))?;
     let mut out = Vec::new();
     for (_, key) in snapshot.raw_api_keys() {
         out.push(ApiKeyView {
@@ -1640,7 +1663,7 @@ async fn list_api_keys(
             name: key.name,
             permissions: key.permissions.as_str().to_string(),
             active: key.active,
-            last_used: key.last_used,
+            last_used: last_used.remove(&key.id).flatten(),
         });
     }
     Ok(Json(out))
@@ -1809,6 +1832,52 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    /// Recorded from the server before the statistics were made concurrent.
+    const GOLDEN: [(&str, &str); 4] = [
+        (
+            "/stats?key=sts_golden_body",
+            "{\"schema\":\"stats.v1\",\"bitrate_kbps\":5012,\"throughput_kbps\":99,\
+             \"pkt_loss_total\":10,\"pkt_loss_rate\":1.0,\"pkt_rcv_drop_total\":1,\
+             \"pkt_dropped_total\":4,\"pkt_retrans_total\":9,\"pkt_reorder_distance\":7,\
+             \"pkt_reorder_tolerance\":3,\"pkt_belated_total\":2,\"belated_avg_ms\":1.5,\
+             \"rtt_ms\":41.25,\"latency_ms\":2000,\"buffer_ms\":1987,\"uptime_s\":100,\"players\":0,\
+             \"player_drops\":[],\"state\":\"live\",\"publisher_connected\":true,\
+             \"links\":[{\"link_id\":\"0000beef\",\"state\":\"active\",\"stale\":false,\"age_ms\":3,\
+             \"uptime_s\":99,\"throughput_kbps\":2512,\"unique_kbps\":2500,\"share_pct\":100.0,\
+             \"dup_pkts\":1,\"retrans_pkts\":7,\"jitter_ms\":1.25,\"owd_rel_ms\":3.0,\
+             \"rtt_est_ms\":41.5,\"rtt_est_method\":\"keepalive\",\"ack_stride\":10}],\
+             \"health\":0.95}",
+        ),
+        (
+            "/stats?key=sts_golden_body&slsstats=1",
+            "{\"status\":\"ok\",\"publishers\":{\"live\":{\"bitrate\":5012,\"bytesRcvDrop\":0,\
+             \"bytesRcvLoss\":0,\"latency\":2000,\"mbpsBandwidth\":0.099,\"mbpsRecvRate\":5.012,\
+             \"msRcvBuf\":1987,\"pktRcvDrop\":1,\"pktRcvLoss\":10,\"rtt\":41.25,\"status\":\"ok\",\
+             \"throughput\":99,\"uptime\":100}}}",
+        ),
+        (
+            "/stats?key=sts_golden_body&openirlstats=1",
+            "{\"status\":\"ok\",\"publisher\":{\"dropped_pkts\":1,\"rtt\":41.25,\"buffer\":1987,\
+             \"bitrate\":5012,\"throughput\":99,\"uptime\":100,\"latency\":2000,\
+             \"peers\":[{\"connection_id\":\"0000beef\",\"bitrate\":2500,\"throughput\":2512,\
+             \"jitter\":1.25,\"uptime\":99}]}}",
+        ),
+        (
+            "/api/v1/stats",
+            "[{\"stream_id\":1,\"schema\":\"stats.v1\",\"bitrate_kbps\":5012,\"throughput_kbps\":99,\
+             \"pkt_loss_total\":10,\"pkt_loss_rate\":1.0,\"pkt_rcv_drop_total\":1,\
+             \"pkt_dropped_total\":4,\"pkt_retrans_total\":9,\"pkt_reorder_distance\":7,\
+             \"pkt_reorder_tolerance\":3,\"pkt_belated_total\":2,\"belated_avg_ms\":1.5,\
+             \"rtt_ms\":41.25,\"latency_ms\":2000,\"buffer_ms\":1987,\"uptime_s\":100,\"players\":0,\
+             \"player_drops\":[],\"state\":\"live\",\"publisher_connected\":true,\
+             \"links\":[{\"link_id\":\"0000beef\",\"state\":\"active\",\"stale\":false,\"age_ms\":3,\
+             \"uptime_s\":99,\"throughput_kbps\":2512,\"unique_kbps\":2500,\"share_pct\":100.0,\
+             \"dup_pkts\":1,\"retrans_pkts\":7,\"jitter_ms\":1.25,\"owd_rel_ms\":3.0,\
+             \"rtt_est_ms\":41.5,\"rtt_est_method\":\"keepalive\",\"ack_stride\":10}],\
+             \"health\":0.95}]",
+        ),
+    ];
+
     #[test]
     fn a_patch_tells_null_apart_from_an_omitted_field() {
         let body: PatchStream =
@@ -1886,6 +1955,128 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
         req
+    }
+
+    #[tokio::test]
+    async fn a_vanished_client_is_found_by_tcp_keepalive() {
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
+    }
+
+    /// The kernel finishes a handshake as long as the accept queue has room, so
+    /// these connect although nothing accepts them. With a queue of 128 the rest
+    /// would time out. Linux only: other systems cap the queue at 128.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_burst_of_new_clients_does_not_overflow_the_accept_queue() {
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect_all = async {
+            let mut clients = Vec::new();
+            for _ in 0..400 {
+                clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+            }
+            clients.len()
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let connected = tokio::time::timeout(wait, connect_all).await;
+        assert_eq!(connected, Ok(400));
+    }
+
+    /// A bonded publisher with fixed values, seen through the real router.
+    #[tokio::test]
+    async fn the_stats_bodies_stay_byte_for_byte_what_clients_parse() {
+        use std::time::Duration;
+        let (_, mut shared, admin, _dir) = app();
+        let hasher = shared.store.hasher().clone();
+        let key = crate::secret::supplied_stats_key(&hasher, "sts_golden_body").unwrap();
+        let (id, _) = shared
+            .store
+            .create_stream_with_stats_key(
+                "live_golden",
+                None,
+                None,
+                None,
+                None,
+                1,
+                None,
+                None,
+                key,
+                &[],
+            )
+            .unwrap();
+
+        shared.auth.reload(shared.store.snapshot());
+
+        let now = Instant::now();
+        let session = Arc::new(crate::registry::PublisherSession {
+            stream_id: id,
+            publisher_key: "live_golden".into(),
+            peer_ip: "192.0.2.1".parse().unwrap(),
+            started: now.checked_sub(Duration::from_secs(100)).unwrap(),
+            worker: 0,
+            // 99.99 kbit/s after 100 s: still 99 if the test takes a second.
+            bytes_received: 1_249_875.into(),
+            packets_received: 950.into(),
+            rtt_ms: 41.25f64.to_bits().into(),
+            latency_ms: Some(2000),
+            kick: false.into(),
+            bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
+        });
+        session.bitrate.record(5012, Duration::from_secs(60), now);
+        let sample = srt::Stats {
+            pkt_recv_unique_total: 990,
+            pkt_rcv_loss_total: 10,
+            pkt_rcv_drop_total: 1,
+            pkt_rcv_retrans: 9,
+            pkt_reorder_distance: 7,
+            pkt_reorder_tolerance: 3,
+            pkt_rcv_belated: 2,
+            ms_rcv_avg_belated_time: 1.5,
+            ms_rcv_buf: 1987,
+            ..srt::Stats::default()
+        };
+        session.srt.record(&sample, Duration::from_secs(60), now);
+        let entry = shared.registry.entry(id, "live_golden");
+        shared.registry.set_publisher(&entry, session);
+        shared
+            .counters
+            .get_or_create(id)
+            .packets_dropped
+            .store(4, std::sync::atomic::Ordering::Relaxed);
+        let link = srtla::receiver::LinkStats {
+            link_id: 0xBEEF,
+            state: srtla::receiver::LinkState::Active,
+            age_ms: 3,
+            uptime_ms: 99_500,
+            retrans_pkts: 7,
+            rtt_ms: Some(41.5),
+            duplicate_pkts: 1,
+            throughput_kbit_s: Some(2512.3),
+            unique_kbit_s: Some(2500.1),
+            share_pct: Some(100.0),
+            jitter_ms: Some(1.25),
+            owd_rel_ms: Some(3),
+            ack_stride: 10,
+        };
+        let status = Arc::new(crate::srtla_glue::SrtlaStatus::default());
+        status.set_per_stream(std::iter::once((id, Arc::new(vec![link]))).collect());
+        Arc::get_mut(&mut shared).unwrap().srtla = Some(status);
+        let app = router(shared);
+
+        let bearer = format!("Bearer {admin}");
+        for (uri, body) in GOLDEN {
+            let request = Request::builder().uri(uri).header("authorization", &bearer);
+            assert_eq!(
+                call(&app, with_conn(request)).await,
+                (StatusCode::OK, body.to_string()),
+                "{uri}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2095,6 +2286,23 @@ mod tests {
             !list.contains("ak_"),
             "the key itself must never be listed: {list}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_key_list_shows_a_use_stored_after_the_last_reload() {
+        let (app, shared, admin, _dir) = app();
+        let list = async || {
+            let req = with_conn(
+                Request::builder()
+                    .uri("/api/v1/api-keys")
+                    .header("authorization", format!("Bearer {admin}")),
+            );
+            let (_, body) = call(&app, req).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        list().await;
+        assert!(shared.store.audit().flush());
+        assert!(list().await[0]["last_used"].is_string());
     }
 
     #[tokio::test]

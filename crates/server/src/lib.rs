@@ -20,6 +20,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 pub mod api;
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod db;

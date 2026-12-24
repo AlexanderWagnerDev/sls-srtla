@@ -555,10 +555,14 @@ fn access_logs_are_written_and_pruned() {
     let path = dir.path().join("log.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     for _ in 0..5 {
-        store
-            .log_access(None, "/api/v1/streams", "GET", Some("127.0.0.1"), 200)
-            .unwrap();
+        store.audit().access(server::audit::AccessRow::now(
+            "/api/v1/streams".into(),
+            "GET".into(),
+            "127.0.0.1".parse().unwrap(),
+            200,
+        ));
     }
+    store.audit().flush();
     assert_eq!(
         store.prune_access_logs(0).unwrap(),
         0,
@@ -572,6 +576,80 @@ fn access_logs_are_written_and_pruned() {
         .query_row("SELECT COUNT(*) FROM access_logs", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 5);
+}
+
+/// The retention works in steps of 5000 rows; more than one step is due here.
+#[test]
+fn the_retention_removes_every_expired_row_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prune.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    for (days, rows) in [(40, 12_345), (29, 3)] {
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO access_logs(endpoint, method, status, at) \
+             SELECT '/stats', 'GET', 200, datetime('now', ?2) FROM n",
+            rusqlite::params![rows, format!("-{days} days")],
+        )
+        .unwrap();
+    }
+    assert_eq!(store.prune_access_logs(30).unwrap(), 12_345);
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM access_logs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 3);
+}
+
+/// The reads of the webhook table fail; what was committed must still count.
+#[test]
+fn unreadable_webhooks_hold_up_neither_a_revocation_nor_a_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wh.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let live = server::webhooks::EventKind::StreamLive;
+    let events = [live.as_str().to_string()];
+    let gone = store
+        .create_webhook("https://a.example/", &events, None)
+        .unwrap();
+    store
+        .create_webhook("https://b.example/", &events, None)
+        .unwrap();
+    assert_eq!(store.webhooks_for(live).len(), 2);
+    let (key, _) = store.create_api_key("x", Permissions::Admin).unwrap();
+    // A BLOB where text belongs cannot be read as a webhook.
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE webhooks SET url = x'ff' WHERE id != ?1", [gone])
+        .unwrap();
+
+    store.delete_webhook(gone).unwrap();
+    let left = store.webhooks_for(live);
+    assert_eq!(left, [("https://b.example/".to_string(), None)]);
+
+    store.delete_api_key(key).unwrap();
+    let known = |id| {
+        store
+            .snapshot()
+            .raw_api_keys()
+            .iter()
+            .any(|(_, k)| k.id == id)
+    };
+    assert!(!known(key));
+
+    // A key another process deletes is gone too, and the read is due again.
+    let (key, _) = store.create_api_key("y", Permissions::Admin).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute("DELETE FROM api_keys WHERE id = ?1", [key])
+        .unwrap();
+    assert!(store.reload().is_err());
+    assert!(!known(key));
+    assert!(store.webhooks_stale());
+    other.execute("DELETE FROM webhooks", []).unwrap();
+    store.reload().unwrap();
+    assert!(!store.webhooks_stale());
+    assert!(store.webhooks_for(live).is_empty());
 }
 
 #[test]
@@ -601,20 +679,23 @@ fn the_webhook_secret_is_encrypted_at_rest() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].events, vec!["stream.live".to_string()]);
 
-    let for_event = store
-        .webhooks_for(server::webhooks::EventKind::StreamLive)
-        .unwrap();
+    let for_event = store.webhooks_for(server::webhooks::EventKind::StreamLive);
     assert_eq!(for_event.len(), 1);
     assert_eq!(for_event[0].1.as_deref(), Some(b"hmac-secret".as_slice()));
 
     assert!(
         store
             .webhooks_for(server::webhooks::EventKind::StreamOffline)
-            .unwrap()
             .is_empty()
     );
 
     store.delete_webhook(id).unwrap();
+    assert!(
+        store
+            .webhooks_for(server::webhooks::EventKind::StreamLive)
+            .is_empty(),
+        "a deleted webhook gets no further event"
+    );
     assert!(store.list_webhooks().unwrap().is_empty());
 }
 

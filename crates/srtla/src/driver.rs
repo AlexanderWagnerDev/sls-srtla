@@ -129,6 +129,8 @@ pub struct Driver {
     /// socket. The poll is edge-triggered and will not report the rest, so the
     /// next round reads on without waiting.
     public_backlog: bool,
+    /// Upstream sockets opened and closed so far.
+    upstream_changes: u64,
 }
 
 impl fmt::Debug for Driver {
@@ -164,6 +166,7 @@ impl Driver {
             events: Events::with_capacity(1024),
             tokens: Vec::new(),
             public_backlog: false,
+            upstream_changes: 0,
         })
     }
 
@@ -180,6 +183,15 @@ impl Driver {
     /// A snapshot of the receiver's counters.
     pub fn counters(&self) -> crate::receiver::Counters {
         self.receiver.counters()
+    }
+
+    /// Changes whenever [`Self::group_bindings`] or [`Self::group_links`] could:
+    /// a group, a link or an upstream socket was added or removed. Both make
+    /// system calls and allocate, so a caller that polls keeps their result
+    /// until this value moves.
+    pub fn topology(&self) -> u64 {
+        // Both only ever grow, so their sum moves with either.
+        self.receiver.topology() + self.upstream_changes
     }
 
     /// Each group's upstream socket local port and its uplink addresses.
@@ -374,6 +386,7 @@ impl Driver {
         self.poll
             .registry()
             .register(&mut socket, Token(index + 1), Interest::READABLE)?;
+        self.upstream_changes += 1;
         self.upstreams[index] = Some(Upstream {
             group,
             socket,
@@ -387,6 +400,7 @@ impl Driver {
         let Some(index) = self.by_group.remove(&group) else {
             return;
         };
+        self.upstream_changes += 1;
         let Some(upstream) = self.upstreams.get_mut(index).and_then(Option::take) else {
             return;
         };

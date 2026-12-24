@@ -24,7 +24,7 @@ use std::time::Instant;
 /// A player that passed the gate.
 #[derive(Debug)]
 pub struct AcceptedPlayer {
-    pub stream: StreamDef,
+    pub stream: Arc<StreamDef>,
     pub player_key: String,
     pub peer_ip: IpAddr,
     pub latency_ms: u32,

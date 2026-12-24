@@ -11,6 +11,32 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- `stats`: `/stats` and `/api/v1/stats` answer without waiting for the database or for a
+  media thread. On a 4-core machine the server went from 13 700 to 100 000
+  `/stats` requests/s, and CPU time per request from 101 to 20 µs; the bodies are
+  byte for byte the same and still computed for every request. See
+  [PERFORMANCE.md](docs/PERFORMANCE.md#statistics-requests).
+- `database`: access log rows are written in batches about 100 ms after their
+  request instead of during it. Every request keeps its own row; a crash can
+  lose the rows of the last moment, a normal stop writes them. While the database
+  cannot be written, up to 200 000 rows wait and further ones are dropped with a
+  warning.
+- `srtla`: the receiver thread rebuilds its uplink map only when a group or a link
+  changed, not after every poll.
+
+### Fixed
+
+- `api`: when more than 128 clients connected at once, the kernel dropped
+  handshakes and those clients waited a second or more. The accept queue is now as
+  long as the system allows (`net.core.somaxconn`), up to 4096.
+- `api`: a client that vanished without closing its connection kept a socket until
+  the server stopped. TCP keepalive now finds it after a few minutes; idle and slow
+  clients are not cut off.
+- `webhooks`: an event no longer makes a media or accept thread wait for the
+  database.
+
 ## [0.1.3] - 2026-12-22
 
 ### Security

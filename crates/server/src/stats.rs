@@ -14,6 +14,7 @@
 //! The schema is versioned by the `schema` field and only ever gains fields.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ pub const SCHEMA: &str = "stats.v1";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StreamStats {
     /// Always `stats.v1`.
-    pub schema: String,
+    pub schema: Cow<'static, str>,
     /// Payload bitrate over the last window, in kbit/s.
     pub bitrate_kbps: Option<u64>,
     /// Average payload bitrate since the publisher connected, in kbit/s.
@@ -51,7 +52,7 @@ pub struct StreamStats {
     pub players: u32,
     /// Packets dropped for each connected player because it was behind.
     pub player_drops: Vec<PlayerDrops>,
-    pub state: String,
+    pub state: Cow<'static, str>,
     /// Whether the publisher is currently connected.
     pub publisher_connected: bool,
     /// Link statistics for an SRTLA publisher; `None` for plain SRT.
@@ -75,7 +76,7 @@ pub struct PlayerDrops {
 pub struct LinkStats {
     /// Stable 8-hex identifier, never the address.
     pub link_id: String,
-    pub state: String,
+    pub state: Cow<'static, str>,
     /// True when the values are frozen because the link stopped delivering.
     pub stale: bool,
     pub age_ms: u64,
@@ -91,7 +92,7 @@ pub struct LinkStats {
     pub owd_rel_ms: Option<f64>,
     /// Round-trip time the sender reported in an extended KEEPALIVE.
     pub rtt_est_ms: Option<f64>,
-    pub rtt_est_method: Option<String>,
+    pub rtt_est_method: Option<Cow<'static, str>>,
     /// Data packets per SRTLA ACK; above 10 means the ACK throttle demoted
     /// the link.
     pub ack_stride: u32,
@@ -545,7 +546,7 @@ impl SrtSample {
         let loss = now.loss.saturating_sub(prev.loss);
         let drop = now.drop.saturating_sub(prev.drop);
         let expected = unique.saturating_add(loss);
-        let pct = |part: u64| (expected > 0).then(|| part as f64 * 100.0 / expected as f64);
+        let pct = |part: u64| (expected > 0).then_some(part as f64 * 100.0 / expected as f64);
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
         Self {
             loss_total: now.loss,
@@ -574,9 +575,12 @@ impl SrtSample {
 /// The latest [`SrtSample`] of one publisher, written by its worker and read by
 /// the API. It lives on the publisher's session, like [`BitrateWindow`], so a
 /// replaced publisher cannot report for its successor.
+///
+/// Swapped as a whole, so the media worker never waits for an API thread that is
+/// reading, and a reader never sees half of a sample.
 #[derive(Debug, Default)]
 pub struct SrtReceive {
-    latest: parking_lot::Mutex<Option<Recorded>>,
+    latest: arc_swap::ArcSwapOption<Recorded>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -625,26 +629,26 @@ impl SrtReceive {
     /// Sample a snapshot against the previous one and keep the result, with
     /// the window length and the moment it closed.
     pub fn record(&self, stats: &srt::Stats, window: Duration, now: Instant) -> SrtSample {
-        let mut latest = self.latest.lock();
-        let sample = SrtSample::from_window(stats, latest.map(|r| r.sample.totals));
-        *latest = Some(Recorded {
+        let previous = self.latest.load().as_ref().map(|r| r.sample.totals);
+        let sample = SrtSample::from_window(stats, previous);
+        self.latest.store(Some(std::sync::Arc::new(Recorded {
             sample,
             at: now,
             window,
-        });
+        })));
         sample
     }
 
     /// The latest sample; `None` before the first window closed.
     #[must_use]
     pub fn latest(&self) -> Option<SrtSample> {
-        self.latest.lock().map(|r| r.sample)
+        self.latest.load().as_ref().map(|r| r.sample)
     }
 
     /// The latest sample and whether its window is still current at `now`.
     #[must_use]
     pub fn read(&self, now: Instant) -> Option<SrtReading> {
-        self.latest.lock().map(|r| {
+        self.latest.load().as_ref().map(|r| {
             let limit = r.window.max(Duration::from_secs(1)).saturating_mul(3);
             SrtReading {
                 sample: r.sample,

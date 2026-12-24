@@ -94,11 +94,16 @@ pub struct SrtlaStatus {
     groups: std::sync::atomic::AtomicUsize,
     links: std::sync::atomic::AtomicUsize,
     throttled: std::sync::atomic::AtomicUsize,
-    /// Per-stream link statistics, refreshed by the SRTLA thread.
-    per_stream: parking_lot::Mutex<HashMap<i64, Vec<srtla::receiver::LinkStats>>>,
+    /// Per-stream link statistics, refreshed by the SRTLA thread. Swapped as a
+    /// whole: that thread forwards the media of every bonded stream and must not
+    /// wait for an API thread that is reading.
+    per_stream: arc_swap::ArcSwap<LinksByStream>,
     /// Local port of a group's upstream socket to the stream it carries.
-    stream_of_port: parking_lot::Mutex<HashMap<u16, i64>>,
+    stream_of_port: arc_swap::ArcSwap<HashMap<u16, i64>>,
 }
+
+/// The links of every bonded stream.
+type LinksByStream = HashMap<i64, Arc<Vec<srtla::receiver::LinkStats>>>;
 
 impl SrtlaStatus {
     /// Store a fresh counter snapshot.
@@ -138,31 +143,44 @@ impl SrtlaStatus {
     /// The internal gate calls this after it resolved the uplink, so the statistics
     /// aggregator can attribute a group's links to a stream.
     pub fn bind_stream(&self, local_port: u16, stream_id: i64) {
-        self.stream_of_port.lock().insert(local_port, stream_id);
+        self.stream_of_port.rcu(|bindings| {
+            let mut bindings = HashMap::clone(bindings);
+            bindings.insert(local_port, stream_id);
+            bindings
+        });
     }
 
     /// Drop a group's stream binding when the group disappears.
     pub fn unbind_port(&self, local_port: u16) {
-        if let Some(stream_id) = self.stream_of_port.lock().remove(&local_port) {
-            self.per_stream.lock().remove(&stream_id);
+        let before = self.stream_of_port.rcu(|bindings| {
+            let mut bindings = HashMap::clone(bindings);
+            bindings.remove(&local_port);
+            bindings
+        });
+        if let Some(stream_id) = before.get(&local_port) {
+            self.per_stream.rcu(|links| {
+                let mut links = LinksByStream::clone(links);
+                links.remove(stream_id);
+                links
+            });
         }
     }
 
     /// Replace the per-stream statistics.
-    pub fn set_per_stream(&self, stats: HashMap<i64, Vec<srtla::receiver::LinkStats>>) {
-        *self.per_stream.lock() = stats;
+    pub fn set_per_stream(&self, stats: LinksByStream) {
+        self.per_stream.store(Arc::new(stats));
     }
 
     /// Link statistics for one stream, if the SRTLA receiver knows it.
     #[must_use]
-    pub fn links_for(&self, stream_id: i64) -> Option<Vec<srtla::receiver::LinkStats>> {
-        self.per_stream.lock().get(&stream_id).cloned()
+    pub fn links_for(&self, stream_id: i64) -> Option<Arc<Vec<srtla::receiver::LinkStats>>> {
+        self.per_stream.load().get(&stream_id).cloned()
     }
 
     /// Port-to-stream bindings, for the aggregator.
     #[must_use]
-    pub fn bindings(&self) -> HashMap<u16, i64> {
-        self.stream_of_port.lock().clone()
+    pub fn bindings(&self) -> Arc<HashMap<u16, i64>> {
+        self.stream_of_port.load_full()
     }
 
     /// Links currently demoted by the ACK throttle, for `/metrics`.
@@ -216,40 +234,31 @@ pub fn spawn(
     let thread = std::thread::Builder::new()
         .name("srtla-rx".into())
         .spawn(move || {
-            // Ports currently bound to a group; a port that disappears from the
-            // driver must disappear from the map, otherwise a stale entry could
-            // authorise a new publisher against an old uplink.
+            // Ports currently bound to a group.
             let mut known: std::collections::HashSet<u16> = std::collections::HashSet::new();
+            let mut groups = Vec::new();
+            let mut links = 0;
+            let mut topology = None;
             while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Err(e) = driver.poll_once(Some(Duration::from_millis(100))) {
                     tracing::error!(error = %e, "srtla poll failed");
                     break;
                 }
-                let bindings = driver.group_bindings();
-                let mut current = std::collections::HashSet::with_capacity(bindings.len());
-                for (port, uplinks) in bindings {
-                    current.insert(port);
-                    let ips: Vec<IpAddr> = uplinks.into_iter().map(|a| a.ip()).collect();
-                    if known.contains(&port) {
-                        real_peer.update(port, ips);
-                    } else {
-                        real_peer.bind(port, ips);
-                    }
+                // This runs after every poll, in the path of the media, so what
+                // only changes with a group or a link is not rebuilt until then.
+                let current = Some(driver.topology());
+                if topology != current {
+                    topology = current;
+                    known = publish_bindings(&driver, known, &real_peer, &status_thread);
+                    groups = driver.group_links();
+                    links = groups
+                        .iter()
+                        .map(|(_, g)| driver.receiver().link_count(*g))
+                        .sum();
                 }
-                for stale in known.difference(&current) {
-                    real_peer.unbind(*stale);
-                    status_thread.unbind_port(*stale);
-                }
-                known = current;
-
-                let groups = driver.group_links();
-                let links: usize = groups
-                    .iter()
-                    .map(|(_, g)| driver.receiver().link_count(*g))
-                    .sum();
                 status_thread.update(
                     driver.counters(),
-                    driver.receiver().groups().len(),
+                    driver.receiver().group_count(),
                     links,
                     driver.receiver().throttled_links(),
                 );
@@ -258,18 +267,11 @@ pub fn spawn(
                 // so `stats.v1` reports real links instead of `null`.
                 let port_to_stream = status_thread.bindings();
                 if !port_to_stream.is_empty() {
-                    let now = std::time::Instant::now();
-                    let mut per_stream: HashMap<i64, Vec<srtla::receiver::LinkStats>> =
-                        HashMap::new();
-                    for (port, group) in groups {
-                        if let Some(stream_id) = port_to_stream.get(&port) {
-                            per_stream
-                                .entry(*stream_id)
-                                .or_default()
-                                .extend(driver.receiver().link_stats(group, now));
-                        }
-                    }
-                    status_thread.set_per_stream(per_stream);
+                    status_thread.set_per_stream(links_by_stream(
+                        driver.receiver(),
+                        &groups,
+                        &port_to_stream,
+                    ));
                 }
             }
             // Drop every mapping before the driver closes its sockets.
@@ -289,6 +291,52 @@ pub fn spawn(
     })
 }
 
+/// Bring the uplink map in line with the driver's groups; returns their ports.
+///
+/// A port that disappears from the driver must disappear from the map, otherwise
+/// a stale entry could authorise a new publisher against an old uplink.
+fn publish_bindings(
+    driver: &srtla::Driver,
+    known: std::collections::HashSet<u16>,
+    real_peer: &RealPeer,
+    status: &SrtlaStatus,
+) -> std::collections::HashSet<u16> {
+    let bindings = driver.group_bindings();
+    let mut current = std::collections::HashSet::with_capacity(bindings.len());
+    for (port, uplinks) in bindings {
+        current.insert(port);
+        let ips: Vec<IpAddr> = uplinks.into_iter().map(|a| a.ip()).collect();
+        if known.contains(&port) {
+            real_peer.update(port, ips);
+        } else {
+            real_peer.bind(port, ips);
+        }
+    }
+    for stale in known.difference(&current) {
+        real_peer.unbind(*stale);
+        status.unbind_port(*stale);
+    }
+    current
+}
+
+/// The current link statistics of every group that carries a stream.
+fn links_by_stream(
+    receiver: &srtla::receiver::Receiver,
+    groups: &[(u16, srtla::receiver::GroupKey)],
+    port_to_stream: &HashMap<u16, i64>,
+) -> LinksByStream {
+    let now = std::time::Instant::now();
+    let mut by_stream = LinksByStream::with_capacity(port_to_stream.len());
+    for (port, group) in groups {
+        if let Some(stream_id) = port_to_stream.get(port) {
+            // Two groups can carry one stream while a sender reconnects.
+            let links = by_stream.entry(*stream_id).or_default();
+            Arc::make_mut(links).extend(receiver.link_stats(*group, now));
+        }
+    }
+    by_stream
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +344,26 @@ mod tests {
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
+
+    #[test]
+    fn a_closed_group_takes_its_links_out_of_the_stats() {
+        let status = SrtlaStatus::default();
+        status.bind_stream(4000, 1);
+        status.bind_stream(4001, 2);
+        let links = || Arc::new(Vec::new());
+        status.set_per_stream(HashMap::from([(1, links()), (2, links())]));
+        status.unbind_port(4000);
+        assert!(status.links_for(1).is_none());
+        assert!(
+            status.links_for(2).is_some(),
+            "the other stream keeps its own"
+        );
+        assert_eq!(*status.bindings(), HashMap::from([(4001, 2)]));
+        // A port nobody bound changes nothing.
+        status.unbind_port(9);
+        assert!(status.links_for(2).is_some());
+    }
+
     #[test]
     fn a_bound_port_resolves_to_its_primary_uplink() {
         let map = RealPeer::new();
