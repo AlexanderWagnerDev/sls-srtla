@@ -144,8 +144,8 @@ the media:
   a lookup reveals nothing about stored keys through its timing.
 - The access log keeps one row per request. A row reaches SQLite about 100 ms
   after its request; a crash can lose the rows of that time, a normal stop writes
-  them. If the database cannot be written, 200 000 entries wait and further ones
-  are dropped with a warning.
+  them. A write that fails is tried again. Meanwhile 200 000 entries wait, and
+  further ones are dropped with a warning.
 - Webhook subscriptions are read from memory: an event is published on a media or
   accept thread, which must not wait for the database.
 

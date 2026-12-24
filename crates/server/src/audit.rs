@@ -30,6 +30,9 @@ const BATCH: usize = 512;
 /// dropped and counted, because the log must not take the server down.
 const MAX_QUEUED: usize = 200_000;
 
+/// The longest pause before a batch that could not be stored is tried again.
+const MAX_RETRY: Duration = Duration::from_secs(2);
+
 /// How long [`AuditLog::flush`] waits for a database that is not answering.
 const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
@@ -163,11 +166,20 @@ fn run(rx: &Receiver<Entry>, conn: &Mutex<Connection>, shared: &Shared) {
         }
         batch.push(first);
         batch.extend(rx.try_iter().take(BATCH - 1));
-        if let Err(e) = store(conn, &batch) {
-            tracing::debug!(error = %e, entries = batch.len(), "access log write failed");
-            // Every further batch could wait SQLite's busy timeout again.
+        let mut pause = COLLECT;
+        while let Err(e) = store(conn, &batch) {
+            if pause == COLLECT {
+                tracing::warn!(error = %e, "access log write failed; retrying");
+            }
+            report_dropped(shared, &mut reported);
+            wait(pause, shared);
+            pause = (pause * 2).min(MAX_RETRY);
             if shared.closing.load(Ordering::Relaxed) {
-                tracing::warn!(rows = batch.len() + rx.len(), "access log not stored");
+                // One last try, but no waiting for a database that stays away.
+                if store(conn, &batch).is_ok() {
+                    break;
+                }
+                tracing::warn!(entries = batch.len() + rx.len(), "access log not stored");
                 return;
             }
         }
@@ -176,11 +188,25 @@ fn run(rx: &Receiver<Entry>, conn: &Mutex<Connection>, shared: &Shared) {
                 let _ = done.send(());
             }
         }
-        let now = shared.dropped.load(Ordering::Relaxed);
-        if now > reported {
-            tracing::warn!(dropped = now - reported, "access log behind; rows dropped");
-            reported = now;
-        }
+        report_dropped(shared, &mut reported);
+    }
+}
+
+fn report_dropped(shared: &Shared, reported: &mut u64) {
+    let now = shared.dropped.load(Ordering::Relaxed);
+    if now > *reported {
+        tracing::warn!(dropped = now - *reported, "access log behind; rows dropped");
+        *reported = now;
+    }
+}
+
+/// Sleep for `pause`, but not on while the store is closing.
+fn wait(pause: Duration, shared: &Shared) {
+    const STEP: Duration = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    while waited < pause && !shared.closing.load(Ordering::Relaxed) {
+        std::thread::sleep(STEP);
+        waited += STEP;
     }
 }
 
@@ -198,9 +224,12 @@ fn store(conn: &Mutex<Connection>, batch: &[Entry]) -> Result<(), rusqlite::Erro
     let mut conn = conn.lock();
     let tx = conn.transaction()?;
     {
+        // The key may be deleted by now. Its rows then lose the reference, as the
+        // table does for older ones; a violated constraint would hold up the log.
         let mut insert = tx.prepare_cached(
             "INSERT INTO access_logs(api_key_id, endpoint, method, ip_address, status, at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, datetime(?6, 'unixepoch'))",
+             VALUES ((SELECT id FROM api_keys WHERE id = ?1), ?2, ?3, ?4, ?5, \
+              datetime(?6, 'unixepoch'))",
         )?;
         for entry in batch {
             match entry {
@@ -323,6 +352,64 @@ mod tests {
         other.execute_batch("COMMIT").unwrap();
         store.audit().flush();
         assert_eq!(count(&dir.path().join("audit.db")), 100);
+    }
+
+    #[test]
+    fn rows_that_could_not_be_stored_are_stored_once_the_database_works_again() {
+        let (dir, store) = log();
+        let other = Connection::open(dir.path().join("audit.db")).unwrap();
+        other
+            .execute_batch("ALTER TABLE access_logs RENAME TO away")
+            .unwrap();
+        // More than one batch: the first waits for its retry, the rest behind it.
+        let total = BATCH + 7;
+        for n in 0..total {
+            store.audit().access(row(n));
+        }
+        std::thread::sleep(COLLECT * 4);
+        other
+            .execute_batch("ALTER TABLE away RENAME TO access_logs")
+            .unwrap();
+        store.audit().flush();
+        assert_eq!(count(&dir.path().join("audit.db")), total as i64);
+        assert_eq!(store.audit().dropped(), 0);
+    }
+
+    #[test]
+    fn a_database_that_stays_broken_does_not_hold_up_closing() {
+        let (dir, store) = log();
+        Connection::open(dir.path().join("audit.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE access_logs")
+            .unwrap();
+        store.audit().access(row(1));
+        std::thread::sleep(COLLECT * 4);
+        let begun = std::time::Instant::now();
+        drop(store);
+        assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_row_of_a_deleted_api_key_is_stored_without_the_key() {
+        let (dir, store) = log();
+        store.audit().access(AccessRow {
+            api_key_id: Some(4711),
+            ..row(1)
+        });
+        store.audit().access(AccessRow {
+            api_key_id: Some(1),
+            ..row(2)
+        });
+        store.audit().flush();
+        let ids: Vec<Option<i64>> = Connection::open(dir.path().join("audit.db"))
+            .unwrap()
+            .prepare("SELECT api_key_id FROM access_logs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, [None, Some(1)]);
     }
 
     #[test]
