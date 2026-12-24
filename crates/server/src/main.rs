@@ -294,7 +294,9 @@ fn main() -> std::process::ExitCode {
     let _ = maintenance.join();
     rt.shutdown_timeout(Duration::from_secs(2));
     // Requests were still answered while the server drained.
-    store.audit().flush();
+    if !store.audit().flush() {
+        tracing::error!("the last access log rows are not stored");
+    }
     std::process::ExitCode::SUCCESS
 }
 

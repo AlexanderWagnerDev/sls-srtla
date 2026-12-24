@@ -353,7 +353,7 @@ impl IntoResponse for Problem {
 /// slow is never cut off, however long it takes.
 ///
 /// The accept queue is as long as the kernel allows (`net.core.somaxconn`, 4096
-/// on Linux). `TcpListener::bind` asks for 128: when more clients than that
+/// on Linux), up to 4096. `TcpListener::bind` asks for 128: when more clients than that
 /// connect at once, for example after a restart, the kernel drops their
 /// handshakes and they wait a second or more for the retransmission.
 ///
@@ -1651,6 +1651,11 @@ async fn list_api_keys(
 ) -> Result<Json<Vec<ApiKeyView>>, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
     let snapshot = state.shared.auth.snapshot();
+    let mut last_used = state
+        .shared
+        .store
+        .api_keys_last_used()
+        .map_err(|e| Problem::server(e.to_string()))?;
     let mut out = Vec::new();
     for (_, key) in snapshot.raw_api_keys() {
         out.push(ApiKeyView {
@@ -1658,7 +1663,7 @@ async fn list_api_keys(
             name: key.name,
             permissions: key.permissions.as_str().to_string(),
             active: key.active,
-            last_used: key.last_used,
+            last_used: last_used.remove(&key.id).flatten(),
         });
     }
     Ok(Json(out))
@@ -2281,6 +2286,23 @@ mod tests {
             !list.contains("ak_"),
             "the key itself must never be listed: {list}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_key_list_shows_a_use_stored_after_the_last_reload() {
+        let (app, shared, admin, _dir) = app();
+        let list = async || {
+            let req = with_conn(
+                Request::builder()
+                    .uri("/api/v1/api-keys")
+                    .header("authorization", format!("Bearer {admin}")),
+            );
+            let (_, body) = call(&app, req).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        list().await;
+        assert!(shared.store.audit().flush());
+        assert!(list().await[0]["last_used"].is_string());
     }
 
     #[tokio::test]

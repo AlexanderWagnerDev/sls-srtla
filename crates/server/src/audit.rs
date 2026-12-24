@@ -128,13 +128,13 @@ impl AuditLog {
     }
 
     /// Wait until everything queued so far is stored, at most [`FLUSH_WAIT`].
-    pub fn flush(&self) {
+    /// `false` when it is not.
+    pub fn flush(&self) -> bool {
         let (done, wait) = crossbeam_channel::bounded(1);
-        if let Some(tx) = &self.tx
-            && tx.send(Entry::Flush(done)).is_ok()
-        {
-            let _ = wait.recv_timeout(FLUSH_WAIT);
-        }
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Entry::Flush(done)).is_ok())
+            && wait.recv_timeout(FLUSH_WAIT).is_ok()
     }
 
     fn push(&self, entry: Entry) {
@@ -387,6 +387,13 @@ mod tests {
         let begun = std::time::Instant::now();
         drop(store);
         assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_flush_reports_whether_everything_is_stored() {
+        let (_dir, store) = log();
+        store.audit().access(row(1));
+        assert!(store.audit().flush());
     }
 
     #[test]

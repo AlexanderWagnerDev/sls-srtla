@@ -19,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Schema version this binary understands.
@@ -546,7 +547,9 @@ pub struct Store {
     snapshot: arc_swap::ArcSwap<AuthSnapshot>,
     /// The active webhook rows, so that an event on a media thread neither
     /// waits for the database lock nor reads the disk.
-    webhooks: arc_swap::ArcSwap<Vec<WebhookRow>>,
+    webhooks: arc_swap::ArcSwap<Vec<Arc<WebhookRow>>>,
+    /// The last read of the webhook rows failed, so `webhooks` may be outdated.
+    webhooks_stale: AtomicBool,
 }
 
 /// An active webhook as stored, its secret still encrypted.
@@ -554,6 +557,20 @@ pub struct Store {
 struct WebhookRow {
     subscription: crate::webhooks::Subscription,
     secret_enc: Option<Vec<u8>>,
+}
+
+impl WebhookRow {
+    fn new(id: i64, url: String, events: &str, secret_enc: Option<Vec<u8>>) -> Self {
+        Self {
+            subscription: crate::webhooks::Subscription {
+                id,
+                url,
+                events: events.split(',').map(str::to_string).collect(),
+                active: true,
+            },
+            secret_enc,
+        }
+    }
 }
 
 impl Store {
@@ -752,6 +769,7 @@ impl Store {
             hasher,
             snapshot: arc_swap::ArcSwap::from_pointee(AuthSnapshot::default()),
             webhooks: arc_swap::ArcSwap::default(),
+            webhooks_stale: AtomicBool::new(false),
         });
         // The snapshot must be built *after* the admin key insert above, otherwise
         // the first start would hand out a key that the running process cannot
@@ -760,11 +778,27 @@ impl Store {
         Ok((store, report))
     }
 
-    /// Rebuild the in-memory snapshot from the database.
+    /// Rebuild everything held in memory from the database.
     ///
     /// # Errors
-    /// Propagates SQLite failures; the caller keeps the previous snapshot on error.
+    /// Propagates SQLite failures. What could be read counts even so: a revoked
+    /// key must not stay valid because the webhooks cannot be read.
     pub fn reload(&self) -> Result<(), DbError> {
+        let auth = self.reload_auth();
+        let webhooks = self.reload_webhooks();
+        self.webhooks_stale
+            .store(webhooks.is_err(), Ordering::Relaxed);
+        auth.and(webhooks)
+    }
+
+    /// Whether the webhook rows still have to be read again.
+    #[must_use]
+    pub fn webhooks_stale(&self) -> bool {
+        self.webhooks_stale.load(Ordering::Relaxed)
+    }
+
+    /// Rebuild the snapshot of streams and keys; the previous one stays on error.
+    fn reload_auth(&self) -> Result<(), DbError> {
         let conn = self.conn.lock();
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
 
@@ -850,7 +884,6 @@ impl Store {
             rows.collect::<Result<_, _>>()?
         };
 
-        self.reload_webhooks(&conn)?;
         let streams: Vec<_> = streams.into_iter().map(Arc::new).collect();
         self.snapshot.store(Arc::new(AuthSnapshot {
             hasher: Arc::clone(&self.hasher),
@@ -1027,7 +1060,7 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok((id, stats))
     }
 
@@ -1066,7 +1099,7 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(())
     }
 
@@ -1113,7 +1146,7 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(stats)
     }
 
@@ -1208,7 +1241,7 @@ impl Store {
         };
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok((added, stats))
     }
 
@@ -1241,7 +1274,7 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(())
     }
 
@@ -1295,7 +1328,7 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(stats)
     }
 
@@ -1321,7 +1354,7 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(())
     }
 
@@ -1342,7 +1375,7 @@ impl Store {
         )?;
         let id = conn.last_insert_rowid();
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok((id, key))
     }
 
@@ -1357,8 +1390,20 @@ impl Store {
             return Err(DbError::Invalid(format!("api key {id} does not exist")));
         }
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(())
+    }
+
+    /// When each API key was last used, as stored: the uses are written in the
+    /// background, so a snapshot can be older than the row.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
+    pub fn api_keys_last_used(&self) -> Result<HashMap<i64, Option<String>>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT id, last_used FROM api_keys")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(DbError::from)
     }
 
     /// The access log queue.
@@ -1412,7 +1457,7 @@ impl Store {
             params![hash_hex, id, format!("{}%", secret::LEGACY_SLS_PREFIX)],
         )?;
         drop(conn);
-        self.reload()
+        self.reload_auth()
     }
 
     /// Mark an API key as used, at most once per minute per key.
@@ -1496,7 +1541,7 @@ impl Store {
             return Err(DbError::Invalid(format!("stream {id} does not exist")));
         }
         drop(conn);
-        self.reload()?;
+        self.reload_auth()?;
         Ok(())
     }
 
@@ -1565,7 +1610,19 @@ impl Store {
             params![url, secret_enc, events.join(",")],
         )?;
         let id = conn.last_insert_rowid();
-        self.reload_webhooks(&conn)?;
+        // The change goes into the copy in memory as it is: reading the table
+        // again could fail after the row was committed.
+        let row = Arc::new(WebhookRow::new(
+            id,
+            url.into(),
+            &events.join(","),
+            secret_enc,
+        ));
+        self.webhooks.rcu(|rows| {
+            let mut rows = Vec::clone(rows);
+            rows.push(Arc::clone(&row));
+            rows
+        });
         Ok(id)
     }
 
@@ -1598,23 +1655,22 @@ impl Store {
         if changed == 0 {
             return Err(DbError::Invalid(format!("webhook {id} does not exist")));
         }
-        self.reload_webhooks(&conn)
+        self.webhooks.rcu(|rows| {
+            let mut rows = Vec::clone(rows);
+            rows.retain(|w| w.subscription.id != id);
+            rows
+        });
+        Ok(())
     }
 
-    fn reload_webhooks(&self, conn: &Connection) -> Result<(), DbError> {
+    fn reload_webhooks(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock();
         let mut stmt =
             conn.prepare("SELECT id, url, secret_enc, events FROM webhooks WHERE active = 1")?;
         let rows = stmt.query_map([], |r| {
             let events: String = r.get(3)?;
-            Ok(WebhookRow {
-                subscription: crate::webhooks::Subscription {
-                    id: r.get(0)?,
-                    url: r.get(1)?,
-                    events: events.split(',').map(str::to_string).collect(),
-                    active: true,
-                },
-                secret_enc: r.get(2)?,
-            })
+            let row = WebhookRow::new(r.get(0)?, r.get(1)?, &events, r.get(2)?);
+            Ok(Arc::new(row))
         })?;
         let rows = rows.collect::<Result<_, _>>()?;
         self.webhooks.store(Arc::new(rows));
@@ -1641,11 +1697,11 @@ impl Store {
         }
         let box_ = SecretBox::from_key_file(&self.path.with_extension("key")).ok();
         let mut out = Vec::new();
-        for WebhookRow {
-            subscription,
-            secret_enc,
-        } in wanted
-        {
+        for row in wanted {
+            let WebhookRow {
+                subscription,
+                secret_enc,
+            } = &**row;
             let secret = match (secret_enc, &box_) {
                 (None, _) => None,
                 (Some(enc), Some(b)) => match b.open(enc) {

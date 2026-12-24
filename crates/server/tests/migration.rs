@@ -601,6 +601,57 @@ fn the_retention_removes_every_expired_row_and_no_other() {
     assert_eq!(left, 3);
 }
 
+/// The reads of the webhook table fail; what was committed must still count.
+#[test]
+fn unreadable_webhooks_hold_up_neither_a_revocation_nor_a_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wh.db");
+    let (store, _) = Store::open(&path, true, false, false, None).unwrap();
+    let live = server::webhooks::EventKind::StreamLive;
+    let events = [live.as_str().to_string()];
+    let gone = store
+        .create_webhook("https://a.example/", &events, None)
+        .unwrap();
+    store
+        .create_webhook("https://b.example/", &events, None)
+        .unwrap();
+    assert_eq!(store.webhooks_for(live).len(), 2);
+    let (key, _) = store.create_api_key("x", Permissions::Admin).unwrap();
+    // A BLOB where text belongs cannot be read as a webhook.
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE webhooks SET url = x'ff' WHERE id != ?1", [gone])
+        .unwrap();
+
+    store.delete_webhook(gone).unwrap();
+    let left = store.webhooks_for(live);
+    assert_eq!(left, [("https://b.example/".to_string(), None)]);
+
+    store.delete_api_key(key).unwrap();
+    let known = |id| {
+        store
+            .snapshot()
+            .raw_api_keys()
+            .iter()
+            .any(|(_, k)| k.id == id)
+    };
+    assert!(!known(key));
+
+    // A key another process deletes is gone too, and the read is due again.
+    let (key, _) = store.create_api_key("y", Permissions::Admin).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute("DELETE FROM api_keys WHERE id = ?1", [key])
+        .unwrap();
+    assert!(store.reload().is_err());
+    assert!(!known(key));
+    assert!(store.webhooks_stale());
+    other.execute("DELETE FROM webhooks", []).unwrap();
+    store.reload().unwrap();
+    assert!(!store.webhooks_stale());
+    assert!(store.webhooks_for(live).is_empty());
+}
+
 #[test]
 fn the_webhook_secret_is_encrypted_at_rest() {
     let dir = tempfile::tempdir().unwrap();

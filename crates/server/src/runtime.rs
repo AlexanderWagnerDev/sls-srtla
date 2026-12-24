@@ -570,7 +570,9 @@ impl Server {
         drop(self.egress.take());
 
         // 5. Store the queued access log rows, then checkpoint the WAL so a restart does not have to recover it.
-        self.shared.store.audit().flush();
+        if !self.shared.store.audit().flush() {
+            tracing::error!("the last access log rows are not stored");
+        }
         if let Err(e) = self.shared.store.checkpoint() {
             tracing::warn!(error = %e, "WAL checkpoint failed");
         }
@@ -662,10 +664,12 @@ fn spawn_accept_egress(
 fn sync_external_changes(store: &Store, auth: &Auth) {
     match store.data_version() {
         Ok(version) => {
-            if version != auth.snapshot().data_version {
-                match store.reload() {
+            if version != auth.snapshot().data_version || store.webhooks_stale() {
+                let reloaded = store.reload();
+                // Also after an error: the keys may have been read.
+                auth.reload(store.snapshot());
+                match reloaded {
                     Ok(()) => {
-                        auth.reload(store.snapshot());
                         tracing::info!("database changed by another process; auth reloaded");
                     }
                     Err(e) => {
