@@ -104,8 +104,8 @@ async fn connection(plan: Arc<Plan>, request: Vec<u8>, offset: Duration) -> Seen
         }
         // A server that is far behind must not keep the generator running.
         if Instant::now() > plan.end + Duration::from_secs(2) {
-            let left = (plan.end - due).as_secs_f64() / plan.interval.as_secs_f64();
-            seen.unsent = left.ceil() as u64;
+            let left = plan.end - due;
+            seen.unsent = left.as_nanos().div_ceil(plan.interval.as_nanos()) as u64;
             seen.due += seen.unsent;
             break;
         }
