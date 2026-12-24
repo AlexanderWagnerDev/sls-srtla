@@ -84,13 +84,13 @@ SCENARIOS |= {
 }
 
 
-def free_ports(count):
+def free_ports(*kinds):
     held, ports = [], []
-    for _ in range(count):
-        tcp = socket.socket()
-        tcp.bind(("127.0.0.1", 0))
-        held.append(tcp)
-        ports.append(tcp.getsockname()[1])
+    for kind in kinds:
+        s = socket.socket(type=kind)
+        s.bind(("127.0.0.1", 0))
+        held.append(s)
+        ports.append(s.getsockname()[1])
     for s in held:
         s.close()
     return ports
@@ -101,7 +101,8 @@ class Server:
 
     def __init__(self, build, configured):
         self.dir = tempfile.TemporaryDirectory()
-        self.api, self.ingest, self.egress, self.srtla = free_ports(4)
+        self.api, self.ingest, self.egress, self.srtla = free_ports(
+            socket.SOCK_STREAM, *[socket.SOCK_DGRAM] * 3)
         config = os.path.join(self.dir.name, "config.toml")
         with open(config, "w", encoding="utf-8") as f:
             f.write(f"""
@@ -243,13 +244,14 @@ class Media:
             [f"{TOOLS}/media_load", f"{host}:{server.ingest}", f"{host}:{server.egress}",
              f"{host}:{server.srtla}", str(seconds), str(case["players"]),
              str(case["loss"]), str(case["reorder"]), str(case["churn"]), *specs],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if self.process.stdout.readline().strip() != "ready":
             sys.exit("media_load: " + self.process.stderr.read())
 
     def result(self):
         if self.process is None:
             return None
+        # Closes its stdin, which ends the streams.
         out, err = self.process.communicate(timeout=120)
         if self.process.returncode:
             sys.exit("media_load: " + err)
@@ -273,8 +275,8 @@ def measure(build, name, seconds):
     case = SCENARIOS[name]
     server = Server(build, max(case["configured"], len(case["streams"])))
     try:
-        # Media runs before and after the HTTP load, so both ends are covered.
-        media = Media(server, case, seconds + 4)
+        # Media runs before and after the HTTP load, however long that takes.
+        media = Media(server, case, seconds + 90)
         time.sleep(2)
         peak = {"sockets": 0}
         done = threading.Event()
@@ -293,6 +295,7 @@ def measure(build, name, seconds):
         done.set()
         watcher.join()
         loaded = server.memory()
+        time.sleep(2)
         media = media.result()
         time.sleep(1)
         cpu = cpu_between(before, after, elapsed)

@@ -13,7 +13,8 @@
 //! `srt:<publisher key>:<player key>:<kbit/s>` or `srtla:…`. The last `churn`
 //! streams connect, run for a second, disconnect and start again.
 //!
-//! Prints `ready` once every steady stream is connected, then one JSON object.
+//! Prints `ready` once every steady stream is connected. Runs for `seconds`, or
+//! until stdin is closed, then prints one JSON object.
 
 use srt::{Epoll, Socket, Stats, ffi};
 use srtla::packet;
@@ -27,6 +28,7 @@ use tokio::net::UdpSocket;
 
 const PAYLOAD: usize = 1316;
 const LATENCY_MS: i32 = 200;
+const DRAIN: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Spec {
@@ -249,6 +251,8 @@ fn publish(mut publishers: Vec<Publisher>, epoch: Instant, stop: &AtomicBool) ->
 }
 
 struct Player {
+    /// Index of its publisher.
+    publisher: usize,
     socket: Socket,
     next: Option<u32>,
     received: u64,
@@ -270,7 +274,8 @@ impl Player {
         match self.next {
             Some(next) if sequence < next => self.disordered += 1,
             Some(next) => self.missing += u64::from(sequence - next),
-            None => {}
+            // Every player is connected before the first message is sent.
+            None => self.missing += u64::from(sequence),
         }
         self.next = Some(sequence.max(self.next.unwrap_or(0)) + 1);
         if let Some(second) = second {
@@ -461,6 +466,7 @@ fn run(setup: &Setup, specs: &[Spec], churned: usize) -> Result<serde_json::Valu
                 }
             };
             players.push(Player {
+                publisher: publishers.len() - 1,
                 socket,
                 next: None,
                 received: 0,
@@ -482,14 +488,15 @@ fn run(setup: &Setup, specs: &[Spec], churned: usize) -> Result<serde_json::Valu
         p.next = now;
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let drained = Arc::new(AtomicBool::new(false));
     let seconds = setup.seconds;
     let publishing = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || publish(publishers, epoch, &stop))
     };
     let playing = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || play(players, epoch, seconds, &stop))
+        let drained = Arc::clone(&drained);
+        std::thread::spawn(move || play(players, epoch, seconds, &drained))
     };
     let churners: Vec<_> = churn_specs
         .into_iter()
@@ -498,11 +505,20 @@ fn run(setup: &Setup, specs: &[Spec], churned: usize) -> Result<serde_json::Valu
             std::thread::spawn(move || churn(&setup, addr, &spec, &stop))
         })
         .collect();
-    std::thread::sleep(Duration::from_secs(seconds));
+    let (closed, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    let _ = wait.recv_timeout(Duration::from_secs(seconds));
+    let ran = now.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
 
     let publishers = publishing.join().map_err(|_| "publisher thread died")?;
-    let (players, mut latencies, buffered_max) =
+    // What is still in the buffers arrives within the two configured latencies.
+    std::thread::sleep(DRAIN);
+    drained.store(true, Ordering::Relaxed);
+    let (mut players, mut latencies, buffered_max) =
         playing.join().map_err(|_| "player thread died")?;
     let (mut connects, mut medias, mut churn_failures) = (Vec::new(), Vec::new(), 0);
     for churner in churners {
@@ -510,6 +526,11 @@ fn run(setup: &Setup, specs: &[Spec], churned: usize) -> Result<serde_json::Valu
         connects.extend(c);
         medias.extend(m);
         churn_failures += f;
+    }
+    // Nothing follows the last message, so a loss at the end leaves no gap.
+    for p in &mut players {
+        let sent = publishers.get(p.publisher).map_or(0, |p| p.sequence);
+        p.missing += u64::from(sent.saturating_sub(p.next.unwrap_or(0)));
     }
     latencies.sort_unstable();
     connects.sort_unstable();
@@ -532,7 +553,7 @@ fn run(setup: &Setup, specs: &[Spec], churned: usize) -> Result<serde_json::Valu
         "player_disconnects": players.iter().filter(|p| !p.connected).count(),
         "sent": publishers.iter().map(|p| u64::from(p.sequence)).sum::<u64>(),
         "received": received,
-        "received_mbps": received as f64 * PAYLOAD as f64 * 8.0 / seconds as f64 / 1e6,
+        "received_mbps": received as f64 * PAYLOAD as f64 * 8.0 / ran / 1e6,
         "missing": players.iter().map(|p| p.missing).sum::<u64>(),
         "disordered": players.iter().map(|p| p.disordered).sum::<u64>(),
         "publisher_retransmits": sum(&sent, |s| s.pkt_retrans_total),

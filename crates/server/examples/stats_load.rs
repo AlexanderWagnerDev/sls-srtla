@@ -29,6 +29,8 @@ struct Seen {
     limited: u64,
     other_status: u64,
     transport_errors: u64,
+    /// Due, but not sent because the server was too far behind.
+    unsent: u64,
     body_bytes: u64,
 }
 
@@ -102,7 +104,9 @@ async fn connection(plan: Arc<Plan>, request: Vec<u8>, offset: Duration) -> Seen
         }
         // A server that is far behind must not keep the generator running.
         if Instant::now() > plan.end + Duration::from_secs(2) {
-            seen.due += 1;
+            let left = (plan.end - due).as_secs_f64() / plan.interval.as_secs_f64();
+            seen.unsent = left.ceil() as u64;
+            seen.due += seen.unsent;
             break;
         }
         seen.due += 1;
@@ -206,6 +210,7 @@ fn main() -> ExitCode {
                 total.limited += seen.limited;
                 total.other_status += seen.other_status;
                 total.transport_errors += seen.transport_errors;
+                total.unsent += seen.unsent;
                 total.body_bytes += seen.body_bytes;
             }
         }
@@ -233,6 +238,7 @@ fn main() -> ExitCode {
             "status_429": total.limited,
             "status_other": total.other_status,
             "transport_errors": total.transport_errors,
+            "unsent": total.unsent,
             "body_bytes_avg": total.body_bytes.checked_div(total.ok),
             "min_ms": at(0.0), "p50_ms": at(0.5), "p95_ms": at(0.95),
             "p99_ms": at(0.99), "max_ms": at(1.0),
