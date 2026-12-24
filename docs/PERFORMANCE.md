@@ -172,16 +172,18 @@ to running streams.
 
 ```bash
 cargo build --release -p sls-srtla --bins --examples
-python3 scripts/bench-stats.py --repeat 3 --out new.json          # all scenarios
+python3 scripts/bench-stats.py --repeat 3 > results.jsonl         # all scenarios
 python3 scripts/bench-stats.py --only idle-max,mixed-max          # some of them
-python3 scripts/bench-stats.py --server /path/to/old/sls-srtla    # compare a build
+python3 scripts/bench-stats.py --compare --repeat 3 > both.jsonl  # against an older build
 python3 scripts/bench-stats.py --soak 3600 --soak-load 5000       # long run
 ```
 
 The script starts the server with its own database and rate limits off, publishes
 and plays real SRT and SRTLA streams (`media_load`) and sends the requests
 (`stats_load`) on a fixed schedule. A latency counts from the moment the request was
-due, so a server that falls behind cannot hide it.
+due, so a server that falls behind cannot hide it. For `--compare`, copy the older
+`sls-srtla` to `target/baseline/sls-srtla`; both builds then take turns in every
+scenario.
 
 Measured on 4 vCPUs (Intel Xeon 2.1 GHz, shared with both load generators), Linux
 6.18, against 0.1.3 with the two builds taking turns. Median of three runs, lowest
@@ -204,6 +206,13 @@ HTTP at its maximum, no message was lost and the p99.9 latency through the serve
 stayed at 413 ms before and 420 ms after, of which 400 ms are the two configured SRT
 latencies; repeated runs of one build differ by more than that. Memory was the
 same or up to 3 MB lower, and 5 MB higher with 5 000 clients, which are now all served.
+
+One hour with 500 clients, 5 000 requests/s and ten running streams answered all
+17.7 million requests. The p99 stayed between 2.4 and 3.3 ms, memory was 66 MB after
+5 and 30 minutes and 68 MB at the end, and no message was lost (p99.9 latency
+405 ms). Ten seconds after the load every client socket was closed, the HTTP threads
+used no CPU, and memory was down to 33 MB. The access log had grown by 1.5 GB, see
+[CONFIGURATION.md](CONFIGURATION.md).
 
 What each change is worth, measured by switching one off:
 

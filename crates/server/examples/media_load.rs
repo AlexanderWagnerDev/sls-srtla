@@ -258,6 +258,31 @@ struct Player {
     seconds: Vec<u32>,
 }
 
+impl Player {
+    /// Count one message that arrived `now`, in the given second of the run, and
+    /// return its latency.
+    fn record(&mut self, message: &[u8], now: u64, second: Option<usize>) -> u32 {
+        let mut head = [0u8; 12];
+        head.copy_from_slice(&message[..12]);
+        let [s0, s1, s2, s3, at @ ..] = head;
+        let sequence = u32::from_be_bytes([s0, s1, s2, s3]);
+        self.received += 1;
+        match self.next {
+            Some(next) if sequence < next => self.disordered += 1,
+            Some(next) => self.missing += u64::from(sequence - next),
+            None => {}
+        }
+        self.next = Some(sequence.max(self.next.unwrap_or(0)) + 1);
+        if let Some(second) = second {
+            if self.seconds.len() <= second {
+                self.seconds.resize(second + 1, 0);
+            }
+            self.seconds[second] += 1;
+        }
+        u32::try_from(now.saturating_sub(u64::from_be_bytes(at))).unwrap_or(u32::MAX)
+    }
+}
+
 /// Read every player until `stop`; the latencies are in microseconds.
 fn play(
     mut players: Vec<Player>,
@@ -289,26 +314,10 @@ fn play(
             loop {
                 match p.socket.recv(&mut buf) {
                     Ok(n) if n == PAYLOAD => {
-                        let sequence = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                        let mut at = [0u8; 8];
-                        at.copy_from_slice(&buf[4..12]);
                         let now = epoch.elapsed().as_micros() as u64;
-                        let late = now.saturating_sub(u64::from_be_bytes(at));
-                        latencies.push(u32::try_from(late).unwrap_or(u32::MAX));
-                        p.received += 1;
-                        match p.next {
-                            Some(next) if sequence < next => p.disordered += 1,
-                            Some(next) => p.missing += u64::from(sequence - next),
-                            None => {}
-                        }
-                        p.next = Some(sequence.max(p.next.unwrap_or(0)) + 1);
-                        let second = started.elapsed().as_secs() as usize;
-                        if second < seconds as usize {
-                            if p.seconds.len() <= second {
-                                p.seconds.resize(second + 1, 0);
-                            }
-                            p.seconds[second] += 1;
-                        }
+                        let second = started.elapsed().as_secs();
+                        let second = (second < seconds).then_some(second as usize);
+                        latencies.push(p.record(&buf, now, second));
                     }
                     Ok(_) => break,
                     Err(e) if e.is(ffi::SRT_EASYNCRCV) => {

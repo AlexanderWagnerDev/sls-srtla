@@ -6,13 +6,15 @@ the `media_load` example, sends HTTP load with the `stats_load` example, and
 samples the server process from /proc. Linux only, standard library only.
 
     cargo build --release --bin sls-srtla --example stats_load --example media_load
-    python3 scripts/bench-stats.py --out results.json            # every scenario
+    python3 scripts/bench-stats.py > results.jsonl               # every scenario
     python3 scripts/bench-stats.py --only idle-1000,srtla-1      # some of them
-    python3 scripts/bench-stats.py --soak 3600 --out soak.json   # one long run
+    python3 scripts/bench-stats.py --soak 3600 > soak.jsonl      # one long run
 
-`--server` takes another binary, so two builds are compared with the same
-generator, the same scenarios and the same machine. Generator and server share
-the CPUs, so the maximum rates are lower bounds for the server.
+Every result is one line of JSON on stdout, with a summary on stderr. With
+`--compare`, each scenario also runs with an older build that was copied to
+target/baseline/sls-srtla, so both take turns on the same machine with the same
+generator. Generator and server share the CPUs, so the maximum rates are lower
+bounds for the server.
 """
 import argparse
 import json
@@ -28,6 +30,9 @@ import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILDS = {"baseline": f"{ROOT}/target/baseline/sls-srtla",
+          "current": f"{ROOT}/target/release/sls-srtla"}
+TOOLS = f"{ROOT}/target/release/examples"
 TICKS = os.sysconf("SC_CLK_TCK")
 
 # The load levels: (connections, requests per second); 0 sends back to back.
@@ -92,7 +97,7 @@ def free_ports(count):
 class Server:
     """One server process with its own database and `configured` streams."""
 
-    def __init__(self, binary, configured):
+    def __init__(self, build, configured):
         self.dir = tempfile.TemporaryDirectory()
         self.api, self.ingest, self.egress, self.srtla = free_ports(4)
         config = os.path.join(self.dir.name, "config.toml")
@@ -121,7 +126,7 @@ bitrate_window = "1s"
 """)
         self.log = os.path.join(self.dir.name, "server.log")
         with open(self.log, "w", encoding="utf-8") as log:
-            self.process = subprocess.Popen([binary, "--config", config],
+            self.process = subprocess.Popen([BUILDS[build], "--config", config],
                                             stdout=log, stderr=subprocess.STDOUT)
         self.wait_ready()
         with open(self.log, encoding="utf-8") as f:
@@ -217,7 +222,7 @@ def cpu_between(before, after, seconds):
     return result
 
 
-def paths(server, case):
+def paths(case):
     count = len(case["streams"]) or case["configured"]
     one = [f"/stats?key=sts_bench{i:04}" for i in range(count)]
     every = ["/api/v1/stats"]
@@ -225,7 +230,7 @@ def paths(server, case):
 
 
 class Media:
-    def __init__(self, tools, server, case, seconds):
+    def __init__(self, server, case, seconds):
         self.process = None
         if not case["streams"]:
             return
@@ -233,7 +238,7 @@ class Media:
                  for i, (kind, kbps) in enumerate(case["streams"])]
         host = "127.0.0.1"
         self.process = subprocess.Popen(
-            [f"{tools}/media_load", f"{host}:{server.ingest}", f"{host}:{server.egress}",
+            [f"{TOOLS}/media_load", f"{host}:{server.ingest}", f"{host}:{server.egress}",
              f"{host}:{server.srtla}", str(seconds), str(case["players"]),
              str(case["loss"]), str(case["reorder"]), str(case["churn"]), *specs],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -249,25 +254,25 @@ class Media:
         return json.loads(out)
 
 
-def http_load(tools, server, case, seconds):
+def http_load(server, case, seconds):
     if case["load"] is None:
         time.sleep(seconds)
         return None
     connections, rate = LEVELS[case["load"]]
     out = subprocess.run(
-        [f"{tools}/stats_load", f"127.0.0.1:{server.api}", str(connections), str(rate),
-         str(seconds), *paths(server, case)],
+        [f"{TOOLS}/stats_load", f"127.0.0.1:{server.api}", str(connections), str(rate),
+         str(seconds), *paths(case)],
         env={**os.environ, "STATS_LOAD_TOKEN": server.token},
         capture_output=True, text=True, check=True, timeout=seconds + 60)
     return json.loads(out.stdout)
 
 
-def measure(binary, tools, name, seconds):
+def measure(build, name, seconds):
     case = SCENARIOS[name]
-    server = Server(binary, max(case["configured"], len(case["streams"])))
+    server = Server(build, max(case["configured"], len(case["streams"])))
     try:
         # Media runs before and after the HTTP load, so both ends are covered.
-        media = Media(tools, server, case, seconds + 4)
+        media = Media(server, case, seconds + 4)
         time.sleep(2)
         peak = {"sockets": 0}
         done = threading.Event()
@@ -280,7 +285,7 @@ def measure(binary, tools, name, seconds):
         before, started = server.threads(), time.monotonic()
         watcher = threading.Thread(target=watch)
         watcher.start()
-        http = http_load(tools, server, case, seconds)
+        http = http_load(server, case, seconds)
         elapsed = time.monotonic() - started
         after = server.threads()
         done.set()
@@ -290,7 +295,7 @@ def measure(binary, tools, name, seconds):
         time.sleep(1)
         cpu = cpu_between(before, after, elapsed)
         result = {
-            "scenario": name, "http": http, "media": media, "cpu": cpu,
+            "scenario": name, "build": build, "http": http, "media": media, "cpu": cpu,
             "cpu_total_pct": round(sum(c["cpu_pct"] for c in cpu.values()), 1),
             "rss_before_kb": before_memory["VmRSS"], "rss_loaded_kb": loaded["VmRSS"],
             "rss_peak_kb": loaded["VmHWM"], "rss_after_kb": server.memory()["VmRSS"],
@@ -305,26 +310,26 @@ def measure(binary, tools, name, seconds):
         server.stop()
 
 
-def soak(binary, tools, seconds, load):
+def soak(seconds, load):
     """Media and constant HTTP load, sampled all the way and once at rest after."""
     case = {**SCENARIOS["mixed-1000"], "load": load}
-    server = Server(binary, case["configured"])
+    server = Server("current", case["configured"])
     samples = []
     try:
-        media = Media(tools, server, case, seconds)
+        media = Media(server, case, seconds)
         time.sleep(2)
         connections, rate = LEVELS[load]
         step = 60 if seconds >= 300 else 10
         started = time.monotonic()
         while (elapsed := time.monotonic() - started) + step <= seconds - 5:
             before = server.threads()
-            http = http_load(tools, server, case, step)
+            http = http_load(server, case, step)
             cpu = cpu_between(before, server.threads(), time.monotonic() - started - elapsed)
             samples.append({
                 "at_s": round(time.monotonic() - started), **server.memory(),
                 "sockets": server.sockets(), "database_bytes": server.database_bytes(),
                 "cpu_total_pct": round(sum(c["cpu_pct"] for c in cpu.values()), 1), "http": http})
-            print(json.dumps(samples[-1]), flush=True)
+            print(json.dumps(samples[-1]), file=sys.stderr, flush=True)
         media = media.result()
         time.sleep(10)
         before = server.threads()
@@ -343,7 +348,7 @@ def line(r):
     def f(value, digits=1):
         return "-" if value is None else f"{value:.{digits}f}"
 
-    return (f"{r['scenario']:<26}{f(http.get('ok_rps'), 0):>8} rps  "
+    return (f"{r['scenario']:<26}{r['build']:<9}{f(http.get('ok_rps'), 0):>8} rps  "
             f"p50 {f(http.get('p50_ms'), 2):>8}  p99 {f(http.get('p99_ms'), 2):>8}  "
             f"max {f(http.get('max_ms')):>7} ms  err {http.get('transport_errors', '-'):>4}  "
             f"{f(r.get('http_cpu_us_per_request')):>6} us/req  cpu {r['cpu_total_pct']:>5}%  "
@@ -351,37 +356,29 @@ def line(r):
             f"lat p99.9 {f(media.get('latency_p999_ms'))} max {f(media.get('latency_max_ms'))}")
 
 
-def save(path, results):
-    if path:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(results, f, indent=1)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", maxsplit=1)[0])
-    parser.add_argument("--server", default=f"{ROOT}/target/release/sls-srtla")
-    parser.add_argument("--tools", default=f"{ROOT}/target/release/examples")
+    parser.add_argument("--compare", action="store_true",
+                        help="also run target/baseline/sls-srtla, taking turns")
     parser.add_argument("--seconds", type=int, default=8, help="HTTP load per scenario")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--only", help="comma separated scenario names")
     parser.add_argument("--soak", type=int, help="one run of this many seconds instead")
     parser.add_argument("--soak-load", choices=LEVELS, default="1000")
-    parser.add_argument("--out", help="write the results as JSON")
     args = parser.parse_args()
     if args.soak:
-        results = soak(args.server, args.tools, args.soak, args.soak_load)
-    else:
-        names = args.only.split(",") if args.only else list(SCENARIOS)
-        unknown = [n for n in names if n not in SCENARIOS]
-        if unknown:
-            parser.error(f"unknown: {unknown}; choose from {list(SCENARIOS)}")
-        results = []
-        for _ in range(args.repeat):
-            for name in names:
-                results.append(measure(args.server, args.tools, name, args.seconds))
-                print(line(results[-1]), flush=True)
-                save(args.out, results)
-    save(args.out, results)
+        print(json.dumps(soak(args.soak, args.soak_load)))
+        return
+    names = args.only.split(",") if args.only else list(SCENARIOS)
+    unknown = [n for n in names if n not in SCENARIOS]
+    if unknown:
+        parser.error(f"unknown: {unknown}; choose from {list(SCENARIOS)}")
+    for _ in range(args.repeat):
+        for name in names:
+            for build in BUILDS if args.compare else ["current"]:
+                result = measure(build, name, args.seconds)
+                print(json.dumps(result), flush=True)
+                print(line(result), file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

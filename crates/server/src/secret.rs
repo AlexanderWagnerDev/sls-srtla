@@ -253,11 +253,8 @@ impl KeyHasher {
     }
 
     fn new(key: &[u8; 32]) -> Self {
-        // A 32-byte secret is padded to HMAC's 64-byte block, as RFC 2104 says.
-        let mut block = [0u8; 64];
-        block[..key.len()].copy_from_slice(key);
         Self {
-            keyed: <Hmac<Sha256> as KeyInit>::new(&block.into()),
+            keyed: Hmac::new_from_slice(key).expect("HMAC takes a key of any length"),
         }
     }
 

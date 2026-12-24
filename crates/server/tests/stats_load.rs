@@ -209,6 +209,7 @@ impl Client {
                 length = value.trim().parse().unwrap();
             }
         }
+        assert!(length <= 1 << 20, "{path}: {length} bytes");
         let mut body = vec![0; length];
         self.stream.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
