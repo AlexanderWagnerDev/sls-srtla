@@ -376,6 +376,22 @@ mod tests {
     }
 
     #[test]
+    fn rows_outlast_a_writer_that_holds_the_lock_longer_than_the_busy_timeout() {
+        let (dir, store) = log();
+        let other = Connection::open(dir.path().join("audit.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for n in 0..100 {
+            store.audit().access(row(n));
+        }
+        // `busy_timeout` is 5 s, so the first attempt has failed by then.
+        std::thread::sleep(Duration::from_secs(6));
+        other.execute_batch("COMMIT").unwrap();
+        assert!(store.audit().flush());
+        assert_eq!(count(&dir.path().join("audit.db")), 100);
+        assert_eq!(store.audit().dropped(), 0);
+    }
+
+    #[test]
     fn a_database_that_stays_broken_does_not_hold_up_closing() {
         let (dir, store) = log();
         Connection::open(dir.path().join("audit.db"))
