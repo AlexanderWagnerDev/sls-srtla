@@ -36,6 +36,22 @@ def type_of(data):
     return int.from_bytes(data[:2], "big") if len(data) >= 2 else None
 
 
+def ack_sequences(data):
+    """Reject truncated and non-word-aligned ACK frames."""
+    if type_of(data) != ACK or len(data) < 8 or (len(data) - 4) % 4:
+        return []
+    return [
+        int.from_bytes(data[4 + 4 * i:8 + 4 * i], "big")
+        for i in range((len(data) - 4) // 4)
+    ]
+
+
+def test_ack_sequences_rejects_malformed_frames():
+    assert ack_sequences(b"") == []
+    assert ack_sequences(ACK.to_bytes(2, "big") + bytes(5)) == []
+    assert ack_sequences(ACK.to_bytes(2, "big") + bytes(6)) == [0]
+
+
 def main():
     rows, sent, answers = load(sys.argv[1])
     failures = []
@@ -50,14 +66,6 @@ def main():
     def first(case):
         a = answers.get(case)
         return a[0] if a else b""
-
-    def ack_sequences(data):
-        if type_of(data) != ACK or len(data) < 8 or (len(data) - 4) % 4:
-            return []
-        return [
-            int.from_bytes(data[4 + 4 * i:8 + 4 * i], "big")
-            for i in range((len(data) - 4) // 4)
-        ]
 
     # REG-05: unknown group from an unknown address -> REG_NGP.
     check("REG-05", "reg2 with an unknown id", type_of(first("reg2-unknown")) == REG_NGP,
