@@ -23,6 +23,10 @@ workflow publishes exactly that section as the release notes.
   lose the rows of the last moment, a normal stop writes them. While the database
   cannot be written, up to 200 000 rows wait and further ones are dropped with a
   warning.
+- `api`: `api.rate_limit_stats` defaults to 300 requests per minute and address
+  instead of 120. NOALBS asks once a second and reads a 429 as offline, so three
+  instances behind one address could switch to the offline scene during a running
+  stream. A value set in the configuration file still applies.
 - `srtla`: the receiver thread rebuilds its uplink map only when a group or a link
   changed, not after every poll.
 

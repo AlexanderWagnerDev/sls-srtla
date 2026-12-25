@@ -68,6 +68,7 @@ projects.
 
 | Player latency | fixed | `egress_options()` inherited `ingest.latency_ms`, so the player listener carried the publisher's latency (120 ms by default): the documented `egress.latency_ms` (2000 ms) and the per-player clamp never reached the socket, and libsrt refuses latency changes on an accepted socket. The listener now carries `egress.latency_ms`; an integration test reads `SRTO_RCVLATENCY` back from the bound listener |
 | Rate limit behind a proxy | fixed | with `api.trust_forwarded_for` on, authentication used `X-Forwarded-For` but the rate limiter still keyed on the proxy address, so one client could exhaust the bucket every client behind the proxy shares. Both use the same client address now - the rightmost entry, which the trusted proxy appended, not the client-controlled prefix; router tests with two forwarded clients and with a spoofed prefix |
+| Default `/stats` rate limit | changed | `api.rate_limit_stats` is 300 instead of 120 per minute and address: NOALBS polls once a second and reads a 429 as offline, so three instances behind one address exceeded the old default; test with five |
 | External database writes | fixed | `PRAGMA data_version` polling is documented but never ran: writes by another process (a panel on the same SQLite file) stayed invisible until SIGHUP or a restart. The maintenance tick now reloads the auth snapshot when another connection changed the file; unit test with a second connection |
 | Windows signal handling | fixed | the non-Unix stub dropped the only sender of the signal channel, so the main loop ended immediately after startup. The handler is now kept for the process lifetime. Type checked for the Windows target; CI has no Windows job, so it is not run |
 | Windows target build | open | `crates/srt/src/epoll.rs` calls `libc::pipe(fds)` and `libc::fcntl` with `F_GETFL`/`F_SETFL`/`O_NONBLOCK`; libc provides none of these for Windows (its `pipe` takes three arguments), so the workspace cannot compile for Windows. A compiler check of the exact calls against libc 0.2.191 for `x86_64-pc-windows-msvc` reports E0425/E0061. A platform-specific wake mechanism is needed before the Windows signal path can be type checked |
@@ -161,7 +162,15 @@ projects.
   1080p camera (the other apps keep the default). IRL4YOU Cam verified by
   running: commit fe9b470, app 1.1.53, API 34 emulator, all 8 cells green
   (both transports, all four profiles; 2 SRTLA links in the live cells, `over-limit`
-  evicted at 100 kbit/s). IRLwhatever v2 alpha.31 changed its initial
+  evicted at 100 kbit/s). Run 51775681171 reported "Connection closed" on
+  the IRL4YOU Cam plain-SRT high-latency cell before any publisher reached
+  the server. For live profiles the driver now gives an explicit startup
+  connection failure time to reconnect, then attempts one restart if the
+  error persists or the app is back at Ready. If still connecting with the
+  error, the driver stops the stream and waits for Ready before starting again.
+  The over-limit profile never retries an expected disconnect. Script
+  self-tests cover these branches; the emulator result for the change
+  remains to be verified. IRLwhatever v2 alpha.31 changed its initial
   setup screen: the previous driver tapped the explanatory "ADD ONE" text
   instead of the relay card and never configured a publisher (all eight
   IRLwhatever cells failed in run 50710725618). Its v2 driver now uses the

@@ -203,7 +203,7 @@ to parse, so nothing is silently ignored.
 |---|---|---|
 | `listen` | `"0.0.0.0:8080"` | Every interface, matching SLS. Firewall it or expose it through a reverse proxy. |
 | `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
-| `rate_limit_stats` | `120` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
+| `rate_limit_stats` | `300` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
 | `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
 | `player_key_as_stats_key` | `true` | Accept a player key as the key on `/stats?key=`. Off requires the stream's or a player's own stats key. |
 | `max_body_bytes` | `65536` | Maximum request body. |

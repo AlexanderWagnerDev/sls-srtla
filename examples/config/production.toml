@@ -70,7 +70,7 @@ ack_throttle = true
 # in front. Use "127.0.0.1:8080" when only a local proxy needs it.
 listen = "0.0.0.0:8080"
 rate_limit = 600
-rate_limit_stats = 120
+rate_limit_stats = 300
 trust_forwarded_for = false
 max_body_bytes = 65536
 

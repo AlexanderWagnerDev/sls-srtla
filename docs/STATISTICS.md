@@ -235,5 +235,5 @@ HTTP/1.1 404 Not Found
 A 401 would confirm that a publisher exists, so the route never sends one. Ten
 failed stats keys from one address within a minute block that address for a
 minute; while blocked, it gets the same 404 even with the right key. Over
-`api.rate_limit_stats` (120 requests per minute per IP by default) the answer
+`api.rate_limit_stats` (300 requests per minute per IP by default) the answer
 is 429 with `Retry-After: 1`.
