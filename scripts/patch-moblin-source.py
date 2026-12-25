@@ -23,6 +23,8 @@ WEBSOCKET = "Moblin/Various/Network/WebSocketClient.swift"
 AUDIO_UNIT = "Moblin/Media/HaishinKit/Media/Audio/AudioUnit.swift"
 
 LOGGER = "Moblin/Various/Logger.swift"
+MIXER_START = "self.mixer?.setRunning(true)"
+MIXER_TIMER = "self.updateMixerTimer()"
 
 PATCHES = [
     # Test build only: Moblin prints its log to stdout, which is lost when
@@ -195,10 +197,10 @@ def main(root: str, skip_missing: bool = False) -> int:
             # updateMixerTimer. Support both pinned revisions and recognize
             # either already-patched form on a rerun.
             alt_old = old.replace(
-                "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+                MIXER_START, MIXER_TIMER
             )
             alt_new = new.replace(
-                "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+                MIXER_START, MIXER_TIMER
             )
         if new in text or (alt_new is not None and alt_new in text):
             print(f"{path}: already patched, skipped")
@@ -225,7 +227,7 @@ def self_test() -> int:
             for rel, old, _new in PATCHES:
                 if rel == AUDIO_UNIT and alternate_audio:
                     old = old.replace(
-                        "self.mixer?.setRunning(true)", "self.updateMixerTimer()"
+                        MIXER_START, MIXER_TIMER
                     )
                 by_file.setdefault(rel, []).append(old)
             for rel, olds in by_file.items():
