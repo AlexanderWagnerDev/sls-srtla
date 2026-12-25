@@ -905,7 +905,7 @@ def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
         lambda ui: allow_permissions(dump("first"), "test"),
     )
     assert ui.taps == ["Allow", "Allow"], ui.taps
-    assert find_text(nodes, r"(?i)^start\s*/\s*stop$") is not None, nodes
+    assert find_text(nodes, IRL4YOU_START) is not None, nodes
 
 
 def test_allow_permissions_ignores_a_label_that_is_not_a_button():
@@ -965,10 +965,10 @@ def test_irl4you_start_fails_when_the_front_camera_does_not_fit_either():
 
 def test_find_text_checks_text_and_description_separately():
     node = {"text": "unrelated", "desc": START_DESC}
-    assert find_text([node], r"(?i)^start\s*/\s*stop$") is node
+    assert find_text([node], IRL4YOU_START) is node
     node = {"text": START_DESC, "desc": "unrelated"}
-    assert find_text([node], r"(?i)^start\s*/\s*stop$") is node
-    assert find_text([{"text": "other", "desc": "other"}], r"(?i)^start\s*/\s*stop$") is None
+    assert find_text([node], IRL4YOU_START) is node
+    assert find_text([{"text": "other", "desc": "other"}], IRL4YOU_START) is None
 
 
 def test_shell_quote_keeps_shell_metacharacters_literal():
