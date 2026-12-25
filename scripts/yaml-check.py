@@ -73,10 +73,10 @@ def self_test():
     else:
         raise AssertionError("a duplicate YAML key was accepted")
     assert yaml.load("a: 1\nb: 2\n", Loader=UniqueKeySafeLoader) == {"a": 1, "b": 2}
-    assert yaml.load("env: {ON: alpha, YES: beta}\\n".replace("\\n", "\n"), Loader=UniqueKeySafeLoader) == {
+    assert yaml.load("env: {ON: alpha, YES: beta}\n", Loader=UniqueKeySafeLoader) == {
         "env": {"ON": "alpha", "YES": "beta"}
     }
-    assert yaml.load("enabled: true\\n".replace("\\n", "\n"), Loader=UniqueKeySafeLoader) == {"enabled": True}
+    assert yaml.load("enabled: true\n", Loader=UniqueKeySafeLoader) == {"enabled": True}
     print("yaml-check: self-test passed")
 
 
