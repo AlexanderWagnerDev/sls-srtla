@@ -2596,6 +2596,24 @@ mod tests {
         assert!(body.contains("reserved"), "{body}");
     }
 
+    /// NOALBS asks once a second and reads a 429 as offline.
+    #[test]
+    fn five_noalbs_behind_one_address_stay_under_the_default_stats_limit() {
+        let limiter = RateLimiter::new();
+        let limit = crate::config::ApiConfig::default().rate_limit_stats;
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let start = Instant::now();
+        for second in 0..600 {
+            let now = start + std::time::Duration::from_secs(second);
+            for _ in 0..5 {
+                assert!(
+                    limiter.allow(ip, Class::Stats, limit, now),
+                    "second {second}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_api_rate_limit_is_enforced_and_reports_429() {
         let (_app, shared, admin, _dir) = app();

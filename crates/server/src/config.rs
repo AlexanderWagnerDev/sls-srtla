@@ -310,7 +310,7 @@ impl Default for ApiConfig {
         Self {
             listen: "0.0.0.0:8080".parse().expect("static address"),
             rate_limit: 600,
-            rate_limit_stats: 120,
+            rate_limit_stats: 300,
             trust_forwarded_for: false,
             player_key_as_stats_key: true,
             max_body_bytes: 64 * 1024,
