@@ -39,6 +39,7 @@ USER_AGENT = "sls-srtla-ci"
 # Pauses before the second and later rounds against the app host. Every Android
 # cell asks it at the same moment, and it has refused a single one of them.
 RETRY_WAITS = (10, 30, 60)
+IRL4YOU_APK = "IRL4YOU.apk"
 # Seconds for all attempts together, well below the job's own limit.
 TOTAL_S = 1200
 
@@ -47,7 +48,7 @@ def natural_key(name):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
 
 
-_VERSION = re.compile(r"\d+(?:\.\d+)+")
+_VERSION = re.compile(r"\d+\.\d[\d.]*")
 
 
 def version_key(name):
@@ -326,7 +327,7 @@ def self_test():
     # Single-number versions sort numerically against dotted ones.
     assert choose(["IRL-Pro_9.apk", "IRL-Pro_10.0.apk"], names, pat) == "IRL-Pro_10.0.apk"
     assert choose(["IRL4YOU+Cam-+IRL+Streaming+App_1.1.9_APKPure.apk", irl4you], i4_names, i4_pat) == irl4you
-    assert choose([irl4you, "IRL4YOU.apk"], i4_names, i4_pat) == "IRL4YOU.apk"
+    assert choose([irl4you, IRL4YOU_APK], i4_names, i4_pat) == IRL4YOU_APK
     assert choose([irl4you], *whatever) is None
     page = '<a href="../">..</a><a href="IRL%2BPro_3.6.0.xapk">x</a><a href="/apps/IRLwhatever.apk">y</a>'
     assert listing_names(page) == ["..", "IRL+Pro_3.6.0.xapk", "IRLwhatever.apk"], listing_names(page)
@@ -400,8 +401,8 @@ def self_test_retries():
     # A transient failure while probing the plain fallback retries instead of
     # turning into "no package".
     assert (
-        run(['<a href="other.apk">x</a>'], broken_downloads=1, plain_package="IRL4YOU.apk")
-        == "IRL4YOU.apk"
+        run(['<a href="other.apk">x</a>'], broken_downloads=1, plain_package=IRL4YOU_APK)
+        == IRL4YOU_APK
         and calls.count("list") == 2
     ), calls
 
