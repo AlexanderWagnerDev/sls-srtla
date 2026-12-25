@@ -23,7 +23,19 @@ fail = 0
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
-    """SafeLoader that rejects duplicate mapping keys instead of taking the last."""
+    """Reject duplicate keys using GitHub Actions-compatible YAML booleans."""
+
+
+# PyYAML's YAML 1.1 resolver treats ON and YES as the same boolean key.
+# GitHub Actions uses YAML 1.2-style booleans, leaving those keys distinct.
+UniqueKeySafeLoader.yaml_implicit_resolvers = {
+    key: [(tag, pattern) for tag, pattern in entries if tag != "tag:yaml.org,2002:bool"]
+    for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+UniqueKeySafeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.IGNORECASE),
+    list("tTfF"),
+)
 
 
 def _construct_unique_mapping(loader, node, deep=False):
@@ -61,6 +73,10 @@ def self_test():
     else:
         raise AssertionError("a duplicate YAML key was accepted")
     assert yaml.load("a: 1\nb: 2\n", Loader=UniqueKeySafeLoader) == {"a": 1, "b": 2}
+    assert yaml.load("env: {ON: alpha, YES: beta}\\n".replace("\\n", "\n"), Loader=UniqueKeySafeLoader) == {
+        "env": {"ON": "alpha", "YES": "beta"}
+    }
+    assert yaml.load("enabled: true\\n".replace("\\n", "\n"), Loader=UniqueKeySafeLoader) == {"enabled": True}
     print("yaml-check: self-test passed")
 
 
