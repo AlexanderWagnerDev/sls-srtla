@@ -53,6 +53,10 @@ def test_ack_sequences_rejects_malformed_frames():
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        test_ack_sequences_rejects_malformed_frames()
+        print("check_probe: self-test passed")
+        return 0
     rows, sent, answers = load(sys.argv[1])
     failures = []
 
