@@ -64,6 +64,11 @@ def adb(*args):
     ).stdout
 
 
+def shell_quote(value):
+    """Quote `value` for the device shell `adb shell` runs commands through."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
 def parse_ui(xml):
     """Turn a uiautomator dump into nodes with a tap point."""
     root = ET.fromstring(xml)
@@ -157,7 +162,9 @@ def fill(node, text, clear=False):
         adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
         adb("shell", "input", "keyevent", "KEYCODE_DEL")
     # `input text` does not take every character literally; spaces must be %s.
-    adb("shell", "input", "text", text.replace(" ", "%s"))
+    # adb shell joins its arguments into a device-shell command, so quote the
+    # value to keep `;`, `$` and backticks in an operator-supplied key literal.
+    adb("shell", "input", "text", shell_quote(text.replace(" ", "%s")))
     time.sleep(0.5)
 
 
@@ -309,7 +316,14 @@ def fill_next(nodes, value, label):
 
 def find_text(nodes, pattern):
     rx = re.compile(pattern)
-    return next((n for n in nodes if rx.search(n["text"].strip() or n["desc"].strip())), None)
+    return next(
+        (
+            n
+            for n in nodes
+            if any(rx.search(n[key].strip()) for key in ("text", "desc"))
+        ),
+        None,
+    )
 
 
 def screen_signature(nodes):
@@ -932,7 +946,7 @@ def test_allow_permissions_taps_successive_prompts_then_returns_the_app():
         lambda ui: allow_permissions(dump("first"), "test"),
     )
     assert ui.taps == ["Allow", "Allow"], ui.taps
-    assert find_text(nodes, r"(?i)^start\s*/\s*stop$") is not None, nodes
+    assert find_text(nodes, IRL4YOU_START) is not None, nodes
 
 
 def test_allow_permissions_ignores_a_label_that_is_not_a_button():
@@ -988,6 +1002,18 @@ def test_irl4you_start_fails_when_the_front_camera_does_not_fit_either():
         [MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA, MAIN_SCREEN, MAIN_SCREEN + NO_CAMERA],
         "no camera that records 1080p",
     )
+
+
+def test_find_text_checks_text_and_description_separately():
+    node = {"text": "unrelated", "desc": START_DESC}
+    assert find_text([node], IRL4YOU_START) is node
+    node = {"text": START_DESC, "desc": "unrelated"}
+    assert find_text([node], IRL4YOU_START) is node
+    assert find_text([{"text": "other", "desc": "other"}], IRL4YOU_START) is None
+
+
+def test_shell_quote_keeps_shell_metacharacters_literal():
+    assert shell_quote("a;b'c$d`e") == "'a;b'\\''c$d`e'"
 
 
 IRL4YOU_CLOSED_SCREEN = MAIN_SCREEN + [
@@ -1287,6 +1313,8 @@ def self_test():
     test_irlwhatever_wizard_reports_a_stuck_screen()
     test_read_ui_dumps_again_after_an_empty_dump()
     test_read_ui_gives_up_after_its_attempts()
+    test_find_text_checks_text_and_description_separately()
+    test_shell_quote_keeps_shell_metacharacters_literal()
     test_wait_for_finds_a_dialog_that_appears_late()
     test_wait_for_gives_up_after_its_timeout()
     test_allow_permissions_taps_successive_prompts_then_returns_the_app()

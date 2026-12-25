@@ -39,12 +39,32 @@ USER_AGENT = "sls-srtla-ci"
 # Pauses before the second and later rounds against the app host. Every Android
 # cell asks it at the same moment, and it has refused a single one of them.
 RETRY_WAITS = (10, 30, 60)
+IRL4YOU_APK = "IRL4YOU.apk"
 # Seconds for all attempts together, well below the job's own limit.
 TOTAL_S = 1200
 
 
 def natural_key(name):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+_VERSION = re.compile(r"\d+\.\d[\d.]*")
+
+
+def version_key(name):
+    """Sort key from the version onward, ignoring alias digits before it.
+
+    `IRL4YOU` has a digit in the app name, so stripping only leading non-digits
+    would treat `4YOU-Cam...` as the version. Start at the first dotted version
+    (`1.1.53`) instead, and keep the tail so prerelease numbers break ties.
+    """
+    match = _VERSION.search(name)
+    if match:
+        return natural_key(name[match.start():])
+    # A single-number version (`IRL-Pro_9`): skip leading non-digits so 9
+    # sorts numerically against 10 rather than comparing name text.
+    first_digit = next((i for i, char in enumerate(name) if char.isdigit()), -1)
+    return natural_key(name[first_digit:] if first_digit >= 0 else name)
 
 
 def plain_names(names):
@@ -69,9 +89,8 @@ def choose(files, names, pattern):
     if not matching:
         return None
     # Compare the versions, not the spelling of the app name: IRL-Pro_3.5
-    # and IRL+Pro_3.10 differ at "-"/"+" before any digit. The name part up
-    # to the first digit is ignored; the full name breaks ties.
-    return max(matching, key=lambda f: (natural_key(re.sub(r"^\D*", "", f)), natural_key(f)))
+    # and IRL+Pro_3.10 differ at "-"/"+" before any digit.
+    return max(matching, key=lambda f: (version_key(f), natural_key(f)))
 
 
 class _Hrefs(html.parser.HTMLParser):
@@ -175,11 +194,18 @@ def _listing(url, deadline=None):
     return result.stdout.decode("utf-8", "replace")
 
 
+class _NotFound(OSError):
+    """The server definitively answered that the file does not exist."""
+
+
 def _download(url, dest, deadline=None):
-    result = _curl(["-o", dest, url], 600, deadline)
+    result = _curl(["-o", dest, "-w", "%{http_code}", url], 600, deadline)
     if result.returncode != 0:
+        status = result.stdout.decode("ascii", "replace").strip()
         if os.path.exists(dest):
             os.remove(dest)
+        if status in ("404", "410"):
+            raise _NotFound(f"{os.path.basename(dest)}: HTTP {status}")
         raise OSError(f"curl exited {result.returncode} for {os.path.basename(dest)}")
 
 
@@ -247,13 +273,16 @@ def _from_url(url, directory, names, pattern, deadline=None):
         tries = [(pick, urllib.parse.urljoin(base, entries[pick]))]
     else:
         tries = [(n, base + urllib.parse.quote(n, safe="/+")) for n in plain_names(names)]
+    transient = None
     for name, source in tries:
         dest = os.path.join(directory, name)
         try:
             _download(source, dest, deadline)
             return dest
-        except OSError:
+        except _NotFound:
             pass
+        except OSError as e:
+            transient = e
     if page is None:
         raise OSError(
             "IRL_APPS_URL shows no directory listing, so versioned file "
@@ -263,6 +292,10 @@ def _from_url(url, directory, names, pattern, deadline=None):
         )
     if pick:
         raise OSError(f"{pick} is listed but could not be downloaded")
+    # A plain-name fallback failed for a transient reason (not HTTP 404): let
+    # from_url retry the request instead of reporting "no package".
+    if transient is not None:
+        raise transient
     return None
 
 
@@ -288,8 +321,13 @@ def self_test():
     assert choose([irl4you], names, pat) is None
     i4_names, i4_pat = ["IRL4YOU-Cam", "IRL4YOU+Cam", "IRL4YOU"], "IRL4YOU*"
     assert choose([irl4you, "IRL+Pro_3.10.1_APKPure.xapk", "IRLwhatever.apk"], i4_names, i4_pat) == irl4you
+    # The alias's own digit (`IRL4YOU`) must not outrank the real version.
+    assert choose([irl4you, "IRL4YOU+Cam_1.1.9_APKPure.apk"], i4_names, i4_pat) == irl4you
+    assert choose(["IRL4YOU-Cam_1.1.9.apk", "IRL4YOU+Cam_1.1.53.apk"], i4_names, i4_pat) == "IRL4YOU+Cam_1.1.53.apk"
+    # Single-number versions sort numerically against dotted ones.
+    assert choose(["IRL-Pro_9.apk", "IRL-Pro_10.0.apk"], names, pat) == "IRL-Pro_10.0.apk"
     assert choose(["IRL4YOU+Cam-+IRL+Streaming+App_1.1.9_APKPure.apk", irl4you], i4_names, i4_pat) == irl4you
-    assert choose([irl4you, "IRL4YOU.apk"], i4_names, i4_pat) == "IRL4YOU.apk"
+    assert choose([irl4you, IRL4YOU_APK], i4_names, i4_pat) == IRL4YOU_APK
     assert choose([irl4you], *whatever) is None
     page = '<a href="../">..</a><a href="IRL%2BPro_3.6.0.xapk">x</a><a href="/apps/IRLwhatever.apk">y</a>'
     assert listing_names(page) == ["..", "IRL+Pro_3.6.0.xapk", "IRLwhatever.apk"], listing_names(page)
@@ -326,7 +364,7 @@ def self_test_retries():
     real = globals()["_listing"], globals()["_download"]
     calls = []
 
-    def run(pages, broken_downloads=0, total=60):
+    def run(pages, broken_downloads=0, total=60, plain_package=None):
         """Serve `pages` in turn (None: no listing); fail the first downloads."""
         calls.clear()
         state = {"broken": broken_downloads}
@@ -337,10 +375,12 @@ def self_test_retries():
 
         def download(source, dest, _deadline):
             calls.append("get")
-            if state["broken"] > 0 or not source.endswith(package):
+            if state["broken"] > 0:
                 state["broken"] -= 1
                 raise OSError("refused")
-            return dest
+            if source.endswith(package) or (plain_package and source.endswith(plain_package)):
+                return dest
+            raise _NotFound("missing")
 
         globals()["_listing"], globals()["_download"] = listing, download
         try:
@@ -358,6 +398,13 @@ def self_test_retries():
     assert run([None]) == "error" and calls.count("list") == 3, calls
     assert run([None, page], total=0) == "error" and calls.count("list") == 1, calls
     assert run(['<a href="other.apk">x</a>']) is None and calls.count("list") == 1, calls
+    # A transient failure while probing the plain fallback retries instead of
+    # turning into "no package".
+    assert (
+        run(['<a href="other.apk">x</a>'], broken_downloads=1, plain_package=IRL4YOU_APK)
+        == IRL4YOU_APK
+        and calls.count("list") == 2
+    ), calls
 
 
 def main():

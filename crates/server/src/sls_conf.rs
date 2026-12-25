@@ -80,7 +80,10 @@ pub fn apply(text: &str, config: &mut Config) -> Result<ImportReport, String> {
                 report.ignored.push(Ignored {
                     key: "http_port (bind address)".into(),
                     value: value.clone(),
-                    why: "SLS binds all interfaces; this port is bound on loopback, put a proxy in front of it".into(),
+                    why: format!(
+                        "SLS binds all interfaces; this server binds all interfaces too ({}), firewall the port or put a reverse proxy in front of it",
+                        config.api.listen
+                    ),
                 });
             }
             // Latency. SLS has one value per latency direction; this server has a
@@ -365,6 +368,23 @@ server { listen_player 4000; listen_publisher 4001; listen_publisher_srtla 5000;
         let mut config = Config::default();
         let err = apply("http_port not-a-port;", &mut config).unwrap_err();
         assert!(err.contains("not-a-port"), "{err}");
+    }
+
+    #[test]
+    fn the_http_port_note_matches_the_generated_bind_address() {
+        let mut config = Config::default();
+        let report = apply("http_port 8080;", &mut config).unwrap();
+        assert_eq!(config.api.listen.to_string(), "0.0.0.0:8080");
+        let note = report
+            .ignored
+            .iter()
+            .find(|i| i.key.starts_with("http_port"))
+            .expect("http_port note");
+        assert!(
+            note.why.contains("all interfaces") && !note.why.contains("loopback"),
+            "{}",
+            note.why
+        );
     }
 
     #[test]

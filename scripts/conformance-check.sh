@@ -11,10 +11,19 @@ PID=
 cleanup() { [[ -n "${PID:-}" ]] && kill -9 "$PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 
-free_port() {
-  python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])'
-}
-API=$(free_port); ING=$(free_port); EGR=$(free_port); SRTLA=$(free_port)
+# Allocate all four ports together so no port is handed out twice.
+# The API is TCP; the three SRT/SRTLA listeners are UDP.
+read -r API ING EGR SRTLA <<<"$(python3 - <<'PY'
+import socket
+socks, ports = [], []
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM, socket.SOCK_DGRAM):
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+    ports.append(s.getsockname()[1])
+print(*ports)
+PY
+)"
 
 cat > "$WORK/c.toml" <<EOF
 [ingest]

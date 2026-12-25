@@ -52,6 +52,8 @@ pub struct PublisherSession {
     pub started: Instant,
     /// Set once the pump thread has the socket.
     pub worker: usize,
+    /// Arrived through the internal SRTLA listener.
+    pub via_srtla: bool,
     pub bytes_received: AtomicU64,
     pub packets_received: AtomicU64,
     /// libsrt's round-trip time estimate for the publisher socket, as f64 bits.
@@ -389,6 +391,67 @@ impl Registry {
         previous
     }
 
+    /// Check the takeover policy and register `session` atomically.
+    ///
+    /// Returns `false` when the stream's policy refuses this publisher; the
+    /// caller then closes the accepted socket. Holding the registry read lock
+    /// keeps a concurrent idle-timeout removal from detaching the entry between
+    /// the check and the registration.
+    #[must_use]
+    pub fn try_set_publisher(
+        &self,
+        entry: &StreamEntry,
+        session: Arc<PublisherSession>,
+        peer_ip: IpAddr,
+        policy: i32,
+    ) -> bool {
+        let streams = self.streams.read();
+        let registered = streams
+            .get(&entry.stream_id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), entry));
+        if !registered {
+            return false;
+        }
+        let (previous, was_empty) = {
+            let mut publisher = entry.publisher.write();
+            if let Some(current) = publisher.as_ref()
+                && !current.kick.load(Ordering::Relaxed)
+            {
+                let allowed = match policy {
+                    // 0 = never, 1 = same ip, 2 = always.
+                    0 => false,
+                    2 => true,
+                    _ => current.peer_ip == peer_ip,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            let previous = publisher.replace(session);
+            let was_empty = previous.is_none();
+            *entry.state.write() = StreamState::Live;
+            *entry.last_change.write() = Instant::now();
+            (previous, was_empty)
+        };
+        drop(streams);
+        if let Some(prev) = &previous {
+            prev.kick.store(true, Ordering::Relaxed);
+        }
+        self.notify(
+            entry.stream_id,
+            &entry.publisher_key,
+            TransitionKind::PublisherConnected,
+        );
+        if was_empty {
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::StreamLive,
+            );
+        }
+        true
+    }
+
     /// Mark the publisher as gone and start the draining timer.
     ///
     /// Unconditional variant for tests and fixtures; the worker uses
@@ -449,14 +512,20 @@ impl Registry {
         worker: usize,
         per_stream_limit: usize,
     ) -> Option<Arc<PlayerSession>> {
-        // Take both counts before taking any lock for writing. `parking_lot`'s
-        // RwLock is not reentrant, so a write lock on this entry while another
-        // thread reads the same entry's player map would deadlock.
+        // Keep the registry read lock across the membership check and the
+        // insertion: tick() removes idle entries under the write lock, so this
+        // ordering prevents adding a player to an entry that was removed.
+        let streams = self.streams.read();
+        if !streams
+            .get(&entry.stream_id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), entry))
+        {
+            return None;
+        }
         if entry.player_count() >= per_stream_limit {
             return None;
         }
-        let entries: Vec<_> = self.streams.read().values().cloned().collect();
-        let total: usize = entries.iter().map(|e| e.players.read().len()).sum();
+        let total: usize = streams.values().map(|e| e.players.read().len()).sum();
         if total >= self.max_players_total {
             return None;
         }
@@ -473,6 +542,7 @@ impl Registry {
             kick: std::sync::atomic::AtomicBool::new(false),
         });
         entry.players.write().insert(id, Arc::clone(&session));
+        drop(streams);
         self.notify(
             entry.stream_id,
             &entry.publisher_key,
@@ -542,7 +612,7 @@ impl Registry {
         let now = Instant::now();
         // One snapshot: a reload between the two values would mix them.
         let (exit_delay, idle_timeout) = *self.timers.read();
-        let mut gone = Vec::new();
+        let mut candidates = Vec::new();
         // Collect first, mutate after: taking the streams read lock while writing
         // `state`/`last_change` would be a lock-order inversion (write inside
         // read), which deadlocks as soon as a writer waits between the two.
@@ -551,26 +621,46 @@ impl Registry {
             let state = entry.state();
             let since = now.saturating_duration_since(*entry.last_change.read());
             if state == StreamState::Draining && since >= exit_delay {
-                *entry.state.write() = StreamState::Gone;
-                *entry.last_change.write() = now;
-            }
-            if *entry.state.read() == StreamState::Gone
-                && entry.player_count() == 0
-                && since >= idle_timeout
-            {
-                gone.push(entry.stream_id);
-            }
-        }
-        if !gone.is_empty() {
-            let mut streams = self.streams.write();
-            let mut by_key = self.by_publisher_key.write();
-            for id in &gone {
-                if let Some(e) = streams.remove(id) {
-                    by_key.remove(&e.publisher_key);
+                // Re-check under the state lock: set_publisher() and
+                // clear_publisher_if_current() change it under the same lock.
+                // Keep `last_change`: the idle timeout counts from when the
+                // stream lost its publisher, not from the draining transition.
+                let mut current = entry.state.write();
+                if *current == StreamState::Draining {
+                    *current = StreamState::Gone;
                 }
             }
+            let state_now = entry.state();
+            let since_now = now.saturating_duration_since(*entry.last_change.read());
+            if state_now == StreamState::Gone
+                && entry.player_count() == 0
+                && entry.publisher.read().is_none()
+                && since_now >= idle_timeout
+            {
+                candidates.push(entry.stream_id);
+            }
         }
-        gone
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut streams = self.streams.write();
+        let mut by_key = self.by_publisher_key.write();
+        for id in candidates {
+            // Re-check while holding the write lock: a publisher or player may
+            // have arrived while this tick scanned the entries.
+            let removable = streams.get(&id).is_some_and(|entry| {
+                entry.state() == StreamState::Gone
+                    && entry.player_count() == 0
+                    && entry.publisher.read().is_none()
+                    && now.saturating_duration_since(*entry.last_change.read()) >= idle_timeout
+            });
+            if removable && let Some(entry) = streams.remove(&id) {
+                by_key.remove(&entry.publisher_key);
+                removed.push(id);
+            }
+        }
+        removed
     }
 
     /// Replace the two timers a `SIGHUP` may change
@@ -640,6 +730,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -670,6 +761,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -700,6 +792,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -729,6 +822,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -755,6 +849,7 @@ mod tests {
                 peer_ip: "10.0.0.1".parse().unwrap(),
                 started: Instant::now(),
                 worker: 0,
+                via_srtla: false,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),
@@ -855,6 +950,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -881,6 +977,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -896,6 +993,18 @@ mod tests {
         assert!(r.kick_stream(1));
         assert!(s.kick.load(Ordering::Relaxed));
         assert!(p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_stream_is_removed_at_idle_timeout_measured_from_publisher_disconnect() {
+        let r = Registry::new(10, Duration::from_millis(5), Duration::from_millis(20));
+        let e = r.entry(1, "pub");
+        r.set_publisher(&e, test_session());
+        r.clear_publisher(&e);
+        // Past both the exit delay and the idle timeout since the publisher left.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(r.tick(), vec![1]);
+        assert!(r.get(1).is_none());
     }
 
     #[test]
@@ -928,6 +1037,7 @@ mod tests {
             peer_ip: "10.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),

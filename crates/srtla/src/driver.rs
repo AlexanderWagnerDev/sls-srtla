@@ -113,6 +113,9 @@ fn is_nak(datagram: &[u8]) -> bool {
     datagram.get(..2) == Some(&[0x80, 0x03])
 }
 
+/// Called when an upstream socket opens or closes: local port and link addresses.
+type BindingObserver = Box<dyn FnMut(u16, Option<Vec<SocketAddr>>) + Send>;
+
 /// A mio event loop around the SRTLA [`Receiver`].
 pub struct Driver {
     poll: Poll,
@@ -131,6 +134,10 @@ pub struct Driver {
     public_backlog: bool,
     /// Upstream sockets opened and closed so far.
     upstream_changes: u64,
+    /// Called when an upstream socket is opened or closed, with its local port
+    /// and current link addresses, so the server can resolve the group before
+    /// any same-batch handshake is forwarded.
+    binding_observer: Option<BindingObserver>,
 }
 
 impl fmt::Debug for Driver {
@@ -167,7 +174,16 @@ impl Driver {
             tokens: Vec::new(),
             public_backlog: false,
             upstream_changes: 0,
+            binding_observer: None,
         })
+    }
+
+    /// Observe group upstream sockets as soon as they open or close.
+    pub fn set_binding_observer(
+        &mut self,
+        observer: impl FnMut(u16, Option<Vec<SocketAddr>>) + Send + 'static,
+    ) {
+        self.binding_observer = Some(Box::new(observer));
     }
 
     /// The address the public socket is bound to.
@@ -332,21 +348,33 @@ impl Driver {
     fn dispatch(&mut self, actions: &mut Actions) -> io::Result<()> {
         for action in actions.take() {
             match action {
-                Action::Forward { group, datagram } => {
-                    let index = self.ensure_upstream(group)?;
-                    if let Some(Some(upstream)) = self.upstreams.get(index) {
-                        send_best_effort(&upstream.socket, &datagram, |socket, bytes| {
-                            socket.send(bytes)
-                        });
+                Action::Forward { group, datagram } => match self.ensure_upstream(group) {
+                    Ok(index) => {
+                        if let Some(Some(upstream)) = self.upstreams.get(index) {
+                            send_best_effort(&upstream.socket, &datagram, |socket, bytes| {
+                                socket.send(bytes)
+                            });
+                        }
                     }
-                }
+                    Err(error) => tracing::debug!(
+                        group = group.as_u64(),
+                        %error,
+                        "cannot open a group upstream socket; dropping datagram"
+                    ),
+                },
                 Action::Send { to, datagram } => {
                     send_best_effort(&self.public, &datagram, |socket, bytes| {
                         socket.send_to(bytes, to)
                     });
                 }
                 Action::OpenGroup { group } => {
-                    self.ensure_upstream(group)?;
+                    if let Err(error) = self.ensure_upstream(group) {
+                        tracing::debug!(
+                            group = group.as_u64(),
+                            %error,
+                            "cannot open a group upstream socket"
+                        );
+                    }
                 }
                 Action::CloseGroup { group } => self.close_upstream(group),
                 Action::Fanout { group, datagram } => {
@@ -376,6 +404,7 @@ impl Driver {
         // memory multiplier at the documented scale.
         let mut socket = UdpSocket::bind(bind)?;
         socket.connect(self.upstream_addr)?;
+        let local_port = socket.local_addr()?.port();
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
@@ -383,9 +412,14 @@ impl Driver {
                 self.upstreams.len() - 1
             }
         };
-        self.poll
-            .registry()
-            .register(&mut socket, Token(index + 1), Interest::READABLE)?;
+        if let Err(error) =
+            self.poll
+                .registry()
+                .register(&mut socket, Token(index + 1), Interest::READABLE)
+        {
+            self.free.push(index);
+            return Err(error);
+        }
         self.upstream_changes += 1;
         self.upstreams[index] = Some(Upstream {
             group,
@@ -393,6 +427,10 @@ impl Driver {
             nak: NakDedup::default(),
         });
         self.by_group.insert(group, index);
+        let uplinks: Vec<SocketAddr> = self.receiver.link_addresses(group).collect();
+        if let Some(observer) = self.binding_observer.as_mut() {
+            observer(local_port, Some(uplinks));
+        }
         Ok(index)
     }
 
@@ -406,8 +444,16 @@ impl Driver {
         };
         let Upstream { socket, .. } = upstream;
         let mut socket = socket;
+        let local_port = socket.local_addr().ok().map(|a| a.port());
         if let Err(error) = self.poll.registry().deregister(&mut socket) {
             tracing::debug!(%error, "deregistering an upstream socket failed");
+        }
+        // Drop the mapping before the socket releases its port, so a local
+        // process cannot bind the freed port while it is still authorised.
+        if let Some(port) = local_port
+            && let Some(observer) = self.binding_observer.as_mut()
+        {
+            observer(port, None);
         }
         drop(socket);
         // Slots are reused only after the current event batch, so a queued
@@ -556,6 +602,44 @@ mod tests {
             Some(io::ErrorKind::WouldBlock),
             "every datagram was read"
         );
+    }
+
+    #[test]
+    fn an_unreachable_upstream_socket_does_not_stop_the_driver() {
+        let upstream: SocketAddr = "255.255.255.255:9".parse().expect("broadcast upstream");
+        let mut driver = Driver::new(
+            "127.0.0.1:0".parse().expect("listen"),
+            upstream,
+            Config::default(),
+        )
+        .expect("driver");
+        let target = driver.public.local_addr().expect("public address");
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("read timeout");
+        let sender_id = [0x42; crate::packet::ID_LEN];
+        let reg1 = crate::packet::reg1(&sender_id, &[0; crate::packet::ID_LEN]);
+        sender.send_to(&reg1, target).expect("send REG1");
+        driver
+            .poll_once(Some(Duration::from_millis(100)))
+            .expect("poll after REG1");
+        let mut reply = [0u8; crate::packet::REG_LEN];
+        let (n, _) = sender.recv_from(&mut reply).expect("REG2");
+        assert_eq!(n, crate::packet::REG_LEN);
+        let receiver_id: [u8; crate::packet::ID_LEN] = reply
+            [2 + crate::packet::ID_LEN..crate::packet::REG_LEN]
+            .try_into()
+            .expect("receiver id");
+        let reg2 = crate::packet::reg2(&sender_id, &receiver_id);
+        sender.send_to(&reg2, target).expect("send REG2");
+        // The group opens an upstream socket; connect to the broadcast address
+        // fails, which must be logged and skipped, not returned as fatal.
+        driver
+            .poll_once(Some(Duration::from_millis(100)))
+            .expect("a failed group upstream socket must not stop the driver");
+        assert!(driver.by_group.is_empty());
+        assert!(driver.upstreams.is_empty());
     }
 
     #[test]

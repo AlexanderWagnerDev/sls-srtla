@@ -77,6 +77,10 @@ pub enum Decision {
     /// place of the listener's. libsrt runs the key exchange after the hook,
     /// on the new socket, so a passphrase set here applies to it alone.
     AcceptWithPassphrase(String),
+    /// Accept, and set this latency in milliseconds on the connection before
+    /// the handshake completes. Changing it after accept is refused by libsrt,
+    /// so the hook is the only place a per-player latency can be applied.
+    AcceptWithLatency(u32),
     Reject(RejectReason),
 }
 
@@ -86,6 +90,7 @@ impl std::fmt::Debug for Decision {
             Self::Accept => f.write_str("Accept"),
             // The secret stays out of logs.
             Self::AcceptWithPassphrase(_) => f.write_str("AcceptWithPassphrase(..)"),
+            Self::AcceptWithLatency(ms) => f.debug_tuple("AcceptWithLatency").field(ms).finish(),
             Self::Reject(reason) => f.debug_tuple("Reject").field(reason).finish(),
         }
     }
@@ -296,6 +301,19 @@ unsafe extern "C" fn trampoline(
                 -1
             }
         }
+        Ok(Decision::AcceptWithLatency(ms)) => {
+            if set_connection_latency(ns, ms) {
+                0
+            } else {
+                tracing::error!(
+                    latency_ms = ms,
+                    "cannot set the connection latency; rejecting handshake"
+                );
+                // SAFETY: as below, ns is the socket of an in-progress handshake.
+                unsafe { srt_sys::srt_setrejectreason(ns, RejectReason::Unavailable.code()) };
+                -1
+            }
+        }
         Ok(Decision::Reject(reason)) => {
             // libsrt's own echo of this is lowered to debug by the log bridge;
             // this is the record of the decision. The stream id carries a key,
@@ -341,6 +359,24 @@ fn set_connection_passphrase(ns: srt_sys::SRTSOCKET, passphrase: &str) -> bool {
             ns,
             srt_sys::SRTO_ENFORCEDENCRYPTION,
             (&raw const enforce).cast(),
+            c_int::try_from(std::mem::size_of::<c_int>()).unwrap_or(4),
+        )
+    };
+    rc == 0
+}
+
+/// Set `SRTO_LATENCY` on the socket `ns` of a handshake in progress.
+fn set_connection_latency(ns: srt_sys::SRTSOCKET, latency_ms: u32) -> bool {
+    let Ok(value) = c_int::try_from(latency_ms) else {
+        return false;
+    };
+    // SAFETY: ns is the new socket libsrt passed to the hook, before connection
+    // establishment; the pointer and length describe the c_int option value.
+    let rc = unsafe {
+        srt_sys::srt_setsockflag(
+            ns,
+            srt_sys::SRTO_LATENCY,
+            (&raw const value).cast(),
             c_int::try_from(std::mem::size_of::<c_int>()).unwrap_or(4),
         )
     };

@@ -995,8 +995,16 @@ impl Store {
         }
         // The publisher key is a credential on the ingest listener: the same
         // text must not be a player or stats key of another stream (docs/API.md).
+        let publisher_hash = self.hasher.hash(publisher_key);
         ensure_publisher_key_unused(&tx, &self.hasher, publisher_key)?;
         ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
+        // The stream row does not exist yet, so the two checks above cannot see
+        // each other when both keys are supplied in this request.
+        if secret::constant_time_eq(&stats.hash_hex, &publisher_hash) {
+            return Err(DbError::Conflict(
+                "publisher_key and stats_key must differ".into(),
+            ));
+        }
         let id = match inactive {
             Some(id) => {
                 tx.execute(
@@ -1042,10 +1050,16 @@ impl Store {
             if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
+            let player_key_hash = self.hasher.hash(&player.key);
+            if secret::constant_time_eq(&player.stats_key_hash, &player_key_hash) {
+                return Err(DbError::Conflict(
+                    "a player's stats_key must differ from its player_key".into(),
+                ));
+            }
             ensure_stats_key_unused(&tx, &self.hasher, &player.stats_key_hash, None)?;
             // The player key itself is a stats key, so it must not collide
             // with another one either.
-            ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(&player.key), None)?;
+            ensure_stats_key_unused(&tx, &self.hasher, &player_key_hash, None)?;
             tx.execute(
                 "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1082,10 +1096,16 @@ impl Store {
             if player.key.trim().is_empty() {
                 return Err(DbError::Invalid("a player key must not be empty".into()));
             }
+            let player_key_hash = self.hasher.hash(&player.key);
+            if secret::constant_time_eq(&player.stats_key_hash, &player_key_hash) {
+                return Err(DbError::Conflict(
+                    "a player's stats_key must differ from its player_key".into(),
+                ));
+            }
             ensure_stats_key_unused(&tx, &self.hasher, &player.stats_key_hash, None)?;
             // The player key itself is a stats key, so it must not collide
             // with another one either.
-            ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(&player.key), None)?;
+            ensure_stats_key_unused(&tx, &self.hasher, &player_key_hash, None)?;
             tx.execute(
                 "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1133,17 +1153,26 @@ impl Store {
     ) -> Result<GeneratedKey, DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
-        let changed = tx.execute(
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT stats_key_hash FROM player_keys WHERE stream_id = ?1 AND player_key = ?2",
+                params![stream_id, player_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(DbError::NotFound(format!(
+                "stream {stream_id} has no player with that key"
+            )));
+        };
+        if current != stats.hash_hex {
+            ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
+        }
+        tx.execute(
             "UPDATE player_keys SET stats_key_hash = ?1, stats_key_hint = ?2 \
              WHERE stream_id = ?3 AND player_key = ?4",
             params![stats.hash_hex, stats.hint, stream_id, player_key],
         )?;
-        if changed == 0 {
-            return Err(DbError::Invalid(format!(
-                "stream {stream_id} has no player with that key"
-            )));
-        }
         tx.commit()?;
         drop(conn);
         self.reload_auth()?;
@@ -1227,10 +1256,17 @@ impl Store {
                     Some(stats) => stats,
                     None => secret::generate_key(&self.hasher, STATS_PREFIX)?,
                 };
+                secret::validate_stream_key(player_key).map_err(DbError::Invalid)?;
+                let player_key_hash = self.hasher.hash(player_key);
+                if secret::constant_time_eq(&stats.hash_hex, &player_key_hash) {
+                    return Err(DbError::Conflict(
+                        "a player's stats_key must differ from its player_key".into(),
+                    ));
+                }
                 ensure_stats_key_unused(&tx, &self.hasher, &stats.hash_hex, None)?;
                 // The player key itself is a stats key, so it must not collide
                 // with another one either.
-                ensure_stats_key_unused(&tx, &self.hasher, &self.hasher.hash(player_key), None)?;
+                ensure_stats_key_unused(&tx, &self.hasher, &player_key_hash, None)?;
                 tx.execute(
                     "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
                      VALUES (?1, ?2, ?3, ?4)",
@@ -1322,9 +1358,7 @@ impl Store {
             params![stats.hash_hex, stats.hint, stream_id],
         )?;
         if changed == 0 {
-            return Err(DbError::Invalid(format!(
-                "stream {stream_id} does not exist"
-            )));
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
         }
         tx.commit()?;
         drop(conn);
@@ -1344,9 +1378,7 @@ impl Store {
             params![stream_id],
         )?;
         if changed == 0 {
-            return Err(DbError::Invalid(format!(
-                "stream {stream_id} does not exist"
-            )));
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
         }
         tx.execute(
             "DELETE FROM player_keys WHERE stream_id = ?1",
@@ -1387,7 +1419,7 @@ impl Store {
         let conn = self.conn.lock();
         let changed = conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
         if changed == 0 {
-            return Err(DbError::Invalid(format!("api key {id} does not exist")));
+            return Err(DbError::NotFound(format!("api key {id}")));
         }
         drop(conn);
         self.reload_auth()?;
@@ -1538,7 +1570,7 @@ impl Store {
             changed += conn.execute("UPDATE streams SET passphrase_enc = ?1, updated_at = datetime('now') WHERE id = ?2", params![enc, id])?;
         }
         if changed == 0 {
-            return Err(DbError::Invalid(format!("stream {id} does not exist")));
+            return Err(DbError::NotFound(format!("stream {id}")));
         }
         drop(conn);
         self.reload_auth()?;
@@ -1653,7 +1685,7 @@ impl Store {
         let conn = self.conn.lock();
         let changed = conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
         if changed == 0 {
-            return Err(DbError::Invalid(format!("webhook {id} does not exist")));
+            return Err(DbError::NotFound(format!("webhook {id}")));
         }
         self.webhooks.rcu(|rows| {
             let mut rows = Vec::clone(rows);
@@ -1688,20 +1720,29 @@ impl Store {
     #[must_use]
     pub fn webhooks_for(&self, kind: crate::webhooks::EventKind) -> Vec<(String, Option<Vec<u8>>)> {
         let webhooks = self.webhooks.load();
-        let mut wanted = webhooks
+        let wanted: Vec<&WebhookRow> = webhooks
             .iter()
-            .filter(|w| w.subscription.wants(kind))
-            .peekable();
-        if wanted.peek().is_none() {
+            .map(|row| &**row)
+            .filter(|row| row.subscription.wants(kind))
+            .collect();
+        if wanted.is_empty() {
             return Vec::new();
         }
-        let box_ = SecretBox::from_key_file(&self.path.with_extension("key")).ok();
+        // Never create the key here: an unsigned webhook needs none, and a
+        // missing key just means encrypted secrets cannot be opened.
+        let box_ = if wanted.iter().any(|row| row.secret_enc.is_some()) {
+            SecretBox::open_if_exists(&self.path.with_extension("key"))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let mut out = Vec::new();
         for row in wanted {
             let WebhookRow {
                 subscription,
                 secret_enc,
-            } = &**row;
+            } = row;
             let secret = match (secret_enc, &box_) {
                 (None, _) => None,
                 (Some(enc), Some(b)) => match b.open(enc) {

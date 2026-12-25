@@ -9,7 +9,7 @@
 use crate::db::{AuthSnapshot, Permissions, StreamDef};
 use crate::secret;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -65,13 +65,22 @@ pub enum ApiAuth {
     Banned,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    count: u32,
+    /// First failure in the current counting window.
+    window_start: Instant,
+    /// Set when `count` reached the threshold; the ban lasts from then.
+    banned_until: Option<Instant>,
+}
+
 /// Brute-force tracking for one subject kind.
 ///
 /// SRT handshakes, stats requests and API calls are counted separately: an
 /// attacker hammering one must not lock out a legitimate sender on another.
 #[derive(Debug)]
 pub struct BruteForce {
-    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    failures: Mutex<HashMap<IpAddr, Failure>>,
     max_failures: u32,
     window: Duration,
     ban: Duration,
@@ -92,21 +101,35 @@ impl BruteForce {
     /// Record a failure and report whether the address is now banned.
     pub fn fail(&self, ip: IpAddr, now: Instant) -> bool {
         let mut map = self.failures.lock();
-        let entry = map.entry(ip).or_insert((0, now));
-        if now.saturating_duration_since(entry.1) > self.window {
-            *entry = (0, now);
+        let entry = map.entry(ip).or_insert(Failure {
+            count: 0,
+            window_start: now,
+            banned_until: None,
+        });
+        if entry.banned_until.is_some_and(|until| now < until) {
+            return true;
         }
-        entry.0 += 1;
-        entry.0 >= self.max_failures
+        if now.saturating_duration_since(entry.window_start) > self.window {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.banned_until = None;
+        }
+        entry.count += 1;
+        if entry.count >= self.max_failures {
+            entry.banned_until = Some(now + self.ban);
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the address is currently banned.
     #[must_use]
     pub fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
         let map = self.failures.lock();
-        map.get(&ip).is_some_and(|(n, at)| {
-            *n >= self.max_failures && now.saturating_duration_since(*at) < self.ban
-        })
+        map.get(&ip)
+            .and_then(|entry| entry.banned_until)
+            .is_some_and(|until| now < until)
     }
 
     /// Clear the counter after a success.
@@ -117,8 +140,11 @@ impl BruteForce {
     /// Drop expired entries. Called by the control-plane tick.
     pub fn prune(&self, now: Instant) {
         let mut map = self.failures.lock();
-        let ban = self.ban;
-        map.retain(|_, (_, at)| now.saturating_duration_since(*at) < ban.max(self.window));
+        let keep_for = self.ban.max(self.window);
+        map.retain(|_, entry| {
+            entry.banned_until.is_some_and(|until| now < until)
+                || now.saturating_duration_since(entry.window_start) < keep_for
+        });
     }
 }
 
@@ -129,7 +155,7 @@ pub struct Auth {
     srt: BruteForce,
     api: BruteForce,
     stats: BruteForce,
-    secrets: Option<secret::SecretBox>,
+    secrets: RwLock<Option<secret::SecretBox>>,
 }
 
 impl Auth {
@@ -147,8 +173,45 @@ impl Auth {
             srt,
             api,
             stats,
-            secrets,
+            secrets: RwLock::new(secrets),
         }
+    }
+
+    /// Return the passphrase key for a write, creating it once under the
+    /// cache lock when absent.
+    ///
+    /// Existing ciphertext depends on the first key: once loaded, a cached key
+    /// is kept even if the file was replaced or removed, and concurrent first
+    /// writes share one initialized key instead of racing on file creation.
+    ///
+    /// # Errors
+    /// Fails when a key file must be created or an existing file is unreadable
+    /// or malformed.
+    pub fn secrets_for_write(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<secret::SecretBox, std::io::Error> {
+        let cached = self.secrets.read().as_ref().cloned();
+        if let Some(cached) = cached {
+            return match secret::SecretBox::open_if_exists(path)? {
+                Some(on_disk) if cached.same_key(&on_disk) => Ok(cached),
+                Some(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the passphrase key file changed while the server is running",
+                )),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the passphrase key file disappeared while the server is running",
+                )),
+            };
+        }
+        let mut guard = self.secrets.write();
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+        let secrets = secret::SecretBox::from_key_file(path)?;
+        *guard = Some(secrets.clone());
+        Ok(secrets)
     }
 
     /// Replace the snapshot. Called after every write and on external changes.
@@ -182,16 +245,19 @@ impl Auth {
         }
         let passphrase = match stream.passphrase_enc.as_ref() {
             None => None,
-            Some(enc) => match &self.secrets {
-                Some(s) => match s.open(enc) {
+            Some(enc) => {
+                let secrets = self.secrets.read();
+                let Some(s) = secrets.as_ref() else {
+                    return PublisherAuth::PassphraseUnavailable;
+                };
+                match s.open(enc) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         tracing::error!(stream = stream.id, error = %e, "cannot decrypt a stream passphrase");
                         return PublisherAuth::PassphraseUnavailable;
                     }
-                },
-                None => return PublisherAuth::PassphraseUnavailable,
-            },
+                }
+            }
         };
         self.srt.clear(ip);
         PublisherAuth::Accepted {
@@ -254,6 +320,21 @@ impl Auth {
                 ApiAuth::Invalid
             }
         }
+    }
+
+    /// Resolve a valid bearer token to its key id without recording a failure
+    /// or touching the database. Used by the access-log middleware.
+    #[must_use]
+    pub fn api_key_id(&self, token: &str) -> Option<i64> {
+        let snapshot = self.snapshot.load();
+        let hash = snapshot.hash_key(token);
+        if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
+            return Some(key.id);
+        }
+        snapshot
+            .legacy_api_key(token)
+            .filter(|k| k.active)
+            .map(|k| k.id)
     }
 
     /// Resolve a stats key to a stream (`DATABASE-AUTH-API.md` §2.1).
@@ -362,6 +443,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_first_passphrase_writes_share_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streams.key");
+        let a = Arc::new(auth());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let a = Arc::clone(&a);
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let secret = a.secrets_for_write(&path).expect("initialized key");
+                    secret.seal("passphrase").unwrap()
+                })
+            })
+            .collect();
+        let sealed: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let shared = a.secrets_for_write(&path).unwrap();
+        for bytes in sealed {
+            assert_eq!(shared.open(&bytes).unwrap(), "passphrase");
+        }
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+    }
+
+    #[test]
     fn a_known_publisher_is_accepted() {
         let a = auth();
         match a.publisher("live_test_a", ip(), Instant::now()) {
@@ -429,6 +536,22 @@ mod tests {
             a.publisher("live_test_a", ip(), now),
             PublisherAuth::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn a_ban_starts_when_the_threshold_is_reached() {
+        let a = auth();
+        let now = Instant::now();
+        assert!(!a.srt.fail(ip(), now));
+        assert!(!a.srt.fail(ip(), now + Duration::from_secs(59)));
+        assert!(a.srt.fail(ip(), now + Duration::from_secs(59)));
+        assert!(a.srt.is_banned(ip(), now + Duration::from_secs(60)));
+        a.srt.prune(now + Duration::from_secs(70));
+        assert!(
+            a.srt.is_banned(ip(), now + Duration::from_secs(100)),
+            "a pruning tick must not end an active ban"
+        );
+        assert!(!a.srt.is_banned(ip(), now + Duration::from_secs(120)));
     }
 
     #[test]

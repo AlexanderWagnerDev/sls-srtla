@@ -51,9 +51,42 @@ pub struct RateLimiter {
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
-    api_tokens: f64,
-    stats_tokens: f64,
+    api: Bucket,
+    stats: Bucket,
+}
+
+/// One endpoint class's bucket. Each class refills from its own last update,
+/// so a request on `/stats` cannot consume the elapsed time of `/api/v1`.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: Option<f64>,
     updated: Instant,
+}
+
+impl Bucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: None,
+            updated: now,
+        }
+    }
+
+    fn allow(&mut self, capacity: f64, per_second: f64, now: Instant) -> bool {
+        let tokens = match self.tokens {
+            Some(tokens) => (tokens
+                + now.saturating_duration_since(self.updated).as_secs_f64() * per_second)
+                .min(capacity),
+            None => capacity,
+        };
+        self.updated = now;
+        if tokens >= 1.0 {
+            self.tokens = Some(tokens - 1.0);
+            true
+        } else {
+            self.tokens = Some(tokens);
+            false
+        }
+    }
 }
 
 impl RateLimiter {
@@ -81,23 +114,14 @@ impl RateLimiter {
             entries.clear();
         }
         let entry = entries.entry(ip).or_insert(Entry {
-            api_tokens: capacity,
-            stats_tokens: capacity,
-            updated: now,
+            api: Bucket::new(now),
+            stats: Bucket::new(now),
         });
-        let elapsed = now.saturating_duration_since(entry.updated).as_secs_f64();
-        let tokens = match class {
-            Class::Api => &mut entry.api_tokens,
-            Class::Stats => &mut entry.stats_tokens,
+        let bucket = match class {
+            Class::Api => &mut entry.api,
+            Class::Stats => &mut entry.stats,
         };
-        *tokens = (*tokens + elapsed * per_second).min(capacity);
-        entry.updated = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        bucket.allow(capacity, per_second, now)
     }
 }
 
@@ -245,12 +269,11 @@ async fn rate_limit(
 
 /// Write one access-log row per API request.
 ///
-/// The caller is not known to middleware, because `authenticate` runs inside the
-/// handler after the request has been destructured. The row is therefore written
-/// here for every completed request that carried a bearer token, and the handler
-/// records the permission when it authenticates. Queuing the row never waits and
-/// never fails the request (`DB-006`): an audit table problem must not take the
-/// API down.
+/// The authentication happens inside the handlers, so the middleware looks up
+/// the bearer token's key id without side effects and queues that id with the
+/// same client address authentication and rate limiting used. Queuing the row
+/// never waits and never fails the request (`DB-006`): an audit table problem
+/// must not take the API down.
 async fn record_access(
     State(state): State<ApiState>,
     request: axum::extract::Request,
@@ -258,17 +281,20 @@ async fn record_access(
 ) -> Response {
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
+    let api_key_id =
+        bearer(request.headers()).and_then(|token| state.shared.auth.api_key_id(token));
     let ip = request
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip());
+        .map(|c| state.client_ip(&c.0, request.headers()));
     let response = next.run(request).await;
     if let Some(ip) = ip {
         // Only authenticated endpoints are logged: `/healthz` and `/metrics` are
         // not part of the audit trail and would only add noise.
         if path.starts_with("/api/v1") || path.starts_with("/stats") {
             // `path` has no query string, which can carry a stats key.
-            let row = AccessRow::now(path, method, ip, response.status().as_u16());
+            let mut row = AccessRow::now(path, method, ip, response.status().as_u16());
+            row.api_key_id = api_key_id;
             state.shared.store.audit().access(row);
         }
     }
@@ -634,6 +660,7 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         None => (None, StreamState::Gone),
     };
     let publisher = publisher.as_deref();
+    let publisher_is_plain = publisher.is_some_and(|p| !p.via_srtla);
     let publisher_connected = state == StreamState::Live && publisher.is_some();
     let now = Instant::now();
     let uptime = publisher.map_or(std::time::Duration::ZERO, |p| p.uptime());
@@ -657,11 +684,15 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
     // SRTLA link statistics, when the receiver knows this stream. A plain SRT
     // publisher has no links, so the field stays `None` rather than an empty list:
     // the schema distinguishes "not applicable" from "none currently".
-    let links = shared
-        .srtla
-        .as_ref()
-        .and_then(|s| s.links_for(stream.id))
-        .map(|stats| stats.iter().map(stats_to_link_stats).collect());
+    let links = if publisher_is_plain {
+        None
+    } else {
+        shared
+            .srtla
+            .as_ref()
+            .and_then(|s| s.links_for(stream.id))
+            .map(|stats| stats.iter().map(stats_to_link_stats).collect())
+    };
     stats::StreamStats {
         schema: SCHEMA.into(),
         // The last bitrate window the worker closed for this publisher.
@@ -1067,8 +1098,30 @@ async fn create_stream(
     };
     let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, None)?;
     let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
-    let secrets = state.shared.config.database.path.with_extension("key");
-    let secrets = crate::secret::SecretBox::from_key_file(&secrets).ok();
+    let key_path = state.shared.config.database.path.with_extension("key");
+    if let Some(passphrase) = body.passphrase.as_deref().filter(|p| !p.is_empty()) {
+        crate::secret::validate_passphrase(passphrase).map_err(Problem::bad_request)?;
+    }
+    let needs_key = body
+        .passphrase
+        .as_deref()
+        .is_some_and(|passphrase| !passphrase.is_empty());
+    let secrets = if needs_key {
+        Some(
+            state
+                .shared
+                .auth
+                .secrets_for_write(&key_path)
+                .map_err(|e| {
+                    Problem::server(format!(
+                        "cannot use the passphrase encryption key {}: {e}",
+                        key_path.display()
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
     let (id, key) = state
         .shared
         .store
@@ -1164,10 +1217,36 @@ async fn patch_stream(
     {
         return Err(Problem::bad_request("takeover must be 0, 1 or 2"));
     }
-    let secrets = crate::secret::SecretBox::from_key_file(
-        &state.shared.config.database.path.with_extension("key"),
-    )
-    .ok();
+    let key_path = state.shared.config.database.path.with_extension("key");
+    if let Some(passphrase) = body
+        .passphrase
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .filter(|p| !p.is_empty())
+    {
+        crate::secret::validate_passphrase(passphrase).map_err(Problem::bad_request)?;
+    }
+    let needs_key = body
+        .passphrase
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .is_some_and(|passphrase| !passphrase.is_empty());
+    let secrets = if needs_key {
+        Some(
+            state
+                .shared
+                .auth
+                .secrets_for_write(&key_path)
+                .map_err(|e| {
+                    Problem::server(format!(
+                        "cannot use the passphrase encryption key {}: {e}",
+                        key_path.display()
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
     state
         .shared
         .store
@@ -1181,7 +1260,7 @@ async fn patch_stream(
             body.passphrase.as_ref().map(|v| v.as_deref()),
             secrets.as_ref(),
         )
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
@@ -1204,7 +1283,7 @@ async fn delete_stream(
         .shared
         .store
         .delete_stream(id)
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1301,7 +1380,6 @@ async fn put_player(
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<PutPlayerResult>), Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
-    crate::secret::validate_stream_key(&player).map_err(Problem::bad_request)?;
     let stats = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
@@ -1727,7 +1805,7 @@ async fn delete_api_key(
         .shared
         .store
         .delete_api_key(id)
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1789,6 +1867,17 @@ async fn create_webhook(
             "url must be http://; TLS is not implemented, use a local relay",
         ));
     }
+    let uri: axum::http::Uri = body
+        .url
+        .parse()
+        .map_err(|_| Problem::bad_request("url is not a valid http:// URL"))?;
+    if uri.scheme_str() != Some("http")
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.host().is_empty())
+    {
+        return Err(Problem::bad_request("url must contain a host"));
+    }
     let events =
         crate::webhooks::parse_events(&body.events).map_err(|e| Problem::bad_request(e))?;
     let id = state
@@ -1818,7 +1907,7 @@ async fn delete_webhook(
         .shared
         .store
         .delete_webhook(id)
-        .map_err(|e| Problem::bad_request(e.to_string()))?;
+        .map_err(store_problem)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1879,6 +1968,20 @@ mod tests {
     ];
 
     #[test]
+    fn api_and_stats_buckets_refill_independently() {
+        let limiter = RateLimiter::new();
+        let ip = "198.51.100.1".parse().unwrap();
+        let t0 = Instant::now();
+        assert!(limiter.allow(ip, Class::Api, 1, t0));
+        assert!(!limiter.allow(ip, Class::Api, 1, t0));
+        assert!(limiter.allow(ip, Class::Stats, 1, t0 + std::time::Duration::from_secs(61)));
+        assert!(
+            limiter.allow(ip, Class::Api, 1, t0 + std::time::Duration::from_secs(61)),
+            "a stats request must not swallow the API bucket's refill"
+        );
+    }
+
+    #[test]
     fn a_patch_tells_null_apart_from_an_omitted_field() {
         let body: PatchStream =
             serde_json::from_str(r#"{"passphrase":null,"max_players":null}"#).unwrap();
@@ -1918,7 +2021,11 @@ mod tests {
             ),
         ));
         let shared = Arc::new(Shared {
-            config: Config::default(),
+            config: {
+                let mut config = Config::default();
+                config.database.path = path.clone();
+                config
+            },
             store,
             auth,
             registry: Arc::new(Registry::new(
@@ -2018,6 +2125,7 @@ mod tests {
             peer_ip: "192.0.2.1".parse().unwrap(),
             started: now.checked_sub(Duration::from_secs(100)).unwrap(),
             worker: 0,
+            via_srtla: true,
             // 99.99 kbit/s after 100 s: still 99 if the test takes a second.
             bytes_received: 1_249_875.into(),
             packets_received: 950.into(),
@@ -3525,6 +3633,234 @@ mod tests {
             let (status, answer) = send_json(&app, &admin, "POST", "/api/v1/streams", body).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}: {answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn creating_a_stream_without_a_passphrase_does_not_create_the_passphrase_key() {
+        let (app, shared, admin, _dir) = app();
+        let key_path = shared.config.database.path.with_extension("key");
+        assert!(!key_path.exists());
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(
+            !key_path.exists(),
+            "a stream without a passphrase must not create streams.key"
+        );
+        let passphrase = "test-passphrase-".repeat(2);
+        let request = format!(r#"{{"passphrase":"{passphrase}"}}"#);
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", &request).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(
+            key_path.exists(),
+            "the first stored passphrase creates the key file"
+        );
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let publisher_key = created["publisher_key"].as_str().unwrap();
+        assert!(
+            matches!(
+                shared
+                    .auth
+                    .publisher(publisher_key, "127.0.0.1".parse().unwrap(), Instant::now()),
+                crate::auth::PublisherAuth::Accepted {
+                    passphrase: Some(_),
+                    ..
+                }
+            ),
+            "the passphrase stored by the API must be decryptable without a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supplied_player_key_is_no_longer_validated_once_imported_with_a_slash() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", "{}").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared
+            .store
+            .set_player_keys_generated(id, &["play/feed1"])
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PUT",
+            &format!("/api/v1/streams/{id}/players/play%2Ffeed1"),
+            r#"{"stats_key":"sts_slashkey1"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(field(&body, "stats_key"), "sts_slashkey1");
+        let (status, _) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats?key=sts_slashkey1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rotating_a_player_stats_key_to_its_current_key_is_idempotent() {
+        let (app, _shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_same","player_keys":[{"player_key":"play_same","stats_key":"sts_samekey1"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players/play_same/rotate-stats-key"),
+            r#"{"stats_key":"sts_samekey1"}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the player's own current key is not 'another stream': {body}"
+        );
+        assert_eq!(field(&body, "stats_key"), "sts_samekey1");
+    }
+
+    #[tokio::test]
+    async fn a_missing_stream_or_resource_is_404_for_delete_and_non_empty_patch() {
+        let (app, _shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/streams/999",
+            r#"{"name":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        for uri in [
+            "/api/v1/streams/999",
+            "/api/v1/api-keys/999",
+            "/api/v1/webhooks/999",
+        ] {
+            let (status, body) = send_json(&app, &admin, "DELETE", uri, "").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_in_different_roles_must_differ_within_one_request_too() {
+        let (app, _, admin, _dir) = app();
+        // The new stream is not inserted yet, so neither check sees the other.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"samekey1","stats_key":"samekey1","player_keys":[]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // A player key and its own generated/supplied stats key are separate
+        // roles; the player row is not inserted yet when its own key is checked.
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_selfcreate","player_keys":[{"player_key":"play_self1","stats_key":"play_self1"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        let (_, created) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_selfput","player_keys":[]}"#,
+        )
+        .await;
+        let id = serde_json::from_str::<serde_json::Value>(&created).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PUT",
+            &format!("/api/v1/streams/{id}/players/play_self2"),
+            r#"{"stats_key":"play_self2"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players"),
+            r#"{"player_keys":[{"player_key":"play_self3","stats_key":"play_self3"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_webhook_url_without_a_host_is_refused() {
+        let (app, _, admin, _dir) = app();
+        for url in ["http://", "http:// bad"] {
+            let body = format!(r#"{{"url":"{url}","events":"stream.live"}}"#);
+            let (status, answer) = send_json(&app, &admin, "POST", "/api/v1/webhooks", &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_log_the_key_id_and_forwarded_client() {
+        let (app, shared, admin, _dir) = app();
+        let admin_id = shared
+            .auth
+            .snapshot()
+            .raw_api_keys()
+            .into_iter()
+            .find(|(_, k)| k.name == "admin")
+            .map(|(_, k)| k.id)
+            .unwrap();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.trust_forwarded_for = true;
+        shared.api_runtime.store(Arc::new(runtime));
+        let req = with_conn(
+            Request::builder()
+                .uri("/api/v1/streams")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("x-forwarded-for", "198.51.100.23"),
+        );
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for _ in 0..50 {
+            let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+            let row: Option<(Option<i64>, Option<String>)> = conn
+                .query_row(
+                    "SELECT api_key_id, ip_address FROM access_logs \
+                     WHERE endpoint = '/api/v1/streams' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((key_id, ip)) = row {
+                assert_eq!(key_id, Some(admin_id));
+                assert_eq!(ip.as_deref(), Some("198.51.100.23"));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the authenticated request never reached the access log");
     }
 
     #[tokio::test]

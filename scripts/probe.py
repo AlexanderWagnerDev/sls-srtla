@@ -132,7 +132,8 @@ def main():
         obs("data", "S>R", p[:16])
         a.sendto(p, (HOST, PORT))
     recv(a, "ack-after-10")
-    # A second batch of 10 arrives on the other link; the ACK must reach both.
+    # A second batch of 10 arrives on the other link; the ACK goes back on
+    # that link only.
     for i in range(10):
         b.sendto(srt_data(base + 10 + i, 2000 + i), (HOST, PORT))
     recv(a, "ack-fanout-a")
@@ -142,6 +143,10 @@ def main():
     for i in range(5):
         a.sendto(srt_data(base + 20 + i, 3000 + i), (HOST, PORT))
     recv(a, "ack-after-5", wait=1.0)
+    # Finish that batch, so the next cases each start with an empty ACK batch.
+    for i in range(5):
+        a.sendto(srt_data(base + 25 + i, 3500 + i), (HOST, PORT))
+    recv(a, "ack-after-15")
 
     # 10. A REG2 with a wrong receiver id.
     reg2(a, sender_id, os.urandom(128), case="reg2-wrong-id")

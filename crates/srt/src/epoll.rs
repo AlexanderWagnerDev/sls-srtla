@@ -174,7 +174,16 @@ impl Epoll {
             )
         };
         if rc < 0 {
-            return Err(SrtError::last());
+            let error = SrtError::last();
+            // libsrt reports a wait timeout through the C API as an error with
+            // SRT_ETIMEOUT; a timeout is an empty event set, not a failure, or
+            // the worker would skip its liveness ticks.
+            if error.is(srt_sys::SRT_ETIMEOUT) {
+                srt.clear();
+                system.clear();
+                return Ok(0);
+            }
+            return Err(error);
         }
 
         srt.clear();
@@ -331,10 +340,10 @@ mod tests {
         e.add_system(w.read_fd(), srt_sys::SRT_EPOLL_IN).unwrap();
         let mut srt_events = Vec::new();
         let mut system = Vec::new();
-        match e.wait_with_system(1, &mut srt_events, &mut system) {
-            Ok(n) => assert_eq!(n, 0, "a timeout is not readiness"),
-            Err(err) => assert!(err.major.is_transient(), "{err:?}"),
-        }
+        let n = e
+            .wait_with_system(1, &mut srt_events, &mut system)
+            .expect("a timeout is not an error");
+        assert_eq!(n, 0, "a timeout is not readiness");
         assert!(srt_events.is_empty(), "{srt_events:?}");
         assert!(system.is_empty(), "{system:?}");
     }

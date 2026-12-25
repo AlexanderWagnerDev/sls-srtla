@@ -6,8 +6,8 @@
 //! -> publisher`). The listener is separate from ingest so a player can never
 //! publish, and vice versa.
 //!
-//! A player is only accepted while the stream is `Live` or `Draining`. During
-//! `Draining` a player stays connected so an IRL reconnect is seamless, but a new
+//! A player is only accepted while the stream is `Live`. During `Draining`
+//! existing players stay connected so an IRL reconnect is seamless, but a new
 //! player is refused: there is nothing to send.
 
 use crate::auth::{Auth, PlayerAuth};
@@ -30,8 +30,13 @@ pub struct AcceptedPlayer {
     pub latency_ms: u32,
 }
 
-/// A player connects with the egress listener's own settings.
-impl crate::handshake::Admitted for AcceptedPlayer {}
+/// A player connects with the egress listener's own settings, except its
+/// requested latency, which is applied before the handshake completes.
+impl crate::handshake::Admitted for AcceptedPlayer {
+    fn latency_ms(&self) -> Option<u32> {
+        Some(self.latency_ms)
+    }
+}
 
 /// Admission for players.
 #[derive(Debug)]
@@ -71,7 +76,10 @@ impl PlayerGate {
 
     /// Authenticate one player handshake.
     pub fn authenticate(&self, info: &HandshakeInfo) -> Result<AcceptedPlayer, RejectReason> {
-        let key = info.resource();
+        // A query on the stream id pins the player latency; keys cannot contain
+        // `?`, `&` or `,`, so stripping the query before lookup is unambiguous.
+        let resource = info.resource();
+        let key = resource.split(['?', '&', ',']).next().unwrap_or(resource);
         if key.is_empty() {
             return Err(RejectReason::Unauthorized);
         }
@@ -101,8 +109,8 @@ impl PlayerGate {
                     return Err(RejectReason::NotFound);
                 };
                 match entry.state() {
-                    StreamState::Live | StreamState::Draining => {}
-                    StreamState::Reserved | StreamState::Gone => {
+                    StreamState::Live => {}
+                    StreamState::Reserved | StreamState::Draining | StreamState::Gone => {
                         return Err(RejectReason::NotFound);
                     }
                 }
@@ -138,6 +146,9 @@ impl PlayerGate {
     /// Register the player in the registry and return the session the worker needs.
     pub fn admit(&self, accepted: &AcceptedPlayer, worker: usize) -> Option<Arc<PlayerSession>> {
         let entry = self.registry.get(accepted.stream.id)?;
+        if entry.state() != StreamState::Live {
+            return None;
+        }
         self.registry.add_player(
             &entry,
             &accepted.player_key,

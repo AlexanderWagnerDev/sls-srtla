@@ -611,8 +611,9 @@ jobs:
           TAG=$(gh release list -R eerimoq/moblin --limit 30 \
             --json tagName,isPrerelease \
             --jq '[.[] | select((.tagName | startswith("mac-")) and (.isPrerelease | not))][0].tagName')
+          test -n "$TAG" || { echo "::error::no stable mac release found for Moblin"; exit 1; }
           echo "release: $TAG"
-          gh release download -R eerimoq/moblin --pattern 'Moblin-*-mac.pkg' --dir "$RUNNER_TEMP"
+          gh release download -R eerimoq/moblin "$TAG" --pattern 'Moblin-*-mac.pkg' --dir "$RUNNER_TEMP"
           sudo installer -pkg "$RUNNER_TEMP"/Moblin-*-mac.pkg -target /
           ls -d /Applications/Moblin.app
       - name: Launch it

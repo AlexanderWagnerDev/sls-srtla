@@ -347,6 +347,35 @@ fn a_player_is_refused_while_the_stream_is_offline() {
 }
 
 #[test]
+fn a_player_is_refused_while_the_stream_is_draining() {
+    let h = harness();
+    let (publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "{err:?}");
+    let entry = h.server.shared().registry.get(1).expect("runtime entry");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    drop(publisher);
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            entry.state() == server::registry::StreamState::Draining
+        }),
+        "the stream never entered Draining"
+    );
+    let (_player, err) = connect(h.egress, &h.player_key);
+    assert!(
+        err.is_err(),
+        "a new player must be refused while the publisher is gone (Draining)"
+    );
+    assert_eq!(
+        h.server.shared().registry.player_total(),
+        0,
+        "a refused player must not take a slot"
+    );
+    h.server.shutdown();
+}
+
+#[test]
 fn a_second_publisher_with_the_same_key_is_refused_from_another_ip() {
     let h = harness();
     let (first, err) = connect(h.ingest, &h.publisher_key);

@@ -105,7 +105,7 @@ struct PlayerConn {
 pub struct Worker {
     index: usize,
     epoll: Epoll,
-    waker: Waker,
+    waker: std::sync::Arc<Waker>,
     commands: Receiver<Command>,
     registry: Arc<Registry>,
     pool: PacketPool,
@@ -134,6 +134,7 @@ impl std::fmt::Debug for Worker {
 pub struct WorkerHandle {
     pub index: usize,
     pub tx: Sender<Command>,
+    waker: std::sync::Arc<Waker>,
 }
 
 impl WorkerHandle {
@@ -141,6 +142,8 @@ impl WorkerHandle {
     pub fn send(&self, cmd: Command) {
         if let Err(e) = self.tx.send(cmd) {
             tracing::warn!(worker = self.index, error = %e, "worker command channel closed");
+        } else {
+            self.waker.wake();
         }
     }
 }
@@ -156,7 +159,11 @@ pub fn spawn(
     let (tx, rx) = crossbeam_channel::bounded(256);
     let index = cfg.index;
     let mut worker = Worker::new(cfg, registry, rx)?;
-    let handle = WorkerHandle { index, tx };
+    let handle = WorkerHandle {
+        index,
+        tx,
+        waker: std::sync::Arc::clone(&worker.waker),
+    };
     let thread = std::thread::Builder::new()
         .name(format!("srt-io-{index}"))
         .spawn(move || {
@@ -175,7 +182,7 @@ impl Worker {
         commands: Receiver<Command>,
     ) -> std::io::Result<Self> {
         let epoll = Epoll::new().map_err(|e| std::io::Error::other(e.to_string()))?;
-        let waker = Waker::new()?;
+        let waker = std::sync::Arc::new(Waker::new()?);
         epoll
             .add_system(waker.read_fd(), srt::ffi::SRT_EPOLL_IN)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -288,6 +295,23 @@ impl Worker {
         counters: Arc<StreamCounters>,
         via_srtla: bool,
     ) {
+        // A hand-off can be overtaken by another publisher's handshake before
+        // this command runs. Only the session the registry currently holds may
+        // enter the worker; an older one must not evict its replacement and
+        // leave the registry live without a socket.
+        let still_current = match self.registry.get(entry.stream_id) {
+            Some(current_entry) if Arc::ptr_eq(&current_entry, &entry) => current_entry
+                .publisher
+                .read()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session)),
+            _ => false,
+        };
+        if !still_current {
+            tracing::debug!(stream = entry.stream_id, "stale publisher hand-off ignored");
+            let _ = socket.close();
+            return;
+        }
         // The socket may already be closed: a publisher that disconnects between
         // `srt_accept` and this call must not leave the registry believing the
         // stream is live. Check before registering anything.
@@ -790,6 +814,7 @@ mod tests {
             peer_ip: "127.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             rtt_ms: std::sync::atomic::AtomicU64::new(0),
@@ -848,6 +873,7 @@ mod tests {
             peer_ip: "127.0.0.1".parse().unwrap(),
             started: Instant::now(),
             worker: 0,
+            via_srtla: false,
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             rtt_ms: std::sync::atomic::AtomicU64::new(0),
@@ -881,17 +907,21 @@ mod tests {
         let (_tx, rx) = crossbeam_channel::bounded(4);
         let mut worker = Worker::new(worker_config(4), Arc::clone(&registry), rx).unwrap();
         let (first, _caller_one) = connected_sockets();
+        let first_session = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&first_session));
         worker.add_publisher(
             Arc::clone(&entry),
-            test_session(1),
+            first_session,
             first,
             Arc::new(StreamCounters::default()),
             false,
         );
         let (second, _caller_two) = connected_sockets();
+        let second_session = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&second_session));
         worker.add_publisher(
             Arc::clone(&entry),
-            test_session(1),
+            second_session,
             second,
             Arc::new(StreamCounters::default()),
             false,
@@ -906,6 +936,70 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_handoff_cannot_replace_the_registered_publisher() {
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let current = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&current));
+        let stale = test_session(1);
+        let (_tx, rx) = crossbeam_channel::bounded(4);
+        let mut worker = Worker::new(worker_config(3), Arc::clone(&registry), rx).unwrap();
+        let (socket, _caller) = connected_sockets();
+        worker.add_publisher(
+            Arc::clone(&entry),
+            stale,
+            socket,
+            Arc::new(StreamCounters::default()),
+            false,
+        );
+        assert!(
+            !worker.publishers.contains_key(&1),
+            "a superseded hand-off must not enter the worker"
+        );
+        assert!(
+            Arc::ptr_eq(entry.publisher.read().as_ref().unwrap(), &current),
+            "the registered publisher must not be replaced by a stale hand-off"
+        );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_kicked_publisher_is_reaped_on_the_poll_timeout_without_traffic() {
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let session = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&session));
+        let (socket, _caller) = connected_sockets();
+        let (handle, thread) = spawn(worker_config(6), Arc::clone(&registry)).unwrap();
+        handle.send(Command::AddPublisher {
+            entry: Arc::clone(&entry),
+            session: Arc::clone(&session),
+            socket,
+            counters: Arc::new(StreamCounters::default()),
+            via_srtla: false,
+        });
+        session.kick.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entry.publisher.read().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entry.publisher.read().is_none(),
+            "a kicked publisher must be reaped on the poll timeout, without media events"
+        );
+        handle.send(Command::Shutdown);
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn an_srtla_publisher_gets_the_bonded_loss_ttl_floor_not_plain_srt() {
         let registry = Arc::new(Registry::new(
             10,
@@ -916,9 +1010,11 @@ mod tests {
         let (_tx, rx) = crossbeam_channel::bounded(4);
         let mut worker = Worker::new(worker_config(5), Arc::clone(&registry), rx).unwrap();
         let (socket, _caller) = connected_sockets();
+        let session = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&session));
         worker.add_publisher(
             Arc::clone(&entry),
-            test_session(1),
+            session,
             socket,
             Arc::new(StreamCounters::default()),
             true,

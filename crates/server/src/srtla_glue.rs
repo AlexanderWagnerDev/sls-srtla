@@ -230,6 +230,18 @@ pub fn spawn(
     let mut driver =
         srtla::Driver::new(listen, upstream, receiver_cfg).map_err(|e| e.to_string())?;
     let bound = driver.local_addr().map_err(|e| e.to_string())?;
+    let observer_peer = Arc::clone(&real_peer);
+    driver.set_binding_observer(move |port, uplinks| match uplinks {
+        Some(addresses) => {
+            let ips: Vec<IpAddr> = addresses.into_iter().map(|a| a.ip()).collect();
+            if observer_peer.knows(port) {
+                observer_peer.update(port, ips);
+            } else {
+                observer_peer.bind(port, ips);
+            }
+        }
+        None => observer_peer.unbind(port),
+    });
 
     let thread = std::thread::Builder::new()
         .name("srtla-rx".into())

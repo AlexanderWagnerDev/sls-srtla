@@ -81,9 +81,28 @@ projects.
 | HTTP connection bursts and dead clients | fixed | the accept queue held 128 connections, so a burst lost handshakes for a second or more; now `net.core.somaxconn`, up to 4096. TCP keepalive (60 s, then every 15 s) closes connections of vanished clients. Router-level tests |
 | `SIGHUP` for registry timers | fixed | `server.publisher_exit_delay` and `server.idle_streams_timeout` are documented as reloadable but were fixed at startup; the registry reads reloadable fields and `apply_reload` updates them; unit test |
 | Empty `PATCH /api/v1/streams/{id}` | fixed | an all-omitted patch hit `changed == 0` and answered 400 "stream does not exist"; it is a no-op returning the current view now (an unknown id is still 404); API test |
+| Player per-stream latency request | fixed | a player's `latency=` request was parsed, clamped and reported in `/api/v1/sessions`, but never applied to its socket; the player stream-id lookup now strips the query and the listen hook sets `SRTO_LATENCY` before the handshake completes, where libsrt still accepts it; unit and libsrt loopback test |
+| Worker poll timeout and command wakeup | fixed | libsrt reports `SRT_ETIMEOUT` from `srt_epoll_wait` as `-1`, so the media worker `continue`d and skipped `check_kicks()`/`tick()` on every idle timeout (a kicked publisher stayed registered without traffic). A timeout is now an empty event set and `WorkerHandle::send` writes the wake pipe; worker and epoll tests |
+| Concurrent publisher takeover | fixed | two handshakes for a free stream could both pass the policy check before either registered, letting the second bypass `takeover = 0`/`1`; policy is now re-checked under the registry lock in `try_set_publisher`, a stale worker hand-off cannot replace the registered publisher, and the worker rejects it while closing its socket; gate and worker tests |
+| SRTLA primary uplink order | fixed | links were kept in a `HashMap`, so the first registered link (primary for `peer_ip`, bans and takeover) was random; groups now also keep registration order; receiver test |
+| Player refusal while draining | fixed | `PlayerGate` accepted new players during `Draining` although there is nothing to send, contradicting the module doc and operations guide; only `Live` is accepted and admission re-checks state; end-to-end test |
+| SRTLA bindings and upstream errors | fixed | an upstream socket's group binding is now published immediately when it opens and removed before the socket closes, `bind_stream` runs only after the publisher passes accept/latency checks, plain-SRT publishers hide stale SRTLA links in stats, and one group's upstream socket error is logged and skipped instead of stopping the SRTLA thread; gate/end-to-end tests |
+| `SIGHUP` startup-only reporting | fixed | reload now reports every consumed setting (including latency fields, `api.max_body_bytes`, limits, receiver and database options) and applies the registry timers; runtime test |
+| API, auth and persistence fixes | fixed | player path keys with `/` work on `PUT /players/{player}`; rotating a key to itself answers 200; missing PATCH/DELETE resources answer 404; `streams.key` is created only when a passphrase is first stored and a stored passphrase applies without restart; API/metrics reflect `srtla.enabled`; API and stats rate-limit buckets are independent; an active brute-force ban cannot be pruned; cross-role key collisions are refused; webhook URLs require a valid HTTP(S) host; access logs record the API key id and real client IP; API-key listings read current `last_used`; equal ingest/egress listen addresses fail validation; `--sls-config` reports the actual `http_port` bind; `secret::redact` never exposes a whole short key; API/auth/config/db/runtime/secret tests |
+| Script and CI hardening (audit run 2) | fixed | `deny.toml` scopes the LGPL exception to `r-efi` and wildcard bans to external crates; license workflow runs advisories and does not cancel manual release gates; release branch ancestry is checked before tag push; Moblin Mac download pins the selected tag; staging picks the real version and retries transient plain-name failures; conformance probe asserts ACK wrap/repeats/fanout and unknown-id REG_NGP; loss test kills/cleans per level and has a default byte floor; docs-check parses the example TOML and scopes keys/routes; production example marks non-defaults; Moblin patches are idempotent; interop cleans generated source and reserves distinct ports; Android driver checks descriptions and quotes shell text; smoke/NOALBS scripts survive missing admin keys and SIGPIPE; yaml-check covers scripts and Dependabot; verify-all includes advisories, REUSE, conformance and self-tests |
 
 ## Verified by running
 
+- Audit run-2 (branch `audit/run-2-fixes`, rebased on `e06f680`, 2026-12-25):
+  Linux x86_64 WSL (Ubuntu, rustc 1.100.1) — `cargo test --workspace
+  --no-fail-fast` all green, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo fmt --all -- --check`, `cargo deny check`, `scripts/docs-check.sh`,
+  `scripts/yaml-check.py` (+ self-test), the six script self-tests,
+  `scripts/conformance-check.sh` and `scripts/smoke-test.sh` passed. Locally
+  inspected only: listener-hook replacement lifetime, access-log path-key
+  redaction, and JSON extractor error shape remain open (see the run-2 audit
+  ledger; not published). Platform coverage here is Linux loopback only, not
+  mobile uplinks or macOS/Windows builds.
 - The multi-arch CI matrix (`.github/workflows/abi-matrix.yml`, Alpine
   container per platform) builds and links the server for all eight shipped
   Docker architectures: amd64, arm64/v8, riscv64, 386, s390x, arm/v7, arm/v6

@@ -327,8 +327,10 @@ pub enum SecretError {
 ///
 /// Deliberately not derived `Debug`: a derived implementation on a cipher would
 /// print key material if the type is ever logged.
+#[derive(Clone)]
 pub struct SecretBox {
     cipher: ChaCha20Poly1305,
+    key: [u8; 32],
 }
 
 impl std::fmt::Debug for SecretBox {
@@ -357,21 +359,40 @@ impl SecretBox {
             }
             Err(e) => return Err(e),
         };
+        Self::from_existing_bytes(&bytes)
+    }
+
+    /// Load an existing key, leaving a missing file absent.
+    ///
+    /// A missing file is `None` (no passphrase has been stored yet); a present
+    /// file with the wrong length or unreadable is an error, never a new secret.
+    ///
+    /// # Errors
+    /// Fails when an existing file cannot be read or is not exactly 32 bytes.
+    pub fn open_if_exists(path: &std::path::Path) -> Result<Option<Self>, std::io::Error> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::from_existing_bytes(&bytes).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn from_existing_bytes(bytes: &[u8]) -> Result<Self, std::io::Error> {
         if bytes.len() != 32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "encryption key file must contain exactly 32 bytes",
             ));
         }
-        let key = Key::try_from(bytes.as_slice()).map_err(|_| {
+        let key: [u8; 32] = bytes.try_into().map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "encryption key file must contain exactly 32 bytes",
             )
         })?;
-        Ok(Self {
-            cipher: ChaCha20Poly1305::new(&key),
-        })
+        let cipher_key = Key::from(key);
+        let cipher = ChaCha20Poly1305::new(&cipher_key);
+        Ok(Self { cipher, key })
     }
 
     /// Build from raw key material, for tests.
@@ -379,9 +400,16 @@ impl SecretBox {
     /// # Errors
     /// Fails when the key is not 32 bytes.
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let cipher_key = Key::from(*bytes);
         Self {
-            cipher: ChaCha20Poly1305::new(&Key::from(*bytes)),
+            cipher: ChaCha20Poly1305::new(&cipher_key),
+            key: *bytes,
         }
+    }
+
+    /// Whether two boxes hold the exact same key material.
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        bool::from(self.key.ct_eq(&other.key))
     }
 
     /// Encrypt a passphrase. Output is `nonce || ciphertext`.
@@ -441,8 +469,34 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// reach a log line (SRV-024).
 #[must_use]
 pub fn redact(secret: &str) -> String {
-    let visible: String = secret.chars().take(7).collect();
-    format!("{visible}…")
+    const PREFIXES: [&str; 4] = ["sts_", "live_", "play_", "ak_"];
+    let prefix = PREFIXES
+        .iter()
+        .find(|prefix| secret.starts_with(**prefix))
+        .copied()
+        .unwrap_or("");
+    let rest = &secret[prefix.len()..];
+    // Never show the whole credential, even when a supplied or imported key is
+    // shorter than the four-character hint.
+    let keep = rest.chars().count().saturating_sub(1).min(4);
+    let visible: String = rest.chars().take(keep).collect();
+    format!("{prefix}{visible}…")
+}
+
+/// Validate a per-stream passphrase before any encryption key is created.
+///
+/// The listen hook sets it on the publisher's connection, so it must be one
+/// libsrt accepts (10..79 bytes): a stream with another length could never
+/// connect.
+///
+/// # Errors
+/// Returns the reason as a user-facing message.
+pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
+    if (10..=79).contains(&passphrase.len()) {
+        Ok(())
+    } else {
+        Err("passphrase must be 10..79 bytes (libsrt's limit)".into())
+    }
 }
 
 /// Strip the query string from a URL or path, keeping the path.
@@ -630,6 +684,18 @@ mod tests {
         let path = dir.path().join("short.key");
         std::fs::write(&path, b"too short").unwrap();
         assert!(SecretBox::from_key_file(&path).is_err());
+        assert!(SecretBox::open_if_exists(&path).is_err());
+    }
+
+    #[test]
+    fn opening_a_missing_key_file_does_not_create_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.key");
+        assert!(SecretBox::open_if_exists(&path).unwrap().is_none());
+        assert!(
+            !path.exists(),
+            "reading an absent key must not mint a new one"
+        );
     }
 
     #[test]
@@ -734,5 +800,10 @@ mod tests {
         let masked = redact("sts_ABCDEFGHIJKLMNOP");
         assert!(masked.starts_with("sts_ABC"));
         assert!(!masked.contains("IJKLMNOP"));
+        let masked = redact("watch");
+        assert!(
+            !masked.contains("watch"),
+            "a short unprefixed credential must not be logged whole: {masked}"
+        );
     }
 }

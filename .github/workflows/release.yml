@@ -56,14 +56,24 @@ jobs:
       - name: Create and push tag if missing
         env:
           TAG: ${{ github.event.inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
             echo "Tag ${TAG} already exists, nothing to do."
             exit 0
           fi
 
-          # Refuse to create a tag the release would reject anyway.
+          # Refuse to create a tag the release would reject anyway: verify the
+          # version/changelog and that the selected branch tip is on the default
+          # branch before pushing anything, so a refused dispatch creates no
+          # orphan tag.
           python3 scripts/release-check.py --tag "${TAG}"
+          HEAD_SHA=$(git rev-parse HEAD)
+          git fetch --no-tags origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          if ! git merge-base --is-ancestor "${HEAD_SHA}" "origin/${DEFAULT_BRANCH}"; then
+            echo "::error::Cannot tag ${TAG}: selected branch tip ${HEAD_SHA} is not on ${DEFAULT_BRANCH}."
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

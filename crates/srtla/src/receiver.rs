@@ -591,6 +591,9 @@ struct Group {
     receiver_id: ReceiverId,
     state: GroupState,
     links: HashMap<SocketAddr, Link>,
+    /// Links in registration order; `primary()` and `peer_ip` mean the first
+    /// registered link, which a randomized HashMap iteration would not keep.
+    link_order: Vec<SocketAddr>,
     /// SRT sequence numbers any link of this group already delivered, for
     /// unique bitrate attribution.
     unique_window: SequenceWindow,
@@ -1097,6 +1100,7 @@ impl Receiver {
         for (key, address) in expired_links {
             if let Some(group) = self.groups.get_mut(&key) {
                 group.links.remove(&address);
+                group.link_order.retain(|a| *a != address);
                 // With one link left, throttling could not move traffic
                 // anywhere: undo it now, not at the next quality pass.
                 if group.links.len() == 1
@@ -1244,7 +1248,7 @@ impl Receiver {
         self.groups
             .get(&group)
             .into_iter()
-            .flat_map(|group| group.links.keys().copied())
+            .flat_map(|group| group.link_order.iter().copied())
     }
 
     fn on_srt(
@@ -1350,6 +1354,7 @@ impl Receiver {
         }
         group.links.insert(from, Link::new(now));
         self.topology += 1;
+        group.link_order.push(from);
         group.state = GroupState::Established;
         self.pending_sources.remove(&from);
         self.registered.insert(from, key);
@@ -1480,6 +1485,7 @@ impl Receiver {
                 receiver_id,
                 state: GroupState::Pending { deadline, from },
                 links: HashMap::new(),
+                link_order: Vec::new(),
                 unique_window: SequenceWindow::new(),
                 share_start: now,
             },
@@ -1555,6 +1561,7 @@ impl Receiver {
             return;
         }
         group.links.insert(from, Link::new(now));
+        group.link_order.push(from);
         self.counters.links_added += 1;
         self.topology += 1;
         let pending_from = match group.state {
@@ -1830,6 +1837,24 @@ mod tests {
         let stats = receiver.link_stats(group, late);
         assert_eq!(stats[0].state, LinkState::Stale);
         assert_eq!(stats[0].rtt_ms, None);
+    }
+
+    #[test]
+    fn link_addresses_keep_registration_order() {
+        for _ in 0..8 {
+            let (mut receiver, now) = harness();
+            let links: Vec<_> = (1..=6).map(addr).collect();
+            let id = register_link(&mut receiver, links[0], now);
+            for link in &links {
+                let _ = join_link(&mut receiver, *link, &id, now);
+            }
+            let group = only_group(&receiver);
+            let order: Vec<_> = receiver.link_addresses(group).collect();
+            assert_eq!(
+                order, links,
+                "the first registered link must stay the group's primary uplink"
+            );
+        }
     }
 
     fn data_packet_of_len(sequence: u32, len: usize) -> Vec<u8> {

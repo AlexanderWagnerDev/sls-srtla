@@ -79,7 +79,7 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.1
 done
-ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/server.log" | head -1)
+ADMIN=$(grep -o 'ak_[A-Z2-7]*' "$WORK/server.log" | head -1 || true)
 [[ -n "$ADMIN" ]] || { echo "no admin key in the log"; cat "$WORK/server.log"; exit 1; }
 
 echo "== create a stream"
