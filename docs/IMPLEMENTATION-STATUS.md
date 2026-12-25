@@ -142,7 +142,15 @@ projects.
   1080p camera (the other apps keep the default). IRL4YOU Cam verified by
   running: commit fe9b470, app 1.1.53, API 34 emulator, all 8 cells green
   (both transports, all four profiles; 2 SRTLA links in the live cells, `over-limit`
-  evicted at 100 kbit/s). IRLwhatever v2 alpha.31 changed its initial
+  evicted at 100 kbit/s). Run 51775681171 reported "Connection closed" on
+  the IRL4YOU Cam plain-SRT high-latency cell before any publisher reached
+  the server. For live profiles the driver now gives an explicit startup
+  connection failure time to reconnect, then attempts one restart if the
+  error persists or the app is back at Ready. If still connecting with the
+  error, the driver stops the stream and waits for Ready before starting again.
+  The over-limit profile never retries an expected disconnect. Script
+  self-tests cover these branches; the emulator result for the change
+  remains to be verified. IRLwhatever v2 alpha.31 changed its initial
   setup screen: the previous driver tapped the explanatory "ADD ONE" text
   instead of the relay card and never configured a publisher (all eight
   IRLwhatever cells failed in run 50710725618). Its v2 driver now uses the
