@@ -20,7 +20,8 @@ check() {
 }
 
 has_route() {
-  python3 - "$1" <<'PY'
+  local route=$1
+  python3 - "$route" <<'PY'
 import re, sys
 text = open("crates/server/src/api.rs", encoding="utf-8").read()
 route = sys.argv[1]
@@ -40,7 +41,9 @@ done
 echo
 echo "== documented config keys exist in their schema struct"
 has_struct_key() {
-  python3 - "$1" "$2" <<'PY'
+  local struct=$1
+  local key=$2
+  python3 - "$struct" "$key" <<'PY'
 import re, sys
 text = open("crates/server/src/config.rs", encoding="utf-8").read()
 struct, key = sys.argv[1], sys.argv[2]
