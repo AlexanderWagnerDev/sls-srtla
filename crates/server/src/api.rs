@@ -3628,14 +3628,9 @@ mod tests {
             !key_path.exists(),
             "a stream without a passphrase must not create streams.key"
         );
-        let (status, body) = send_json(
-            &app,
-            &admin,
-            "POST",
-            "/api/v1/streams",
-            r#"{"passphrase":"correct horse battery"}"#,
-        )
-        .await;
+        let passphrase = "test-passphrase-".repeat(2);
+        let request = format!(r#"{{"passphrase":"{passphrase}"}}"#);
+        let (status, body) = send_json(&app, &admin, "POST", "/api/v1/streams", &request).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert!(
             key_path.exists(),
