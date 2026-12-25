@@ -63,7 +63,7 @@ def version_key(name):
         return natural_key(name[match.start():])
     # A single-number version (`IRL-Pro_9`): skip leading non-digits so 9
     # sorts numerically against 10 rather than comparing name text.
-    first_digit = name.find(next((c for c in name if c.isdigit()), ""))
+    first_digit = next((i for i, char in enumerate(name) if char.isdigit()), -1)
     return natural_key(name[first_digit:] if first_digit >= 0 else name)
 
 
