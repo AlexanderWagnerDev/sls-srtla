@@ -85,16 +85,16 @@ EOF
   "$SERVER" --config "$WORK/c.toml" > "$WORK/srv.log" 2>&1 &
   local server_pid=$!
   CHILDREN+=("$server_pid")
-  local READY=0
+  local ready=0
   for _ in $(seq 1 100); do
     if curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1; then
-      READY=1
+      ready=1
       break
     fi
     if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
     sleep 0.1
   done
-  if [[ "$READY" -ne 1 ]] || ! curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1; then
+  if [[ "$ready" -ne 1 ]] || ! curl -fsS "http://127.0.0.1:$API/healthz" >/dev/null 2>&1; then
     echo "FAIL: the server did not start"
     cat "$WORK/srv.log" 2>/dev/null
     stop_children
@@ -132,16 +132,16 @@ EOF
     RUST_LOG=info "$SENDER" --listen-addr 127.0.0.1 "$SRT_PORT" 127.0.0.1 "$PROXY_PORT" "$WORK/ips.txt" > "$WORK/sender.log" 2>&1 &
     local sender_pid=$!
     CHILDREN+=("$sender_pid")
-    local REGISTERED=0
+    local registered=0
     for _ in $(seq 1 150); do
       if grep -q 'connection established' "$WORK/sender.log" 2>/dev/null; then
-        REGISTERED=1
+        registered=1
         break
       fi
       if ! kill -0 "$sender_pid" 2>/dev/null; then break; fi
       sleep 0.1
     done
-    if [[ "$REGISTERED" -ne 1 ]]; then
+    if [[ "$registered" -ne 1 ]]; then
       echo "FAIL: the sender never registered with the receiver"
       tail -8 "$WORK/sender.log" 2>/dev/null
       tail -8 "$WORK/srv.log" 2>/dev/null
@@ -156,32 +156,32 @@ EOF
   CHILDREN+=($!)
   # Start the player only once the publisher is live: a player that joins before
   # the first keyframe writes nothing, which would look like a broken chain.
-  local LIVE=0
+  local live=0
   for _ in $(seq 1 100); do
     if curl -fsS "http://127.0.0.1:$API/api/v1/stats/$KEY" -H "authorization: Bearer $ADMIN" 2>/dev/null \
         | grep -q '"state":"live"'; then
-      LIVE=1
+      live=1
       break
     fi
     sleep 0.1
   done
-  if [[ "$LIVE" -ne 1 ]]; then
+  if [[ "$live" -ne 1 ]]; then
     echo "FAIL: the publisher never became live at ${loss}% loss"
     tail -6 "$WORK/ff.log" 2>/dev/null
     tail -6 "$WORK/srv.log" 2>/dev/null
     stop_children
     return 1
   fi
-  local PLAYER_RC=0
+  local player_rc=0
   ffmpeg -hide_banner -loglevel error -i "srt://127.0.0.1:$EGR?streamid=play_loss&mode=caller&latency=500" \
-    -t 12 -c copy -f mpegts "$WORK/received.ts" > "$WORK/player.log" 2>&1 || PLAYER_RC=$?
+    -t 12 -c copy -f mpegts "$WORK/received.ts" > "$WORK/player.log" 2>&1 || player_rc=$?
   local SIZE
   SIZE=$(stat -c %s "$WORK/received.ts" 2>/dev/null || echo 0)
   echo "$TRANSPORT, loss ${loss}%: player received ${SIZE} bytes"
   # 10#: [[ ]] compares arithmetically, where a leading 0 is octal; the sign
   # is stripped first, since 10#+2000 is an arithmetic error.
-  if [[ "$PLAYER_RC" -ne 0 ]] || [[ "$SIZE" -lt $((10#${MIN_BYTES#+})) ]]; then
-    echo "FAIL: ${loss}% loss left ${SIZE} bytes at the player (minimum $MIN_BYTES, player exit $PLAYER_RC)"
+  if [[ "$player_rc" -ne 0 ]] || [[ "$SIZE" -lt $((10#${MIN_BYTES#+})) ]]; then
+    echo "FAIL: ${loss}% loss left ${SIZE} bytes at the player (minimum $MIN_BYTES, player exit $player_rc)"
     echo "--- sender ---"; tail -6 "$WORK/sender.log" 2>/dev/null
     echo "--- encoder ---"; tail -4 "$WORK/ff.log" 2>/dev/null
     echo "--- player ---"; tail -4 "$WORK/player.log" 2>/dev/null
