@@ -579,6 +579,8 @@ def allow_permissions(nodes, label):
 
 
 IRL4YOU_NO_CAMERA = r"(?i)no suitable camera"
+IRL4YOU_CONNECTION_CLOSED = r"(?i)connection closed"
+IRL4YOU_READY = r"(?i)^ready\b"
 
 
 class Irl4youStartError(Exception):
@@ -622,6 +624,39 @@ def irl4you_start():
     raise Irl4youStartError("irl4you: the app found no camera that records 1080p")
 
 
+def irl4you_recover_closed_connection(nodes, expected):
+    """Retry a closed startup connection once, without restarting a live stream.
+
+    Give the app's own reconnect a chance first. Only the live profiles may
+    restart; a disconnect in over-limit is the intended server behaviour.
+    """
+    if expected != "live" or find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is None:
+        return nodes
+
+    print("irl4you: startup connection closed; waiting for automatic reconnect", flush=True)
+    time.sleep(10)
+    nodes = dump("irl4you: after reconnect grace")
+    if find_text(nodes, IRL4YOU_READY) is None:
+        if find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is None:
+            return nodes  # the app is reconnecting or streaming
+        stop = find_text(nodes, IRL4YOU_START)
+        if stop is None:
+            raise Irl4youStartError("irl4you: no Start / Stop button after connection closed")
+        print("irl4you: connection still closed; stopping the failed stream", flush=True)
+        tap(stop)
+        ready, nodes = wait_for(IRL4YOU_READY, "irl4you: waiting for Ready after Stop", timeout=12)
+        if ready is None:
+            raise Irl4youStartError("irl4you: did not return to Ready after Stop")
+
+    start = find_text(nodes, IRL4YOU_START)
+    if start is None:
+        raise Irl4youStartError("irl4you: no Start / Stop button after returning to Ready")
+    print("irl4you: starting the stream again once", flush=True)
+    tap(start)
+    time.sleep(4)
+    return allow_permissions(dump("irl4you: after restarting the stream"), "irl4you")
+
+
 def irl4you():
     """IRL4YOU Cam: import the connection from its share link, then Start.
 
@@ -663,6 +698,9 @@ def irl4you():
 
     try:
         nodes = irl4you_start()
+        nodes = irl4you_recover_closed_connection(
+            nodes, os.environ.get("PROFILE_EXPECT", "live")
+        )
     except Irl4youStartError as e:
         raise SystemExit(str(e)) from None
     if not in_app(nodes):
@@ -670,7 +708,10 @@ def irl4you():
             f"irl4you: the app is gone after Start "
             f"(foreground: {foreground_package(nodes) or 'unknown'})"
         )
-    print("irl4you: stream started, the server decides whether it arrived", flush=True)
+    if find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is not None:
+        print("irl4you: connection still closed; the server decides the test outcome", flush=True)
+    else:
+        print("irl4you: Start requested, the server decides whether media arrived", flush=True)
 
 
 # IRLwhatever v2 (alpha.31) replaced its relay setup wizard. The official
@@ -949,6 +990,69 @@ def test_irl4you_start_fails_when_the_front_camera_does_not_fit_either():
     )
 
 
+IRL4YOU_CLOSED_SCREEN = MAIN_SCREEN + [
+    {"text": "Connecting to server… (5 s) Connection closed", "clickable": False}
+]
+IRL4YOU_READY_SCREEN = MAIN_SCREEN + [{"text": "Ready\u00a0\u00a0▴", "clickable": False}]
+IRL4YOU_LIVE_SCREEN = MAIN_SCREEN + [{"text": "0.5 Mbit/s · Target 3.4", "clickable": False}]
+
+
+def _recover_irl4you(screens, expected="live"):
+    return _with_fake_ui(
+        screens, lambda ui: irl4you_recover_closed_connection(dump("initial"), expected)
+    )
+
+
+def test_irl4you_does_not_restart_a_healthy_stream():
+    _, ui = _recover_irl4you([IRL4YOU_LIVE_SCREEN])
+    assert not ui.taps and ui.now == 0, ui.taps
+
+
+def test_irl4you_allows_automatic_reconnect_before_restarting():
+    _, ui = _recover_irl4you([IRL4YOU_CLOSED_SCREEN, IRL4YOU_LIVE_SCREEN])
+    assert not ui.taps and ui.now == 10, ui.taps
+
+
+def test_irl4you_restarts_a_persistently_closed_connection_once():
+    nodes, ui = _recover_irl4you([
+        IRL4YOU_CLOSED_SCREEN, IRL4YOU_CLOSED_SCREEN, IRL4YOU_READY_SCREEN,
+        IRL4YOU_LIVE_SCREEN,
+    ])
+    assert ui.taps == [START_DESC, START_DESC], ui.taps
+    assert find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is None, nodes
+
+
+def test_irl4you_starts_once_if_app_already_returned_to_ready():
+    _, ui = _recover_irl4you([
+        IRL4YOU_CLOSED_SCREEN, IRL4YOU_READY_SCREEN, IRL4YOU_LIVE_SCREEN,
+    ])
+    assert ui.taps == [START_DESC], ui.taps
+
+
+def test_irl4you_does_not_restart_after_expected_eviction():
+    nodes, ui = _recover_irl4you([IRL4YOU_CLOSED_SCREEN], "rejected")
+    assert not ui.taps and ui.now == 0, ui.taps
+    assert find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is not None, nodes
+
+
+def test_irl4you_never_taps_start_again_without_ready():
+    try:
+        _recover_irl4you([IRL4YOU_CLOSED_SCREEN])
+    except Irl4youStartError as e:
+        assert "did not return to Ready" in str(e), e
+    else:
+        raise AssertionError("irl4you restarted without observing Ready")
+
+
+def test_irl4you_does_not_repeat_the_bounded_restart():
+    nodes, ui = _recover_irl4you([
+        IRL4YOU_CLOSED_SCREEN, IRL4YOU_CLOSED_SCREEN, IRL4YOU_READY_SCREEN,
+        IRL4YOU_CLOSED_SCREEN,
+    ])
+    assert ui.taps == [START_DESC, START_DESC], ui.taps
+    assert find_text(nodes, IRL4YOU_CONNECTION_CLOSED) is not None, nodes
+
+
 def test_read_ui_dumps_again_after_an_empty_dump():
     xml = '<hierarchy><node bounds="[0,0][2,2]" text="Start" /></hierarchy>'
     answers = ["", "<hierarchy", xml]
@@ -1192,6 +1296,13 @@ def self_test():
     test_irl4you_start_switches_to_the_front_camera_when_asked()
     test_irl4you_start_fails_without_a_front_camera()
     test_irl4you_start_fails_when_the_front_camera_does_not_fit_either()
+    test_irl4you_does_not_restart_a_healthy_stream()
+    test_irl4you_allows_automatic_reconnect_before_restarting()
+    test_irl4you_restarts_a_persistently_closed_connection_once()
+    test_irl4you_starts_once_if_app_already_returned_to_ready()
+    test_irl4you_does_not_restart_after_expected_eviction()
+    test_irl4you_never_taps_start_again_without_ready()
+    test_irl4you_does_not_repeat_the_bounded_restart()
     for transport in ("srtla", "srt"):
         link = irl4you_link(transport, "10.0.2.2", "5000", "live_test", "200")
         assert re.fullmatch(r"irl4youcam://c/[A-Za-z0-9_-]+", link), link
