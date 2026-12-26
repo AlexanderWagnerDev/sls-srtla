@@ -40,11 +40,12 @@ env:
 jobs:
   ensure-tag:
     name: ensure release tag exists
-    # Only manual runs need this: a `push: tags:` run only fires once the tag
-    # exists. The `tag` input is just a string, so create and push the tag here
-    # before any other job checks it out. A tag pushed with GITHUB_TOKEN does
-    # not start this workflow a second time.
-    if: github.event_name == 'workflow_dispatch'
+    # Runs on both paths even when there is nothing to do: a skipped job would
+    # keep the jobs that need `check` from running on a `push: tags:` run.
+    # A `push: tags:` run only fires once the tag exists. On a manual run the
+    # `tag` input is just a string, so create and push the tag here before any
+    # other job checks it out. A tag pushed with GITHUB_TOKEN does not start
+    # this workflow a second time.
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,6 +55,7 @@ jobs:
           fetch-depth: 0
 
       - name: Create and push tag if missing
+        if: github.event_name == 'workflow_dispatch'
         env:
           TAG: ${{ github.event.inputs.tag }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -83,9 +85,8 @@ jobs:
   check:
     name: check tag, version and changelog
     needs: ensure-tag
-    # On `push: tags:` ensure-tag is skipped; on workflow_dispatch it must
-    # succeed so nothing checks out a tag that was never created.
-    if: always() && (needs.ensure-tag.result == 'success' || needs.ensure-tag.result == 'skipped')
+    # On `push: tags:` ensure-tag is a no-op; on workflow_dispatch it must have
+    # succeeded so nothing checks out a tag that was never created.
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check.outputs.tag }}
