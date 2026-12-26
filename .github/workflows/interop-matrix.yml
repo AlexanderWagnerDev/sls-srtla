@@ -410,7 +410,7 @@ jobs:
         with:
           repository: eerimoq/moblin
           # renovate: datasource=git-refs depName=moblin packageName=https://github.com/eerimoq/moblin branch=main
-          ref: 7f5d78d3249e040f851871a133930845f5048b40
+          ref: d4de9abcd740ae455d5124f87ca017b7013d6fb1
           path: moblin
       - name: Select Xcode 26.3
         if: matrix.client == 'moblin'
