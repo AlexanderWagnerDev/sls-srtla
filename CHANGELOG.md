@@ -11,6 +11,13 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `release`: pushing a `v*` tag skipped every job after the tag and version
+  check, so the run reported success without building or publishing a release.
+  The tag-ensure job now runs on tag pushes too, and a tag still has to match
+  `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` and lie on the default branch.
+
 ## [0.1.4] - 2026-12-25
 
 ### Changed
