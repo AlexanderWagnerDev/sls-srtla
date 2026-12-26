@@ -471,7 +471,7 @@ jobs:
           # renovate: datasource=npm depName=appium
           APPIUM_VERSION: 4.1.0
           # renovate: datasource=npm depName=appium-xcuitest-driver
-          XCUITEST_DRIVER_VERSION: 13.12.0
+          XCUITEST_DRIVER_VERSION: 13.13.0
         run: |
           npm install -g --ignore-scripts "appium@$APPIUM_VERSION"
           appium driver install "xcuitest@$XCUITEST_DRIVER_VERSION"
