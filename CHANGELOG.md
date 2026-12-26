@@ -11,6 +11,8 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-25
+
 ### Changed
 
 - `stats`: `/stats` and `/api/v1/stats` answer without waiting for the database or for a
@@ -32,6 +34,51 @@ workflow publishes exactly that section as the release notes.
 
 ### Fixed
 
+- `player`: a player's `latency=` request was parsed, clamped and reported in
+  `/api/v1/sessions` but never applied to its socket; libsrt only accepts
+  `SRTO_LATENCY` before the handshake completes. The stream-id lookup now strips
+  the query and the listen hook sets the latency on the player's socket.
+- `worker`: libsrt reports `SRT_ETIMEOUT` from `srt_epoll_wait` as `-1`, so the
+  media worker skipped `check_kicks()` and `tick()` on every idle timeout and a
+  kicked publisher stayed registered without traffic. A timeout is an empty
+  event set now, and sending a command wakes the worker's poll.
+- `registry`: two handshakes for a free stream could both pass the takeover
+  policy before either registered, letting the second bypass `takeover = 0` and
+  `1`; the policy is re-checked under the registry lock and a stale worker
+  hand-off cannot replace the registered publisher. A stream's idle timeout is
+  measured from when its publisher left, not from the end of the exit delay.
+- `egress`: new players were accepted while a stream was draining, although
+  there was nothing to send; only a live stream admits players now.
+- `srtla`: an upstream socket's group binding is published when it opens and
+  removed before it closes; a failed upstream socket is logged and skipped
+  instead of stopping the SRTLA thread; a plain-SRT publisher no longer shows
+  stale SRTLA links in stats. The first registered link, not a random hash-map
+  entry, is the group's primary for `peer_ip`, bans and takeover.
+- `server`: `SIGHUP` now reports every consumed setting (latency fields,
+  `api.max_body_bytes`, limits, receiver and database options) and applies the
+  registry timers as documented.
+- `api`: player keys containing `/` work on
+  `PUT /api/v1/streams/{id}/players/{player}`; rotating a key to itself answers
+  200; missing PATCH/DELETE resources answer 404; `streams.key` is created only
+  when a passphrase is first stored, and a stored passphrase applies without a
+  restart; API and metrics reflect `srtla.enabled`; API and stats rate limits
+  have separate buckets; key listings show current `last_used`; a per-stream
+  passphrase outside libsrt's 10 to 79 bytes is refused with 400; a changed or
+  missing `streams.key` while the server runs fails the write instead of
+  sealing with a new key.
+- `auth`: a stream's publisher, player and stats keys must differ from each
+  other as well as from other streams' keys, on every write path; an active
+  brute-force ban can no longer be pruned; a webhook URL needs a valid HTTP(S)
+  host; redaction never shows a whole short key; access logs record the API key
+  id and the client address used for rate limiting.
+- `config`: equal explicit `ingest.listen` and `egress.listen` addresses (or an
+  SRTLA listener on the ingest address) fail validation; port 0 is exempt.
+  `--sls-config` reports the actual `http_port` bind.
+- `scripts` and CI: the audit run-2 hardening fixes interop cleanup and port
+  reservation, pins the Moblin download to the selected tag, makes Android
+  staging pick the real version, extends the conformance, docs and YAML checks,
+  checks the release branch before pushing a tag, and adds advisories, REUSE,
+  conformance and the script self-tests to `verify-all.sh`.
 - `api`: when more than 128 clients connected at once, the kernel dropped
   handshakes and those clients waited a second or more. The accept queue is now as
   long as the system allows (`net.core.somaxconn`), up to 4096.
@@ -423,7 +470,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.0...v0.1.1
