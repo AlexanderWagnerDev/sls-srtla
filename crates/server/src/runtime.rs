@@ -386,6 +386,14 @@ impl Server {
         if next.server.worker_threads != before.server.worker_threads {
             needs_restart.push("server.worker_threads");
         }
+        if next.compatibility.legacy_publisher_aliases
+            != before.compatibility.legacy_publisher_aliases
+        {
+            needs_restart.push("compatibility.legacy_publisher_aliases");
+        }
+        if next.compatibility.legacy_stats_mode != before.compatibility.legacy_stats_mode {
+            needs_restart.push("compatibility.legacy_stats_mode");
+        }
         if next.server.control_threads != before.server.control_threads
             || next.server.shutdown_grace != before.server.shutdown_grace
             || next.server.webhook_queue != before.server.webhook_queue
@@ -714,7 +722,8 @@ fn spawn_accept_egress(
         .map_err(|e| StartError::Io(e.to_string()))
 }
 
-/// Reload the auth snapshot when another connection wrote the database.
+/// Reload the auth snapshot when another connection wrote the database, or when
+/// an earlier reload failed after a committed write.
 ///
 /// `PRAGMA data_version` changes only for writes made by another connection (a
 /// panel sharing the SQLite file), never for this process's own, so this cannot
@@ -722,16 +731,21 @@ fn spawn_accept_egress(
 fn sync_external_changes(store: &Store, auth: &Auth) {
     match store.data_version() {
         Ok(version) => {
-            if version != auth.snapshot().data_version || store.webhooks_stale() {
+            if version != auth.snapshot().data_version
+                || store.webhooks_stale()
+                || store.auth_stale()
+            {
                 let reloaded = store.reload();
                 // Also after an error: the keys may have been read.
                 auth.reload(store.snapshot());
                 match reloaded {
                     Ok(()) => {
-                        tracing::info!("database changed by another process; auth reloaded");
+                        tracing::info!(
+                            "database changed or an earlier reload failed; auth reloaded"
+                        );
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "cannot reload after an external database change");
+                        tracing::warn!(error = %e, "cannot reload the auth snapshot; retrying");
                     }
                 }
             }
@@ -790,6 +804,8 @@ mod tests {
             next.egress.min_latency_ms += 1;
             next.api.max_body_bytes += 1;
             next.limits.max_bitrate_kbps += 1;
+            next.compatibility.legacy_publisher_aliases = true;
+            next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::LegacySls15;
             let needs_restart = server.apply_reload(&next);
             assert!(
                 needs_restart.iter().any(|name| name.contains("latency")),
@@ -802,6 +818,14 @@ mod tests {
             assert!(
                 needs_restart.iter().any(|name| name.contains("limits")),
                 "a limit change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.contains(&"compatibility.legacy_publisher_aliases"),
+                "an alias compatibility change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.contains(&"compatibility.legacy_stats_mode"),
+                "a legacy stats mode change must be reported: {needs_restart:?}"
             );
             server.shutdown();
         }

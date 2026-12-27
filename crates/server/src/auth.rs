@@ -21,6 +21,8 @@ pub enum PublisherAuth {
     Accepted {
         stream_id: i64,
         publisher_key: String,
+        /// Set only when authentication used a legacy publisher alias.
+        publisher_alias_id: Option<i64>,
         /// The stream's takeover policy, the `streams.takeover` column:
         /// 0 = never, 1 = same address, 2 = always.
         takeover: i32,
@@ -215,8 +217,18 @@ impl Auth {
     }
 
     /// Replace the snapshot. Called after every write and on external changes.
+    ///
+    /// Callers take the snapshot from the store and publish it here in two
+    /// steps, so two of them can arrive in the wrong order. An older snapshot is
+    /// ignored: it could bring back a key or alias revoked in the meantime.
     pub fn reload(&self, snapshot: Arc<AuthSnapshot>) {
-        self.snapshot.store(snapshot);
+        self.snapshot.rcu(|current| {
+            if current.generation > snapshot.generation {
+                Arc::clone(current)
+            } else {
+                Arc::clone(&snapshot)
+            }
+        });
     }
 
     /// Current snapshot.
@@ -236,9 +248,17 @@ impl Auth {
             return PublisherAuth::Banned;
         }
         let snapshot = self.snapshot.load();
-        let Some(stream) = snapshot.stream_by_publisher(key) else {
-            self.srt.fail(ip, now);
-            return PublisherAuth::UnknownKey;
+        // The canonical key always wins. Only a miss may consult the optional,
+        // exact alias index; disabled snapshots return before hashing the alias.
+        let (stream, publisher_alias_id) = match snapshot.stream_by_publisher(key) {
+            Some(stream) => (stream, None),
+            None => match snapshot.stream_by_legacy_publisher_alias(key) {
+                Some((alias_id, stream)) => (stream, Some(alias_id)),
+                None => {
+                    self.srt.fail(ip, now);
+                    return PublisherAuth::UnknownKey;
+                }
+            },
         };
         if !stream.active {
             return PublisherAuth::Inactive;
@@ -263,6 +283,7 @@ impl Auth {
         PublisherAuth::Accepted {
             stream_id: stream.id,
             publisher_key: stream.publisher_key.clone(),
+            publisher_alias_id,
             takeover: stream.takeover,
             passphrase,
         }
@@ -484,6 +505,91 @@ mod tests {
             a.publisher("nope", ip(), Instant::now()),
             PublisherAuth::UnknownKey
         );
+    }
+
+    fn auth_with_alias(enabled: bool) -> Auth {
+        let snapshot = AuthSnapshot::default()
+            .with_hasher(hasher())
+            .with_streams(vec![stream(1, "live_test_a", &["play_a"])])
+            .with_legacy_publisher_aliases(enabled, vec![(1, 23, hasher().hash("live/stream1"))]);
+        Auth::new(
+            Arc::new(snapshot),
+            None,
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        )
+    }
+
+    #[test]
+    fn a_stored_legacy_alias_does_not_authenticate_while_compatibility_is_disabled() {
+        let a = auth_with_alias(false);
+        assert_eq!(
+            a.publisher("live/stream1", ip(), Instant::now()),
+            PublisherAuth::UnknownKey
+        );
+        assert!(matches!(
+            a.publisher("live_test_a", ip(), Instant::now()),
+            PublisherAuth::Accepted {
+                publisher_alias_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_enabled_legacy_alias_resolves_to_the_canonical_stream_exactly() {
+        let a = auth_with_alias(true);
+        match a.publisher("live/stream1", ip(), Instant::now()) {
+            PublisherAuth::Accepted {
+                stream_id,
+                publisher_key,
+                publisher_alias_id,
+                ..
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(publisher_key, "live_test_a");
+                assert_eq!(publisher_alias_id, Some(23));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            a.publisher("Live/stream1", ip(), Instant::now()),
+            PublisherAuth::UnknownKey
+        );
+        assert_eq!(
+            a.publisher("live//stream1", ip(), Instant::now()),
+            PublisherAuth::UnknownKey
+        );
+    }
+
+    #[test]
+    fn a_regular_publisher_key_wins_before_the_legacy_alias_index() {
+        let snapshot = AuthSnapshot::default()
+            .with_hasher(hasher())
+            .with_streams(vec![
+                stream(1, "live_test_a", &[]),
+                stream(2, "live/stream1", &[]),
+            ])
+            .with_legacy_publisher_aliases(true, vec![(1, 23, hasher().hash("live/stream1"))]);
+        let a = Auth::new(
+            Arc::new(snapshot),
+            None,
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+            BruteForce::new(3, Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        match a.publisher("live/stream1", ip(), Instant::now()) {
+            PublisherAuth::Accepted {
+                stream_id,
+                publisher_alias_id,
+                ..
+            } => {
+                assert_eq!(stream_id, 2);
+                assert_eq!(publisher_alias_id, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

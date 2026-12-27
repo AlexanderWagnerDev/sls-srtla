@@ -11,8 +11,104 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-27
+
+### Added
+
+- `compatibility`: opt-in `compatibility.legacy_publisher_aliases` (default
+  `false`) accepts stored path-based legacy SLS publisher IDs for existing
+  canonical streams over SRT, SRTLA and supported SRT access-control stream IDs.
+  Aliases are validated separately, stored as HMAC-SHA-256 digests plus masked
+  hints, indexed by digest in `AuthSnapshot`, and managed transactionally through
+  `GET`/`POST /api/v1/streams/{id}/publisher-aliases` and
+  `DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}` or optional
+  `publisher_aliases` on stream creation. `/api/v1/server` advertises
+  `capabilities.legacy_publisher_aliases.supported` and `.enabled`. Existing
+  keys, stats, players, takeover, passphrases, limits and NOALBS behavior stay
+  canonical. When enabled, SLS import additionally preserves supported legacy
+  publisher IDs as aliases and reports the count; unsupported IDs or conflicts
+  roll the import back. See `docs/API.md` and `docs/MIGRATION.md`.
+
+- `compatibility`: opt-in `compatibility.legacy_stats_mode` (restart-level,
+  default `"disabled"`, values `"legacy_sls_1_5"` and `"legacy_sls_1_0"`) serves the
+  legacy SLS stats paths without changing the modern authenticated
+  `/stats?key=…`, `&slsstats`, `&openirlstats`, `/stats/{publisher}?key=…`,
+  `/api/v1/stats` or `/api/v1/stats/{publisher}` routes. `"legacy_sls_1_5"` serves
+  `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals,
+  or deprecated `publishers.live` camelCase body with `?legacy=1` plus
+  `Deprecation`/`Warning` headers); as in SLS 1.5.2, a connected publisher's key
+  or old id (stored alias) works on that path too; `"legacy_sls_1_0"` serves
+  `GET /stats/{publisher_id}` keyed by the requested ID, resolving exact stored
+  legacy aliases in O(1) independent of alias authentication. Responses preserve
+  online/offline, invalid-ID HTTP codes, numeric types and units; legacy
+  byte-loss, byte-drop, receive-rate and bandwidth fields come from the cached
+  libsrt `SrtSample` (`byteRcvLossTotal`, `byteRcvDropTotal`, `mbpsRecvRate`,
+  `mbpsBandwidth`), and `throughput` uses `mbpsRecvRate * 1000` (SRTLA peers
+  override it on 1.5.2). `reset` is accepted but ignored so public legacy
+  requests cannot reset modern cumulative counters. `/api/v1/server` advertises
+  `capabilities.legacy_stats.{supported,enabled,mode}`. Legacy modes are opt-in
+  unauthenticated compatibility endpoints with documented firewall/rate-limit
+  requirements. See `docs/API.md`, `docs/STATISTICS.md`, `docs/CONFIGURATION.md`
+  and `docs/MIGRATION.md`.
+- `api`: `GET /api/v1/publisher-aliases` (requires `read`) lists aliases of all
+  active streams in one flat request (`stream_id`, `id`, `alias_hint`,
+  `created_at`), ordered by `stream_id` and alias id. Panels use it once instead
+  of one alias request per stream (N+1 fix); per-stream alias endpoints remain.
+- `panels`: all public and private panel branches feature-detect
+  `capabilities.legacy_stats` from `/api/v1/server` and show mode-dependent
+  legacy stats URLs (`legacy_sls_1_5`: player default plus `?legacy=1` URLs;
+  `legacy_sls_1_0`: publisher URL) alongside the recommended modern authenticated
+  URLs. Old or disabled backends hide legacy URLs; IDs that HTTP clients would
+  encode or normalize (such as `.`, `..` or empty segments) suppress the legacy
+  URL while keeping the modern URL. Alias validation and messages drop `~` and `:`.
+
+- `ci`: databases created by the original OpenIRL 1.5.2 server and by every
+  earlier release are migrated with real streams on each change
+  (`scripts/migration-check.py`).
+
+### Changed
+
+- `compatibility`: legacy publisher aliases now accept only ASCII letters,
+  digits and `-._` per non-empty non-dot path segment plus `/`; `~` and `:` are
+  rejected. The regular `validate_stream_key()` rules are unchanged.
+- `api`: legacy stats paths are percent-decoded once and answer with
+  `Access-Control-Allow-Origin: *`, both as in the original SLS servers; modern
+  routes send no CORS headers. Path validation rejects double encoding, backslashes,
+  control characters, whitespace and empty/dot segments; lookup uses the
+  precomputed O(1) `AuthSnapshot` indexes, so no SQLite query is added per
+  request or media packet. Tests cover real SRT/SRTLA publishers, concurrent
+  legacy polling, offline/invalid IDs and modern-selector precedence.
+
+### Security
+
+- `api`: access logs, log lines and metrics redact `/stats/{credential}`
+  paths to `/stats` in addition to stripping query strings, so legacy aliases,
+  player keys, publisher keys and stats keys in those paths never reach logs.
+  Legacy stats
+  bodies never disclose a canonical publisher key the caller did not send or
+  another stream's credential (the 1.0.1 body repeats the requested ID); legacy modes require explicit opt-in and no unauthenticated
+  stats route exists by default.
+- `auth`: a write that finishes late can no longer replace a newer auth snapshot,
+  which could bring a just revoked key or alias back, and a snapshot rebuild that
+  fails after a committed write is retried every second.
+
 ### Fixed
 
+- `database`: an SLS publisher path that is also a player id stopped the import
+  with aliases on by an error about a stats key that named no stream. The start
+  now lists every id it cannot keep as an alias, by its `stream_ids` row, and
+  `--check` reports the same list before the migration instead of passing. A
+  refused start leaves the file as it was; it used to rename the old
+  `access_logs` table and add empty ones.
+- `database`: the import log counts the SLS API keys it carried over; it always
+  said `api_keys=0`.
+- `docs`: `--check` only reads. The migration guide still described it as
+  performing the import.
+- `panels`: legacy SLS stats URLs are suppressed for IDs that HTTP clients
+  would normalize or require encoding for (such as `.`), while the modern
+  authenticated URL remains shown. A failed stream creation keeps the legacy
+  publisher alias field, and player management API error logs redact player
+  keys from the path and exception text.
 - `release`: pushing a `v*` tag skipped every job after the tag and version
   check, so the run reported success without building or publishing a release.
   The tag-ensure job now runs on tag pushes too, and a tag still has to match
@@ -477,7 +573,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...v0.1.2

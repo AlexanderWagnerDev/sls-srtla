@@ -1,7 +1,7 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version, as of 0.1.4 (alpha): the server works and is tested on real
+short version, as of 0.1.5 (alpha): the server works and is tested on real
 sockets and with real clients; NOALBS reads it through its existing SLS and
 OpenIRL adapters. A native NOALBS adapter and dedicated-hardware measurements
 remain open.
@@ -33,13 +33,15 @@ projects.
 | Media worker, fan-out, slow player | done | unit and end-to-end |
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
+| Legacy publisher aliases | added | opt-in `compatibility.legacy_publisher_aliases` (default off, restart to toggle), separate strict path validator, HMAC-hashed SQLite aliases with FK/unique/index and transactional CRUD/stream creation, constant-time digest index in `AuthSnapshot`, atomic SRT/SRTLA/access-control auth with canonical stream identity, capability in `/api/v1/server`, opt-in SLS import with rollback/report, panels updated across all target branches, `GET /api/v1/publisher-aliases` aggregate listing replacing panel N+1 calls; unit/API/store/migration/lib-SRT tests. Validator now accepts only ASCII letters, digits and `-._` per non-empty non-dot segment plus `/` (`~` and `:` rejected) in backend and panels |
+| Legacy stats compatibility | added | opt-in restart-level `compatibility.legacy_stats_mode` (`disabled`/`legacy_sls_1_5`/`legacy_sls_1_0`, default disabled); `legacy_sls_1_5` serves `GET /stats/{player_id}` SLS 1.5.2 default + SRTLA totals/peers or `?legacy=1` camelCase `publishers.live` with `Deprecation`/`Warning`, also by publisher key or stored alias while connected; `legacy_sls_1_0` serves `GET /stats/{publisher_id}` ten-field response keyed by requested ID resolving exact stored aliases in O(1) independent of alias auth; explicit modern selectors always auth; `reset` ignored; strict path safety after one percent-decoding, CORS for any origin on the legacy routes only; capability `legacy_stats`; no per-request DB; access-log redaction; unit/API/store/runtime + real SRT and bonded SRTLA end-to-end and concurrent-load tests; golden modern bodies unchanged |
 | SLS import with an existing `access_logs` | fixed | SLS's `access_logs` (`timestamp`) made the own schema's index on `at` fail, so a first start on an upgraded SLS volume exited 78; it is renamed to `sls_access_logs_legacy` (rows kept) before the schema is created, and the import fixture now ships the real table |
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
 | API v1, SLS/OpenIRL stats, metrics | done | API and serialization tests; the NOALBS v2.21.3 release reads the SLS and OpenIRL shapes from a live server in CI (`noalbs-live`, see below) |
 | SLS stats publisher key | changed | the SLS body uses the fixed key `live`, matching the NOALBS config, instead of the stream's publisher key |
 | Stats body identity leak | fixed | `stats.v1` returned the stream's publisher key (the publishing credential) and internal `stream_id`, so a stats key, player stats key or player key could read the publisher key and publish to the stream. Both fields are removed from the single-stream bodies; the admin-only `/api/v1/stats` list wraps each snapshot with a top-level `stream_id`. API and end-to-end tests cover both |
-| Unauthenticated `/stats` mode | removed | `api.require_stats_key` is gone; `/stats` always needs the per-stream stats key |
+| Unauthenticated `/stats` mode | removed | `api.require_stats_key` is gone; modern `/stats` always needs the per-stream stats key. Only explicit opt-in `compatibility.legacy_stats_mode` serves the legacy SLS 1.5.2/1.0.1 compatibility paths (default disabled, documented security caveats) |
 | Stream-level loss, retransmission, reorder, buffer and health in `stats.v1` | fixed | were fixed `0`/`null`/`1.0`; now sampled from libsrt with each closed bitrate window (`SrtSample`), loss rate per window, `health` from loss and too-late drops; unit tests for the window maths and an end-to-end test over a real libsrt socket |
 | Too-late drops and per-player drops in `stats.v1` | done | `pkt_rcv_drop_total` carries libsrt's cumulative `pktRcvDropTotal`, and `player_drops` lists each connected player's `packets_dropped` without its connection key; `/api/v1/sessions` players carry the matching `id`. SLS `pktRcvDrop` and OpenIRL `dropped_pkts` map to `pkt_rcv_drop_total` instead of the worker pool drop counter; unit tests pin the serializers and an API test checks `stats.v1` and `/api/v1/sessions` |
 | Key hashing | changed | API and stats keys as HMAC-SHA-256 under `streams.hashkey`; imported SLS API keys verified once against SHA-256, then rehashed; tests for the secret file, a lost secret, restart and the rehash |
@@ -93,6 +95,48 @@ projects.
 
 ## Verified by running
 
+- Legacy publisher aliases and opt-in legacy stats compatibility (2026-12-27,
+  feature branches): Rust 1.95 Linux container — `cargo test -p sls-srtla
+  --all-targets --locked` passes 262 library tests plus 19 e2e, 19 access-control,
+  2 IPv6, 30 migration, 8 passphrase, 10 publisher-alias, 7 publisher-key, 7
+  receive-buffer, 3 SRTLA e2e, 6 stats-load including real SRT/SRTLA legacy
+  endpoints under concurrent polling, and 3 webhook tests. Repeated full local
+  runs occasionally hit the pre-existing intermittent libsrt setup error
+  (`SrtError(1002 Setup)` in one `e2e` or `publisher_keys` test); both binaries
+  passed standalone reruns. Coverage includes new
+  real-SRT SLS 1.5.2 and 1.0.1 stats with actual libsrt byte-loss/drop/rate/
+  bandwidth values, loss-byte stats, bonded-SRTLA totals/peers, offline/404,
+  stats-only alias import for both legacy modes, 1.5 publisher-alias lookup
+  while connected, stale auth snapshot guards, percent-decoded legacy IDs,
+  legacy-only CORS including 404/429 and preflight, modern-selector precedence,
+  alias-not-stats-key checks, concurrent legacy polling and access-log
+  redaction tests; `cargo clippy -p sls-srtla --all-targets --no-deps --locked
+  -- -D warnings`, `cargo fmt --all -- --check` and `scripts/docs-check.sh`
+  passed. Panel Django suites:
+  103 tests each on `slspanel-docker` main/beta/own and 92 on
+  `irl4-gwlxm-slspanel-docker` passed, including real URL preparation checks,
+  suppression of unsafe legacy URLs, preserving the alias field after a failed
+  create and redacting player keys from API error logs; `.po` catalogs checked
+  for new msgids and stale alias text. Private-panel SonarCloud automatic
+  analysis failed whenever executable Django test lines changed, including
+  after removing the `streams/tests.py` exclusion as a probe; the documented
+  exclusion was restored and the final head passed SonarCloud while all 92
+  Django tests still run locally. Workspace-wide `cargo test --workspace --all-targets --locked`
+  was rerun twice: the server library and all integration binaries passed on
+  the server-only run, while workspace runs hit pre-existing intermittent
+  libsrt setup failures in `e2e`/`publisher_keys` (the same binaries passed in
+  the server-only all-targets run; `publisher_keys` also passed when rerun
+  alone); no production database was touched, no legacy Docker config was
+  activated while `v0.1.5` is unpublished (Dockerfile remains pinned to
+  `v0.1.4`), and no release was published.
+- Legacy publisher aliases (branch `feat/legacy-publisher-aliases`, 2026-12-27):
+  Rust 1.95 Linux container - `cargo test --workspace --all-targets -- --skip
+  receive_buffer_regression` and `cargo test --workspace --doc` all green,
+  including new alias store/API/auth/import/SRT/SRTLA-gate/access-control/passphrase
+  tests; `cargo clippy -p sls-srtla --all-targets --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, `scripts/docs-check.sh` and
+  `scripts/release-check.py --tag v0.1.5` passed. Existing caches/instances were
+  empty or synthetic test databases only; no production database was touched.
 - Audit run-2 (branch `audit/run-2-fixes`, rebased on `e06f680`, 2026-12-25):
   Linux x86_64 WSL (Ubuntu, rustc 1.100.1) — `cargo test --workspace
   --no-fail-fast` all green, `cargo clippy --workspace --all-targets -- -D

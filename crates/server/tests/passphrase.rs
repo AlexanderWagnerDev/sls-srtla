@@ -128,6 +128,31 @@ fn connect_as(addr: SocketAddr, stream_id: &str, passphrase: Option<&str>) -> Op
 }
 
 #[test]
+fn a_legacy_alias_obeys_the_streams_passphrase_checks() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = start(
+        None,
+        false,
+        &[("live_pass_alias", Some("correct horse battery"))],
+    );
+    let shared = srv.shared();
+    let id = shared.store.snapshot().streams()[0].id;
+    shared
+        .store
+        .set_legacy_publisher_aliases_enabled(true)
+        .unwrap();
+    shared
+        .store
+        .create_publisher_alias(id, "group/secure")
+        .unwrap();
+    shared.auth.reload(shared.store.snapshot());
+    assert!(connect_as(addr, "group/secure", Some("correct horse battery")).is_some());
+    assert!(connect_as(addr, "group/secure", Some("wrong horse battery")).is_none());
+    assert!(connect_as(addr, "group/secure", None).is_none());
+    srv.shutdown();
+}
+
+#[test]
 fn a_configured_passphrase_is_actually_enforced() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (srv, addr) = server_with_passphrase("correct horse battery");

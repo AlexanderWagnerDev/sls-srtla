@@ -85,6 +85,8 @@ fn main() -> std::process::ExitCode {
             &config.database.path,
             config.database.create_if_missing,
             config.database.import_sls,
+            config.compatibility.legacy_publisher_aliases
+                || config.compatibility.legacy_stats_mode.is_enabled(),
         ) {
             Ok(report) => {
                 if report.would_create {
@@ -122,12 +124,14 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let (store, report) = match Store::open(
+    let (store, report) = match Store::open_with_legacy_compatibility(
         &config.database.path,
         config.database.create_if_missing,
         config.database.import_sls,
         config.database.backup_before_import,
         config.database.admin_key_file.as_deref(),
+        config.compatibility.legacy_publisher_aliases,
+        config.compatibility.legacy_stats_mode,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -139,6 +143,7 @@ fn main() -> std::process::ExitCode {
         tracing::info!(
             streams = report.streams,
             api_keys = report.api_keys,
+            legacy_aliases = report.legacy_aliases_imported,
             "SLS database imported"
         );
     }

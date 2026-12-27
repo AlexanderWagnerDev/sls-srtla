@@ -8,7 +8,7 @@ mod relay;
 use relay::{Impairment, Injected, LOST_ID, PAYLOAD, Relay, loopback};
 use serde_json::Value;
 use server::auth::{Auth, BruteForce};
-use server::config::Config;
+use server::config::{Config, LegacyStatsMode};
 use server::db::Store;
 use server::runtime::Server;
 use srt::{Socket, ffi};
@@ -41,6 +41,10 @@ struct Harness {
 /// Stream `live_0` and `live_1`, with the stats keys `sts_load0` and `sts_load1`
 /// and one player key each.
 fn harness() -> Harness {
+    harness_with(|_| {})
+}
+
+fn harness_with(adjust: impl FnOnce(&mut Config)) -> Harness {
     let serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -82,6 +86,7 @@ fn harness() -> Harness {
     // What is tested is the server, not the limiter in front of it.
     config.api.rate_limit = 0;
     config.api.rate_limit_stats = 0;
+    adjust(&mut config);
     config.validate().unwrap();
     let srtla = config.srtla.listen;
 
@@ -359,7 +364,9 @@ fn polling_without_a_pause_leaves_srt_and_srtla_media_complete_and_in_order() {
 #[test]
 fn one_lost_packet_is_reported_as_exactly_one_drop() {
     const COUNT: u32 = 1500;
-    let h = harness();
+    let h = harness_with(|config| {
+        config.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls15;
+    });
     let (relay, publisher) = h.publish(0, false, Impairment::PermanentLoss);
     let player = h.play(0);
     let expected: Vec<u32> = (0..COUNT).filter(|id| *id != LOST_ID).collect();
@@ -379,8 +386,44 @@ fn one_lost_packet_is_reported_as_exactly_one_drop() {
         .as_ref()
         .map(|p| p.bytes_received.load(Ordering::Relaxed));
     assert_eq!(bytes, Some((expected.len() * PAYLOAD) as u64));
+
+    // The opt-in legacy SLS classic route reports the actual libsrt byte loss
+    // and byte drop counters plus its cached receive rate, not zero placeholders.
+    let mut client = h.client();
+    let deadline = Instant::now() + TIMEOUT;
+    let legacy = loop {
+        let body = client.json("/stats/play_0?legacy=1");
+        if body["publishers"]["live"]["pktRcvDrop"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+        {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "no legacy drop stats: {body}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let live = &legacy["publishers"]["live"];
+    assert!(live["pktRcvLoss"].as_u64().unwrap_or(0) >= 1, "{legacy}");
+    assert_eq!(live["pktRcvDrop"], 1, "{legacy}");
+    assert!(
+        live["bytesRcvLoss"].as_u64().unwrap_or(0) > 0,
+        "actual libsrt byteRcvLoss must be reported: {legacy}"
+    );
+    assert!(
+        live["bytesRcvDrop"].as_u64().unwrap_or(0) > 0,
+        "actual libsrt byteRcvDrop must be reported: {legacy}"
+    );
+    assert!(
+        live["mbpsRecvRate"].as_f64().unwrap_or(0.0) > 0.0,
+        "{legacy}"
+    );
+    assert!(
+        live["mbpsBandwidth"].as_f64().unwrap_or(0.0) >= 0.0,
+        "{legacy}"
+    );
     assert!(relay.finish().discarded > 0);
-    drop((publisher, player));
+    drop((publisher, player, client));
     h.shutdown();
 }
 
@@ -504,4 +547,186 @@ fn resident_kb() -> usize {
         .find_map(|line| line.strip_prefix("VmRSS:"))
         .and_then(|value| value.trim().trim_end_matches(" kB").parse().ok())
         .unwrap_or_default()
+}
+
+/// Real plain-SRT and bonded-SRTLA publishers served by the opt-in OpenIRL
+/// 1.5.2 legacy routes while many readers poll concurrently. Legacy SRTLA
+/// totals come from peers, and access logs never store a credential path.
+#[test]
+fn legacy_sls_stats_serve_real_srt_and_srtla_publishers_under_concurrent_load() {
+    const COUNT: u32 = 1200;
+    const READERS: usize = 16;
+    let h = harness_with(|config| {
+        config.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls15;
+    });
+    let (srt_relay, srt) = h.publish(0, false, Impairment::None);
+    let (srtla_relay, srtla) = h.publish(1, true, Impairment::None);
+    let (srt_player, srtla_player) = (h.play(0), h.play(1));
+    let stop = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let received: [Vec<u32>; 2] = {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        thread::scope(|scope| {
+            // Inside the scope: it waits for the pollers before a panic leaves it.
+            let _stop = Stop(&stop);
+            let pollers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut client = h.client();
+                        while !stop.load(Ordering::Relaxed) {
+                            let plain = client.json("/stats/play_0");
+                            assert_eq!(plain["status"], "ok", "{plain}");
+                            let p = &plain["publisher"];
+                            assert!(p["dropped_pkts"].is_u64(), "{plain}");
+                            assert!(p["rtt"].is_f64(), "{plain}");
+                            assert!(p["buffer"].is_u64(), "{plain}");
+                            assert!(p["bitrate"].is_u64(), "{plain}");
+                            assert!(p["throughput"].is_u64(), "{plain}");
+                            assert!(p["uptime"].is_u64(), "{plain}");
+                            assert!(p["latency"].is_u64(), "{plain}");
+                            assert!(p.get("peers").is_none(), "{plain}");
+
+                            let legacy = client.json("/stats/play_0?legacy=1");
+                            assert_eq!(legacy["status"], "ok", "{legacy}");
+                            assert_eq!(legacy.as_object().unwrap().len(), 2, "{legacy}");
+                            let live = &legacy["publishers"]["live"];
+                            assert_eq!(live.as_object().unwrap().len(), 12, "{legacy}");
+                            assert!(live["pktRcvLoss"].is_u64(), "{legacy}");
+                            assert!(live["pktRcvDrop"].is_u64(), "{legacy}");
+                            assert!(live["rtt"].is_f64(), "{legacy}");
+                            assert!(live["mbpsRecvRate"].is_f64(), "{legacy}");
+                            assert!(live["mbpsBandwidth"].is_f64(), "{legacy}");
+                            assert!(live.get("peers").is_none(), "{legacy}");
+                            assert!(live.get("status").is_none(), "{legacy}");
+
+                            let bonded = client.json("/stats/play_1");
+                            assert_eq!(bonded["status"], "ok", "{bonded}");
+                            let p = &bonded["publisher"];
+                            assert!(p["dropped_pkts"].is_u64(), "{bonded}");
+                            if let Some(peers) = p.get("peers").and_then(Value::as_array) {
+                                assert!(!peers.is_empty(), "{bonded}");
+                                let total_bitrate: u64 = peers
+                                    .iter()
+                                    .map(|peer| {
+                                        assert_eq!(peer.as_object().unwrap().len(), 5, "{bonded}");
+                                        assert!(peer["connection_id"].is_string(), "{bonded}");
+                                        assert!(peer["bitrate"].is_u64(), "{bonded}");
+                                        assert!(peer["throughput"].is_u64(), "{bonded}");
+                                        assert!(peer["jitter"].is_f64(), "{bonded}");
+                                        assert!(peer["uptime"].is_u64(), "{bonded}");
+                                        peer["bitrate"].as_u64().unwrap()
+                                    })
+                                    .sum();
+                                let total_throughput: u64 = peers
+                                    .iter()
+                                    .map(|peer| peer["throughput"].as_u64().unwrap())
+                                    .sum();
+                                assert_eq!(p["bitrate"].as_u64(), Some(total_bitrate), "{bonded}");
+                                assert_eq!(
+                                    p["throughput"].as_u64(),
+                                    Some(total_throughput),
+                                    "{bonded}"
+                                );
+                            }
+
+                            // Direct publisher fallback stays available while live.
+                            let direct = client.json("/stats/live_1");
+                            assert_eq!(direct["status"], "ok", "{direct}");
+                            assert!(direct["publisher"].is_object(), "{direct}");
+                            checks.fetch_add(5, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            let received = thread::scope(|inner| {
+                let bonded = inner.spawn(|| stream(&srtla, &srtla_player, COUNT, COUNT as usize));
+                let plain = stream(&srt, &srt_player, COUNT, COUNT as usize);
+                [plain, bonded.join().unwrap()]
+            });
+            stop.store(true, Ordering::Relaxed);
+            for poller in pollers {
+                poller.join().unwrap();
+            }
+            received
+        })
+    };
+    assert!(
+        checks.load(Ordering::Relaxed) >= READERS,
+        "legacy pollers made no progress"
+    );
+    let everything: Vec<u32> = (0..COUNT).collect();
+    assert_eq!(received[0], everything, "plain SRT");
+    assert_eq!(received[1], everything, "SRTLA");
+
+    let modern_bonded = h.wait(1, "a closed SRTLA window", |s| s["health"] != Value::Null);
+    assert_eq!(
+        modern_bonded["links"].as_array().unwrap().len(),
+        2,
+        "{modern_bonded}"
+    );
+    let mut client = h.client();
+    let bonded = client.json("/stats/play_1");
+    let p = &bonded["publisher"];
+    let peers = p["peers"]
+        .as_array()
+        .expect("real SRTLA publisher must report peers");
+    assert_eq!(peers.len(), 2, "{bonded}");
+    for peer in peers {
+        assert_eq!(peer.as_object().unwrap().len(), 5, "{bonded}");
+        assert_eq!(peer["connection_id"].as_str().unwrap().len(), 8, "{bonded}");
+        assert!(peer["jitter"].is_f64(), "{bonded}");
+    }
+    let total_bitrate: u64 = peers
+        .iter()
+        .map(|peer| peer["bitrate"].as_u64().unwrap())
+        .sum();
+    let total_throughput: u64 = peers
+        .iter()
+        .map(|peer| peer["throughput"].as_u64().unwrap())
+        .sum();
+    assert_eq!(p["bitrate"].as_u64(), Some(total_bitrate), "{bonded}");
+    assert_eq!(p["throughput"].as_u64(), Some(total_throughput), "{bonded}");
+    let legacy = client.json("/stats/play_1?legacy=1");
+    let live = &legacy["publishers"]["live"];
+    assert!(live.get("peers").is_none(), "{legacy}");
+    assert!(live["bitrate"].is_u64(), "{legacy}");
+    assert!(live["throughput"].is_u64(), "{legacy}");
+
+    // Every legacy credential path is redacted before reaching the access log.
+    h.store.audit().flush();
+    let conn = rusqlite::Connection::open(h.store.path()).unwrap();
+    let paths: Vec<String> = conn
+        .prepare("SELECT endpoint FROM access_logs WHERE endpoint LIKE '/stats%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!paths.is_empty(), "no stats access logs");
+    assert!(paths.iter().all(|path| path == "/stats"), "{paths:?}");
+    let leaked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM access_logs WHERE endpoint LIKE '%play_%' \
+             OR endpoint LIKE '%legacy=1%' OR endpoint LIKE '%live_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0, "credential leaked into access log");
+
+    drop((
+        srt,
+        srtla,
+        srt_player,
+        srtla_player,
+        srt_relay,
+        srtla_relay,
+        client,
+    ));
+    h.shutdown();
 }

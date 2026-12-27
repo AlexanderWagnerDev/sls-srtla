@@ -7,7 +7,7 @@ and serves the stream to SRT players. Built on Haivision's libsrt.
 It is compatible with an SLS deployment: the same ports, the same
 `streams.db` (imported once), one process instead of a supervisor.
 
-**Status: 0.1.4, alpha.** Ingest, egress, SRTLA, the media path, the
+**Status: 0.1.5, alpha.** Ingest, egress, SRTLA, the media path, the
 database and the API work and are tested against real libsrt sockets and real
 clients. What is missing includes a native NOALBS adapter (NOALBS works today
 through its SLS and OpenIRL adapters) and measurement on real hardware; see
@@ -25,8 +25,9 @@ through its SLS and OpenIRL adapters) and measurement on real hardware; see
 - **HTTP API** on `0.0.0.0:8080`: `/api/v1` for streams, sessions, keys,
   webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
   SLS/OpenIRL shapes on request (fields described in
-  [`docs/STATISTICS.md`](docs/STATISTICS.md)); `/healthz`, `/readyz` and
-  `/metrics`.
+  [`docs/STATISTICS.md`](docs/STATISTICS.md)); optional unauthenticated legacy
+  SLS 1.5.2 and 1.0.1 stats paths via `compatibility.legacy_stats_mode`;
+  `/healthz`, `/readyz` and `/metrics`.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
 
@@ -89,6 +90,49 @@ One TOML file, validated at startup, no silent fallbacks:
 
 See [`examples/config/production.toml`](examples/config/production.toml) for a
 commented reference. Durations are written `"10s"`, `"500ms"`, `"2m"` or `"1h"`.
+
+## Legacy SLS compatibility
+
+Both compatibility features are **off by default** and require a restart to
+change. Existing configurations without a `[compatibility]` table keep working
+unchanged:
+
+```toml
+[compatibility]
+legacy_publisher_aliases = false
+legacy_stats_mode = "disabled"
+```
+
+| Setting | Default | What it enables |
+|---|---|---|
+| `legacy_publisher_aliases` | `false` | Accept stored path-based legacy publisher IDs such as `srt-handy/live_123456` as additional credentials for an existing canonical stream. Regular publisher keys, players, stats, takeover, passphrases, limits and NOALBS behavior stay canonical. Manage aliases through `/api/v1/streams/{id}/publisher-aliases` or `publisher_aliases` on stream creation; SLS import preserves replaced legacy IDs when enabled before import. |
+| `legacy_stats_mode` | `"disabled"` | Serve the legacy SLS stats paths in addition to the unchanged modern routes: `"legacy_sls_1_5"` serves `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals, or deprecated `publishers.live` camelCase body with `?legacy=1` and `Deprecation`/`Warning` headers); a connected publisher's key or old id (stored alias) works there too; `"legacy_sls_1_0"` serves `GET /stats/{publisher_id}` with the ten-field SLS 1.0.1 body keyed by the requested ID, resolving exact stored legacy aliases. |
+
+Modern authenticated `/stats?key=…`, `&slsstats`, `&openirlstats`,
+`/stats/{publisher}?key=…`, `/api/v1/stats` and `/api/v1/stats/{publisher}` are
+unchanged and recommended for new setups. Any explicit modern selector
+(`key`, `slsstats` or `openirlstats`) always takes the authenticated modern
+path; an invalid explicit key never falls back to a legacy route. With
+`legacy_stats_mode = "disabled"` (the default), legacy paths return
+`404 {"status":"error"}`.
+
+Legacy stats modes are opt-in **unauthenticated compatibility endpoints**:
+anyone who knows or guesses a player ID, publisher key or stored alias can read
+that stream's stats. Do not expose them to the public internet; firewall or
+reverse-proxy the API port, keep `api.rate_limit_stats` enabled, and prefer the
+modern keyed URLs. As in the original SLS servers, legacy paths are percent-decoded
+once (so `%2F` and `/` name the same ID; double encoding, traversal and other
+unsafe IDs are rejected) and every legacy answer, including 404 and 429, carries
+`Access-Control-Allow-Origin: *` so any web page can read it; modern routes send
+no CORS headers. The legacy `reset` query parameter is accepted but ignored
+so a public request cannot reset modern cumulative counters. Access logs, log
+lines and metrics redact `/stats/{…}` credential paths to `/stats` and strip
+query strings. Legacy `/health`, `/api/stream-ids` and `/api/keys` write/admin
+APIs are not implemented; use `/healthz`/`/readyz`, `/api/v1/streams` and
+`/api/v1/api-keys`. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#compatibility),
+[`docs/API.md`](docs/API.md#opt-in-legacy-sls-stats-routes),
+[`docs/STATISTICS.md`](docs/STATISTICS.md#opt-in-legacy-sls-endpoints) and
+[`docs/MIGRATION.md`](docs/MIGRATION.md#opt-in-legacy-publisher-aliases).
 
 ## Deployment
 

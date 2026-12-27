@@ -5,7 +5,9 @@ Two shapes live side by side:
 - `/api/v1/...` — the server's own REST API, bearer-authenticated.
 - `/stats?key=<stats_key>` — one SLS-compatible route for NOALBS.
 
-Plus `/healthz`, `/readyz` and `/metrics`.
+Plus `/healthz`, `/readyz` and `/metrics`. With
+`compatibility.legacy_stats_mode` enabled, `/stats/{...}` additionally serves
+the opt-in legacy SLS 1.5.2 or 1.0.1 endpoints described below.
 
 What each statistics field means, where it comes from and which values are not
 measured yet is in [`STATISTICS.md`](STATISTICS.md).
@@ -26,6 +28,16 @@ Ten failed authentications from one address within a minute block that address f
 a minute. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
+## Legacy compatibility (off by default)
+
+Two restart-level settings under `[compatibility]` are opt-in and disabled by
+default: `legacy_publisher_aliases = false` keeps stored path-based publisher
+aliases from authenticating, and `legacy_stats_mode = "disabled"` keeps the
+legacy SLS 1.5.2/1.0.1 stats paths returning 404. An empty or missing
+`[compatibility]` table is valid. See
+[`CONFIGURATION.md`](CONFIGURATION.md#compatibility), [`API.md`](API.md), and
+[`STATISTICS.md`](STATISTICS.md) for endpoints, shapes and security notes.
+
 ## Errors
 
 RFC 9457 `application/problem+json`:
@@ -40,7 +52,7 @@ RFC 9457 `application/problem+json`:
 | 401 | No token, or an unknown token. |
 | 403 | The token lacks the required permission. |
 | 404 | The resource does not exist. |
-| 409 | A publisher, player or stats key is already used. |
+| 409 | A publisher, player, stats or alias key is already used, or a credential conflict exists. |
 | 429 | Rate limited, or too many failed authentications. |
 | 413 | The request body is larger than `api.max_body_bytes`. |
 | 500 | Internal error. |
@@ -53,7 +65,7 @@ RFC 9457 `application/problem+json`:
 No authentication. Returns 200 while serving, 503 while draining.
 
 ```json
-{"status":"ok","version":"0.1.4","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68}
+{"status":"ok","version":"0.1.5","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68}
 ```
 
 ### `GET /readyz`
@@ -72,15 +84,27 @@ Requires `read`. Version, libsrt version, uptime, limits, listener addresses and
 SRTLA group counts.
 
 ```json
-{"version":"0.1.4","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
+{"version":"0.1.5","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
  "draining":false,
  "limits":{"max_streams":256,"max_players_per_stream":16,
            "max_players_total":1024,"max_bitrate_kbps":0},
  "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":120},
- "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"}}
+ "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"},
+ "capabilities":{
+   "legacy_publisher_aliases":{"supported":true,"enabled":false},
+   "legacy_stats":{"supported":true,"enabled":false,"mode":"disabled"}}}
 ```
 
-`srtla` is `null` when the SRTLA receiver is disabled.
+`srtla` is `null` when the SRTLA receiver is disabled. `capabilities` is the
+feature-detection contract for clients: `supported` means the build implements
+the feature, and `enabled` reflects the restart-level configuration.
+`legacy_publisher_aliases.enabled` mirrors
+`compatibility.legacy_publisher_aliases`; `legacy_stats.enabled` is `true` only
+when `mode` is `legacy_sls_1_5` or `legacy_sls_1_0` (the configured
+`compatibility.legacy_stats_mode` string). Clients must not infer this from the
+version number; an older server omits the objects. Panels show legacy stats URLs
+only for a reported enabled mode and offer the modern authenticated URLs as the
+recommended default.
 
 ## Streams
 
@@ -111,7 +135,8 @@ Requires `write`. Answers 201. The `stats_key` is returned exactly once.
 ```json
 {"name":"Feed 1","player_keys":["play_feed1"],
  "max_bitrate_kbps":8000,"max_players":4,"takeover":1,
- "passphrase":"optional-srt-passphrase"}
+ "passphrase":"optional-srt-passphrase",
+ "publisher_aliases":["srt-handy/live_123456"]}
 ```
 
 Omit a key to have it generated; generated keys always carry their prefix. Supply
@@ -122,6 +147,7 @@ a key to use your own; it needs no prefix:
 | `publisher_key` | generated, `live_` + 26 base32 characters | any token |
 | `player_keys` | one key is generated, `play_…`; send `[]` for no players | any tokens |
 | `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters, without `+` or `%` |
+| `publisher_aliases` | none | up to 64 legacy aliases per stream, validated separately |
 
 An entry of `player_keys` is either the player key itself or an object
 `{"player_key":"play_feed1","stats_key":"sts_…"}`. Every player gets its own
@@ -132,7 +158,11 @@ A supplied key must be one token (see
 [stream keys](CONFIGURATION.md#stream-keys)) of at most 256 bytes in UTF-8;
 a longer key, a path, whitespace or `, # ? &` is rejected with 400. A publisher key, player key or stats key that another stream
 already uses answers 409. The request is checked
-before anything is written, so a rejected request creates nothing.
+before anything is written, so a rejected request creates nothing. Optional
+`publisher_aliases` are stored in the same transaction as the stream and its
+players; an invalid, duplicate or conflicting alias rolls the whole request
+back. Aliases wait in storage until `compatibility.legacy_publisher_aliases` is
+enabled, and never replace the canonical publisher key.
 
 ```json
 {"publisher_key":"myfeed","stats_key":"mystatskey1",
@@ -166,8 +196,70 @@ with the updated stream.
 
 ### `DELETE /api/v1/streams/{id}`
 
-Requires `admin`. Deactivates the stream, drops its player keys and kicks the
-publisher. Answers 204.
+Requires `admin`. Deactivates the stream, drops its player keys and legacy
+publisher aliases, and kicks the publisher. Answers 204. Recreating a stream
+with the same publisher key never reactivates aliases revoked with the old one.
+
+### `GET /api/v1/publisher-aliases`
+
+Requires `read`. Returns all stored aliases of active streams in one flat list,
+ordered by `stream_id` then numeric alias `id`, so a panel does not need one
+request per stream (N+1). Only `stream_id`, `id`, the masked `alias_hint` and
+`created_at` are returned; full aliases and their HMAC-SHA-256 digests are never
+exposed.
+
+```json
+[{"stream_id":7,"id":11,"alias_hint":"demo…one1","created_at":"2026-12-27 10:00:00"},
+ {"stream_id":8,"id":12,"alias_hint":"demo…two2","created_at":"2026-12-27 10:00:01"}]
+```
+
+The per-stream endpoint below remains available for one stream.
+
+### `GET /api/v1/streams/{id}/publisher-aliases`
+
+Requires `read`. Lists stored aliases for an active stream, ordered by numeric
+alias id. Only `id`, a masked non-reversible `alias_hint` and `created_at` are
+returned; the full alias and its HMAC-SHA-256 digest are never exposed.
+
+```json
+[{"id":1,"alias_hint":"…3456","created_at":"2026-12-27 12:00:00"}]
+```
+
+Unknown or inactive streams answer 404. This endpoint works while
+compatibility is disabled so operators can prepare or revoke aliases before a
+restart.
+
+### `POST /api/v1/streams/{id}/publisher-aliases`
+
+Requires `write`. Adds one exact, case-sensitive legacy alias and answers 201
+with `{id, alias_hint, created_at}`. Each stream may hold at most 64 aliases.
+
+```json
+{"alias":"srt-handy/live_123456"}
+```
+
+Aliases must contain at least one `/`, be at most 256 bytes, and consist of
+non-empty, non-dot path segments made of ASCII letters, digits and `-._` (no
+`~` or `:`). Empty segments, `.`/`..`, percent encoding, backslashes,
+whitespace, control characters, SRT-reserved `, # ? &`, wildcards, UTF-8 and
+case folding are rejected with 400. Nothing is normalized or silently rewritten.
+A duplicate or conflict with any existing publisher, player, stats or alias
+credential answers 409; checks run in the same immediate SQLite transaction as
+the insert.
+
+When compatibility is enabled, an SRT, SRTLA or supported SRT access-control
+publisher (for example `#!::r=srt-handy/live_123456,m=publish`) may present the
+alias. The canonical stream, sessions, stats, webhooks, NOALBS, limits,
+takeover and SRTLA links stay tied to the regular publisher key. All existing
+passphrase, IP, rate-limit, ban and resource checks apply unchanged. Unknown
+aliases count as failed publisher authentications.
+
+### `DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}`
+
+Requires `write`. Revokes one alias by numeric stream and alias ids and answers
+204 (404 if that stream has no such alias). The snapshot is swapped before the
+response, so the next publisher connection cannot use it. Aliases are not
+reactivated when a stream is deleted and recreated.
 
 ### `POST /api/v1/streams/{id}/players`
 
@@ -363,7 +455,7 @@ adapter reads:
 ```
 
 `peers` appears only for an SRTLA publisher. Offline, the `publisher` object is
-absent and the answer is exactly what OpenIRL SLS 1.5.2 sends, with HTTP 200:
+absent and the answer is exactly what SLS 1.5.2 sends, with HTTP 200:
 `{"status":"ok","message":"Publisher is currently not streaming"}`. If both
 flags are given, `slsstats` wins. The flags need no value, and both work on
 `/stats/{publisher}` too.
@@ -382,14 +474,139 @@ minute block it for a minute; a blocked address gets the same 404 even with the
 right key.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
-and returns the connected publisher for a player key. There is no
+and returns the connected publisher for a player key. The modern routes have no
 unauthenticated mode; a player key is accepted as the credential itself
 (`api.player_key_as_stats_key`), so an SLS-style stats URL keeps working.
+Separate, explicitly opt-in legacy compatibility endpoints are described below;
+by default `compatibility.legacy_stats_mode` is `disabled`.
 
 ### `GET /stats/{publisher}?key=<stats_key>`
 
-The same body when `{publisher}` is the one that owns the key; 404 otherwise.
-This route always needs the key.
+When any modern selector is present — `key`, `slsstats` or `openirlstats`, even
+empty or wrong — the request always takes the authenticated modern path: the
+same body when `{publisher}` is the one that owns the key, 404 otherwise. An
+invalid explicit key never falls back to a legacy endpoint. Without any modern
+selector, `compatibility.legacy_stats_mode` selects the legacy handler below,
+or the same `404 {"status":"error"}` when the mode is disabled.
+
+### Opt-in legacy SLS stats routes
+
+These routes are served only when `compatibility.legacy_stats_mode` is enabled
+at startup (restart required). **They are unauthenticated compatibility
+endpoints.** Anyone who knows or guesses a player ID, publisher key or stored
+alias can read that stream's stats; the bodies never include a canonical
+publisher key the caller did not send or another stream's credential. The SLS
+1.0.1 body repeats the requested ID, so a saved response can contain a publisher
+key or alias. Restrict the API port with a
+firewall or reverse proxy, use `api.rate_limit_stats` (the same per-IP bucket as
+the modern stats routes), and prefer the modern keyed URLs for new setups.
+Access logs and metrics never contain the credential path or query string (see
+[Reading logs safely](#reading-logs-safely)).
+
+Common path rules: the path after `/stats/` is percent-decoded exactly once, as
+in the original servers, so `srt-handy%2Flive_123456` and
+`srt-handy/live_123456` are the same ID. The decoded ID must be 1..256 bytes and
+must not contain `%` (double encoding), a backslash, a control character or
+whitespace, or an empty, `.` or `..` segment.
+
+As in the original servers, any web page may read these routes: every answer,
+including 404 and 429, carries `Access-Control-Allow-Origin: *`, and an `OPTIONS`
+preflight answers 204. Requests with a modern selector and all other routes send
+no CORS headers.
+
+Modern selectors win
+as described above. The old `?reset` parameter is accepted but **deliberately
+ignored** on legacy requests: public legacy callers cannot reset modern
+cumulative counters (a limitation of safe compatibility).
+
+#### SLS 1.5.2 (`legacy_stats_mode = "legacy_sls_1_5"`)
+
+`GET /stats/{player_id}` requires no key. `{player_id}` resolves to a stream by
+an exact player key, including path-based player keys imported from SLS, even
+when that publisher is offline. If it is not a player key, a publisher key or an
+exact stored legacy publisher alias (the old publisher id) is accepted as a
+direct fallback while that publisher is connected, as in SLS 1.5.2. The alias
+lookup is independent of alias authentication.
+
+Default body (HTTP 200, SLS 1.5.2 field names and types):
+
+```json
+{"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":1986,
+ "bitrate":1699,"throughput":1706,"uptime":68,"latency":2000,
+ "peers":[{"connection_id":"0a1b2c3d","bitrate":1000,"throughput":1000,
+ "jitter":0.4,"uptime":60}]}}
+```
+
+`rtt` is always a number (`0.0` before the first closed window). For a plain
+SRT publisher `throughput` is `mbpsRecvRate * 1000` from libsrt's cached
+measurement. For an SRTLA publisher `bitrate` is the sum of peer bitrates,
+`throughput` is the sum of peer throughputs, and `peers` lists every peer; a
+plain SRT publisher omits `peers`.
+A known player key whose publisher is not streaming answers HTTP 200
+`{"status":"ok","message":"Publisher is currently not streaming"}`. An unknown
+player key, an offline direct publisher key or alias, an unsafe path or a mismatch
+returns HTTP 404 `{"status":"error","message":"Invalid player key"}`.
+
+`GET /stats/{player_id}?legacy=1` (only the exact value `1`) returns the
+deprecated classic SLS body under fixed `publishers.live`, with camelCase fields,
+numeric defaults instead of `null`, no `peers` and no inner `status`. The
+byte-loss, byte-drop, receive-rate and bandwidth fields are libsrt's cached
+measurements, not invented constants or `throughput_kbps`/1000 approximations:
+
+```json
+{"status":"ok","publishers":{"live":{"pktRcvLoss":12,"pktRcvDrop":0,
+ "bytesRcvLoss":15840,"bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,
+ "msRcvBuf":1986,"mbpsBandwidth":1.706,"bitrate":1699,"throughput":1699,
+ "uptime":68,"latency":2000}}}
+```
+
+The response carries `Deprecation: true` and
+`Warning: 299 - "The legacy stats format is deprecated and will be removed in a future release. Use the default stats format."`.
+When offline it is HTTP 200
+`{"status":"ok","message":"Publisher is currently not streaming","publishers":{}}`.
+Other `legacy` values are ignored and return the default body. Old NOALBS SLS
+adapters accept these numeric fields; see [`STATISTICS.md`](STATISTICS.md).
+
+#### SLS 1.0.1 (`legacy_stats_mode = "legacy_sls_1_0"`)
+
+`GET /stats/{publisher_id}` requires no key. `{publisher_id}` resolves first as
+an exact stored legacy publisher alias for its canonical stream (only active
+streams, from the in-memory hash index, independent of whether
+`legacy_publisher_aliases` allows alias authentication), or as a canonical
+publisher key. The response is keyed by the original requested ID, not the
+canonical key:
+
+```json
+{"status":"ok","publishers":{"srt-handy/live_123456":{
+ "pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":15840,"bytesRcvDrop":0,
+ "mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,"mbpsBandwidth":1.706,
+ "bitrate":1699,"uptime":68}}}
+```
+
+There are exactly ten fields: no `throughput`, `latency`, `peers` or inner
+`status`. `pktRcvLoss`/`pktRcvDrop` are libsrt's receive loss/drop totals;
+`bytesRcvLoss`/`bytesRcvDrop` are its actual byte loss/drop totals;
+`mbpsRecvRate`/`mbpsBandwidth` are its cached receive-rate and bandwidth
+estimates; `bitrate` is the server's last closed bitrate window. Before the
+first closed window these numeric fields are `0`/`0.0`. A known stream whose publisher is offline, and any unknown safe path,
+answers HTTP 200 `{"status":"ok","publishers":{}}`. An unsafe path (rules
+above) answers HTTP 404 `{"status":"error"}`. SLS import stores legacy aliases
+when this mode or `legacy_publisher_aliases` is enabled.
+
+### Legacy SLS admin endpoints not implemented
+
+The legacy write/admin APIs are intentionally not implemented and no
+compatibility write path exists without explicit approval:
+
+- `/health` (SLS/OpenIRL liveness with `service`/`version`) is not served; use
+  `GET /healthz` (and `/readyz` for readiness). The bodies differ: `/healthz`
+  returns `status`, `version`, `libsrt`, `schema`, `uptime_s`.
+- `/api/stream-ids` (`GET`, `POST`, `DELETE`) is not served; use
+  `/api/v1/streams`.
+- `/api/keys` (`POST`) is not served; use `/api/v1/api-keys`.
+
+The panel branches use `/api/v1` and feature detection from
+`/api/v1/server`; see [`MIGRATION.md`](MIGRATION.md).
 
 ## API keys
 
@@ -482,4 +699,11 @@ Requires `admin`. Answers 204.
 ## Reading logs safely
 
 Every log line, error message and metric label passes the request path through
-`redacted_url()`, which strips the query string. A stats key can never reach a log.
+`redacted_url()`, which strips the query string. In addition, every path under
+`/stats/` is reduced to `/stats`, so `/stats/{player_id}`, `/stats/{publisher_key}`,
+`/stats/srt-handy/live_123456` and `?legacy=1` all log as `GET /stats`. A stats
+key, player key, publisher key or legacy alias in a `/stats` URL can never reach
+an access log row, log line or metric label. Other paths are kept: access log
+rows for `/api/v1/stats/{publisher}` and the player routes contain the key from
+the path, so treat them as sensitive. Legacy routes add no per-request database
+queries.

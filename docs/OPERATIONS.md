@@ -9,11 +9,13 @@ One process, four ports:
 | 4000 | UDP | Players. |
 | 4001 | UDP | Publishers. |
 | 5000 | UDP | SRTLA. |
-| 8080 | TCP | HTTP API. It binds every interface by default; firewall it or put a reverse proxy in front. |
+| 8080 | TCP | HTTP API. It binds every interface by default; firewall it or put a reverse proxy in front. With `compatibility.legacy_stats_mode` enabled it also serves unauthenticated legacy stats paths; keep that opt-in behind the same firewall/proxy and rate limit. |
 
 Run it as an unprivileged user that owns the database directory. The default
 `database.path` is `/var/lib/sls/streams.db`, the same path an SLS deployment
-uses, so an existing database is found and imported.
+uses, so an existing database is found and imported. Note that the legacy SLS
+`/health`, `/api/stream-ids` and `/api/keys` endpoints are not implemented; use
+`/healthz`, `/readyz`, `/api/v1/streams` and `/api/v1/api-keys`.
 
 ### systemd
 
@@ -190,7 +192,8 @@ Suggested alerts:
 
 `GET /healthz` is for liveness, `GET /readyz` for readiness. Readiness requires
 the database to answer, so a degraded database takes the instance out of rotation
-instead of failing requests.
+instead of failing requests. The legacy SLS `/health` path is not served; update
+probes to `/healthz` or `/readyz`.
 
 ## Logging
 
@@ -203,8 +206,13 @@ RUST_LOG=server=debug,libsrt=debug  # libsrt internals, very loud
 RUST_LOG=server::worker=trace       # per-socket detail
 ```
 
-Keys are never logged. A stats key in a URL is stripped before the line is
-written, so `GET /stats?key=sts_…` appears as `GET /stats`.
+Keys are never logged. A stats key in a query string and every credential path
+under `/stats/` are stripped before the line is written, so
+`GET /stats?key=sts_…`, `GET /stats/play_feed1` and
+`GET /stats/srt-handy/live_123456?legacy=1` all appear as `GET /stats`.
+Access-log rows and Prometheus labels contain only `/stats` or numeric stream
+ids, including for the opt-in legacy stats endpoints. Client software (such as
+NOALBS) can still log URLs it sends; treat those logs as sensitive.
 
 ## Troubleshooting
 
@@ -215,7 +223,7 @@ The SRT rejection reason carries an HTTP-like status:
 | Status | Cause |
 |---|---|
 | 401 | No stream id. |
-| 403 | Unknown publisher key, inactive stream, or a player key used on the ingest port. |
+| 403 | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, or a player key used on the ingest port. |
 | 404 | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting). |
 | 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
 | 429 | The stream limit, the player limit or the brute-force ban. |
@@ -249,6 +257,38 @@ This is the `lossmaxttl` symptom. Raise the sender's `lossmaxttl` and its
 `latency`. Also confirm the receiver's ACKs reach the sender: a middlebox dropping
 UDP in the return direction looks exactly like this.
 
+### Legacy stats routes return 404
+
+With `compatibility.legacy_stats_mode = "disabled"` (the default), requests
+such as `/stats/play_feed1` or `/stats/srt-handy/live_123456` without a modern
+`key`/`slsstats`/`openirlstats` selector return `404 {"status":"error"}`. To use
+old SLS/NOALBS path URLs, set `"legacy_sls_1_5"` (player-key lookup, the
+publisher key or alias while connected, and the `?legacy=1` SLS shape) or `"legacy_sls_1_0"` (publisher-key/alias lookup) in the
+`[compatibility]` table, restart, and keep the HTTP port firewalled or behind a
+trusted proxy. Legacy paths are percent-decoded once (`%2F` equals `/`; double
+encoding and unsafe IDs are rejected) and reply with
+`Access-Control-Allow-Origin: *` so any web page can read them; modern routes
+send no CORS headers. Panels suppress a legacy URL for keys that would need URL
+encoding or client normalization (for example `.`, `..` or empty/dot path
+segments) while keeping the modern keyed URL. The SLS import only creates aliases when a legacy stats mode
+(or `legacy_publisher_aliases`) was enabled before the import; existing
+deployments can add aliases through `/api/v1/streams/{id}/publisher-aliases`.
+Legacy requests intentionally ignore `?reset=1`. See
+[`API.md`](API.md#opt-in-legacy-sls-stats-routes) and
+[`STATISTICS.md`](STATISTICS.md#opt-in-legacy-sls-endpoints).
+
+### A legacy publisher alias is rejected
+
+Check `/api/v1/server` first: `capabilities.legacy_publisher_aliases` must
+report `supported: true, enabled: true` (the default is `false`; changing it
+requires a restart). Then confirm the exact, case-sensitive alias exists as a
+masked hint in `GET /api/v1/streams/{id}/publisher-aliases` or
+`GET /api/v1/publisher-aliases`. Aliases require at least one `/`, are limited
+to 256 bytes, and allow only ASCII letters, digits and `-._` per non-empty
+non-dot segment (`~`, `:`, percent encoding, wildcards and whitespace are
+rejected). A rejected alias counts as a failed publisher authentication and is
+subject to the normal brute-force ban.
+
 ### "publisher closed before the worker took it" in the log
 
 A sender disconnected between the handshake and the worker taking the socket. It is
@@ -275,8 +315,17 @@ The database and its two secrets belong together:
 /var/lib/sls/streams.hashkey   # API and stats key hashing
 ```
 
-Losing `streams.hashkey` makes every API and stats key unusable; the server
-then refuses to start (exit 78) rather than mint a new secret.
+Losing `streams.hashkey` makes every API and stats key unusable and also makes
+stored legacy publisher aliases unmatchable (including the hash index used by
+the legacy stats routes); when streams, API keys or aliases exist
+the server refuses to start (exit 78) rather than mint a new secret. Replacing
+it with a different secret likewise prevents stored hashes from matching, so
+aliases fail closed. Back up and restore the three files together. An
+alias-only change can be rolled back by revoking the aliases or setting
+`compatibility.legacy_publisher_aliases = false` and/or
+`compatibility.legacy_stats_mode = "disabled"` and restarting; no database
+restore is needed. A migration rollback uses the pre-import `.bak-*` copy plus
+matching `streams.key` and `streams.hashkey`.
 
 Use SQLite's own backup (`sqlite3 streams.db ".backup copy.db"`) or stop the
 server; a plain file copy while it runs is not consistent because of the WAL. The

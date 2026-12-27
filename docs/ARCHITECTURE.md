@@ -111,7 +111,12 @@ shutdown, so a reused port cannot authorise anything.
 ## 6. Control plane
 
 - **Auth snapshot**: `ArcSwap<AuthSnapshot>`, rebuilt after every write and by
-  `PRAGMA data_version` polling. The media path only ever reads it.
+  `PRAGMA data_version` polling. The media path only ever reads it. With legacy
+  compatibility enabled, `publisher_aliases` rows are indexed by exact
+  HMAC-SHA-256 digest to the canonical `Arc<StreamDef>`; the regular publisher
+  lookup wins first and disabled snapshots skip alias hashing entirely. No
+  database query runs per publisher handshake or media packet, and alias CRUD
+  swaps a fresh snapshot after its transaction commits.
 - **SQLite**: one connection behind a mutex, WAL, `busy_timeout`, foreign keys on.
   Fail-closed: a missing, unreadable or corrupt database aborts startup with exit
   78 instead of falling back to `/tmp`.
@@ -123,6 +128,15 @@ shutdown, so a reused port cannot authorise anything.
   (`api.player_key_as_stats_key`). Generated publisher keys are
   `live_…`, generated player keys `play_…`. A wrong
   key and an unknown stream both answer 404, so a probe learns nothing.
+  Opt-in `compatibility.legacy_stats_mode` routes reuse the same
+  `AuthSnapshot` indexes: player keys and canonical publisher keys are resolved
+  as O(1) digest lookups, and both modes resolve stored legacy aliases from
+  the same digest-indexed alias map (independent of alias authentication). They
+  add no SQLite query per request and no database lookup on the media path;
+  their path safety and modern-selector precedence are checked before lookup.
+  Access-log rows for all `/stats/...` paths record `/stats` only, and the
+  precomputed response adapters (`stats.rs`) keep the modern serializers
+  untouched.
 
 ### What a statistics request touches
 

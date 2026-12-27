@@ -7,6 +7,7 @@
 
 use rusqlite::Connection;
 use server::auth::{Auth, BruteForce};
+use server::config::LegacyStatsMode;
 use server::db::{AuthSnapshot, DbError, Permissions, Store};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,6 +99,10 @@ fn an_sls_database_is_imported_once_and_only_read() {
     assert!(report.imported_sls);
     assert_eq!(report.streams, 3, "three publishers");
     assert_eq!(report.api_keys, 1);
+    assert_eq!(
+        report.legacy_aliases_imported, 0,
+        "disabled mode imports no aliases"
+    );
     assert!(
         report.backup.is_some(),
         "a backup must exist before the import"
@@ -241,6 +246,119 @@ fn an_sls_database_is_imported_once_and_only_read() {
         "the import marker must prevent a second run"
     );
     assert_eq!(store2.snapshot().len(), 3);
+}
+
+#[test]
+fn enabled_compatibility_imports_legacy_publisher_ids_as_aliases_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let (store, report) =
+        Store::open_with_compatibility(&path, false, true, true, None, true).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(report.legacy_aliases_imported, 2);
+    assert!(report.backup.as_ref().is_some_and(|p| p.exists()));
+
+    let snapshot = store.snapshot();
+    let auth = auth_for(Arc::clone(&snapshot));
+    let ip = "127.0.0.1".parse().unwrap();
+    for old in ["publish/live/feed1", "publish/live/feed2"] {
+        match auth.publisher(old, ip, Instant::now()) {
+            server::auth::PublisherAuth::Accepted {
+                stream_id,
+                publisher_key,
+                ..
+            } => {
+                let stream = snapshot
+                    .streams()
+                    .iter()
+                    .find(|s| s.id == stream_id)
+                    .unwrap();
+                assert_eq!(publisher_key, stream.publisher_key);
+                assert!(!publisher_key.contains('/'));
+                assert_eq!(stream.name.as_deref(), Some(old));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(matches!(
+        auth.publisher("live_existing_token", ip, Instant::now()),
+        server::auth::PublisherAuth::Accepted { .. }
+    ));
+    assert_eq!(
+        snapshot
+            .streams()
+            .iter()
+            .find(|s| s.publisher_key == "live_existing_token")
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("live_existing_token")
+    );
+    let feed1 = snapshot
+        .streams()
+        .iter()
+        .find(|s| s.name.as_deref() == Some("publish/live/feed1"))
+        .unwrap();
+    assert_eq!(store.list_publisher_aliases(feed1.id).unwrap().len(), 1);
+
+    drop(store);
+    let (reopened, report2) =
+        Store::open_with_compatibility(&path, false, true, true, None, true).unwrap();
+    assert!(!report2.imported_sls);
+    assert_eq!(report2.legacy_aliases_imported, 0);
+    assert_eq!(
+        reopened.list_publisher_aliases(feed1.id).unwrap().len(),
+        1,
+        "a restart must not duplicate aliases"
+    );
+}
+
+/// Every object of a database with its definition.
+fn schema(path: &std::path::Path) -> Vec<(String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+        .unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn unsupported_legacy_id_leaves_the_database_to_the_old_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO stream_ids (publisher, player, description) \
+         VALUES ('unsupported,id', 'play/unsupported', NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = schema(&path);
+    let err = Store::open_with_compatibility(&path, false, true, true, None, true).unwrap_err();
+    assert!(matches!(err, DbError::Invalid(_)), "{err}");
+    assert!(
+        err.to_string()
+            .contains("cannot be imported as a legacy alias"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("unsupported,id"), "{err}");
+    // The old server could go on with this file: no table was added or renamed.
+    assert_eq!(schema(&path), before);
+    let backups = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".bak-")
+        })
+        .count();
+    assert_eq!(backups, 0);
+    // Disabled compatibility preserves the original migration behavior.
+    let (_store, report) = Store::open(&path, false, true, false, None).unwrap();
+    assert!(report.imported_sls);
 }
 
 #[test]
@@ -713,12 +831,50 @@ fn an_api_key_can_be_created_and_deleted() {
 }
 
 #[test]
+fn check_names_every_id_the_alias_import_would_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DELETE FROM stream_ids; \
+         INSERT INTO stream_ids (id, publisher, player) VALUES \
+         (11, 'token', 'token'), (12, 'app/fine', 'play_fine'), \
+         (13, 'app/colon:id', 'play_colon'), (14, 'app/same', 'app/same'), \
+         (15, 'app/first', 'play_first'), (16, 'other', 'app/first');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let checked = server::db::check(&path, false, true, true).unwrap_err();
+    let text = checked.to_string();
+    for row in ["row 13 ", "row 14 ", "row 15 "] {
+        assert!(text.contains(row), "{text}");
+    }
+    for row in ["row 11 ", "row 12 ", "row 16 "] {
+        assert!(!text.contains(row), "{text}");
+    }
+    for id in ["app/colon:id", "app/same", "app/first"] {
+        assert!(!text.contains(id), "{text}");
+    }
+    // The start stops at the same rows, and changes nothing.
+    let refused = Store::open_with_compatibility(&path, false, true, false, None, true);
+    assert_eq!(refused.unwrap_err().to_string(), text);
+
+    // Without aliases nothing is in the way: every player keeps its stream.
+    assert!(server::db::check(&path, false, true, false).is_ok());
+    let (store, report) = Store::open(&path, false, true, false, None).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(store.snapshot().streams().len(), 6);
+}
+
+#[test]
 fn check_reads_and_never_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.db");
     sls_fixture(&path);
 
-    let report = server::db::check(&path, false, true).unwrap();
+    let report = server::db::check(&path, false, true, true).unwrap();
     assert!(report.sls_import_pending);
     assert_eq!(report.sls_publishers, 3);
     assert_eq!(report.sls_api_keys, 1);
@@ -754,11 +910,15 @@ fn check_reports_a_missing_database_without_creating_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("absent.db");
     assert!(matches!(
-        server::db::check(&path, false, true),
+        server::db::check(&path, false, true, false),
         Err(DbError::Missing { .. })
     ));
     assert!(!path.exists());
-    assert!(server::db::check(&path, true, true).unwrap().would_create);
+    assert!(
+        server::db::check(&path, true, true, false)
+            .unwrap()
+            .would_create
+    );
     assert!(!path.exists(), "check must not create the file");
 }
 
@@ -954,4 +1114,45 @@ fn a_failed_sls_import_is_rolled_back_and_can_be_retried() {
     assert!(report.imported_sls);
     assert_eq!(report.streams, 3);
     assert_eq!(store.snapshot().streams().len(), 3);
+}
+
+#[test]
+fn legacy_stats_modes_import_aliases_for_stats_without_enabling_alias_auth() {
+    for mode in [LegacyStatsMode::LegacySls15, LegacyStatsMode::LegacySls10] {
+        imports_aliases_for_stats_only(mode);
+    }
+}
+
+fn imports_aliases_for_stats_only(mode: LegacyStatsMode) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let (store, report) =
+        Store::open_with_legacy_compatibility(&path, false, true, true, None, false, mode).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(report.legacy_aliases_imported, 2);
+    assert!(report.backup.as_ref().is_some_and(|p| p.exists()));
+    let snapshot = store.snapshot();
+    assert!(
+        snapshot
+            .stream_by_legacy_publisher_alias_for_stats("publish/live/feed1")
+            .is_some(),
+        "the legacy stats route resolves the imported alias"
+    );
+    let auth = auth_for(Arc::clone(&snapshot));
+    assert!(matches!(
+        auth.publisher(
+            "publish/live/feed1",
+            "127.0.0.1".parse().unwrap(),
+            Instant::now()
+        ),
+        server::auth::PublisherAuth::UnknownKey
+    ));
+    assert!(!stats_resolves(&auth, "publish/live/feed1", true));
+    drop(store);
+    let (reopened, report2) =
+        Store::open_with_legacy_compatibility(&path, false, true, true, None, false, mode).unwrap();
+    assert!(!report2.imported_sls);
+    assert_eq!(report2.legacy_aliases_imported, 0);
+    assert_eq!(reopened.list_all_publisher_aliases().unwrap().len(), 2);
 }

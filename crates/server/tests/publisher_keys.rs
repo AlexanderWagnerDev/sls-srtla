@@ -22,14 +22,34 @@ fn free_port() -> u16 {
 
 /// Start a server with one stream whose publisher key is `key`.
 fn server_with(key: &str) -> (server::runtime::Server, SocketAddr) {
+    server_with_alias(key, None, false)
+}
+
+fn server_with_alias(
+    key: &str,
+    alias: Option<&str>,
+    compatibility_enabled: bool,
+) -> (server::runtime::Server, SocketAddr) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.db");
-    let (store, _) = server::db::Store::open(&path, true, false, false, None).unwrap();
-    store
+    let (store, _) = server::db::Store::open_with_compatibility(
+        &path,
+        true,
+        false,
+        false,
+        None,
+        compatibility_enabled,
+    )
+    .unwrap();
+    let (id, _) = store
         .create_stream(key, None, None, None, None, 1, None, None)
         .unwrap();
+    if let Some(alias) = alias {
+        store.create_publisher_alias(id, alias).unwrap();
+    }
 
     let mut config = server::config::Config::default();
+    config.compatibility.legacy_publisher_aliases = compatibility_enabled;
     config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
     config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
     config.srtla.enabled = false;
@@ -162,6 +182,63 @@ fn a_token_survives_the_srt_access_control_prefix() {
     }
     let entry = srv.shared().registry.all().into_iter().next().unwrap();
     assert_eq!(entry.publisher_key, "live_hsgif789");
+    drop(publisher);
+    srv.shutdown();
+}
+
+#[test]
+fn disabled_compatibility_does_not_accept_an_alias_but_keeps_the_regular_key() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = server_with_alias("live_regular", Some("srt-handy/live_123456"), false);
+    assert!(connect(addr, "srt-handy/live_123456").is_err());
+    let publisher = connect(addr, "live_regular").expect("the regular key still publishes");
+    drop(publisher);
+    srv.shutdown();
+}
+
+#[test]
+fn an_enabled_alias_publishes_the_canonical_stream_exact_case_and_access_control() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = server_with_alias("live_canonical", Some("srt-handy/live_123456"), true);
+    assert!(connect(addr, "SRT-HANDY/live_123456").is_err());
+    assert!(connect(addr, "srt-handy//live_123456").is_err());
+    assert!(connect(addr, "srt-handy/live_other").is_err());
+    let publisher = connect(addr, "srt-handy/live_123456").expect("the alias must publish");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while srv.shared().registry.live_count() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let entries = srv.shared().registry.all();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the alias must not create a parallel stream"
+    );
+    assert_eq!(entries[0].publisher_key, "live_canonical");
+    drop(publisher);
+    srv.shutdown();
+
+    let (wrapped_srv, wrapped_addr) =
+        server_with_alias("live_canonical", Some("srt-handy/live_123456"), true);
+    let wrapped = connect(wrapped_addr, "#!::r=srt-handy/live_123456,m=publish")
+        .expect("supported SRT access control must resolve the alias");
+    drop(wrapped);
+    wrapped_srv.shutdown();
+}
+
+#[test]
+fn a_revoked_alias_stops_authenticating_while_the_canonical_key_remains() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = server_with_alias("live_canonical", Some("group/stream1"), true);
+    let id = srv.shared().store.snapshot().streams()[0].id;
+    let alias = srv.shared().store.list_publisher_aliases(id).unwrap()[0].id;
+    srv.shared()
+        .store
+        .delete_publisher_alias(id, alias)
+        .unwrap();
+    srv.shared().auth.reload(srv.shared().store.snapshot());
+    assert!(connect(addr, "group/stream1").is_err());
+    let publisher = connect(addr, "live_canonical").expect("regular key stays valid");
     drop(publisher);
     srv.shutdown();
 }

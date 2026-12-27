@@ -30,6 +30,8 @@ pub struct Config {
     pub server: ServerConfig,
     /// Bitrate and player limits applied to every stream unless overridden.
     pub limits: LimitsConfig,
+    /// Optional compatibility with legacy publisher stream IDs.
+    pub compatibility: CompatibilityConfig,
 }
 
 impl Default for Config {
@@ -42,7 +44,53 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
             limits: LimitsConfig::default(),
+            compatibility: CompatibilityConfig::default(),
         }
+    }
+}
+
+/// Compatibility with path-based publisher stream IDs from legacy SLS senders.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompatibilityConfig {
+    /// Resolve stored aliases only after the regular publisher key did not match.
+    /// Changing this switch takes effect after a restart; alias CRUD is immediate.
+    pub legacy_publisher_aliases: bool,
+    /// Opt-in, unauthenticated legacy stats routes. Disabled by default and
+    /// restart-level, like the publisher alias switch.
+    pub legacy_stats_mode: LegacyStatsMode,
+}
+
+/// Which legacy SLS statistics endpoint is served on `/stats/{id}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyStatsMode {
+    /// Modern authenticated stats routes only.
+    #[default]
+    Disabled,
+    /// SLS 1.5.2: `/stats/{player_id}` and `?legacy=1`.
+    #[serde(rename = "legacy_sls_1_5")]
+    LegacySls15,
+    /// SLS 1.0.1: `/stats/{publisher_id}`.
+    #[serde(rename = "legacy_sls_1_0")]
+    LegacySls10,
+}
+
+impl LegacyStatsMode {
+    /// Stable name used in `/api/v1/server` capabilities and docs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::LegacySls15 => "legacy_sls_1_5",
+            Self::LegacySls10 => "legacy_sls_1_0",
+        }
+    }
+
+    /// Whether a legacy stats endpoint is active.
+    #[must_use]
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
     }
 }
 
@@ -667,6 +715,66 @@ mod tests {
     fn unknown_keys_are_rejected() {
         let err = toml::from_str::<Config>("[api]\nnot_a_key = 1\n").unwrap_err();
         assert!(err.to_string().contains("not_a_key"), "{err}");
+    }
+
+    #[test]
+    fn legacy_publisher_aliases_are_disabled_unless_explicitly_enabled() {
+        let disabled = toml::from_str::<Config>("").unwrap();
+        assert!(!disabled.compatibility.legacy_publisher_aliases);
+        let enabled =
+            toml::from_str::<Config>("[compatibility]\nlegacy_publisher_aliases = true\n").unwrap();
+        assert!(enabled.compatibility.legacy_publisher_aliases);
+        let roundtrip = toml::from_str::<Config>(&toml::to_string(&enabled).unwrap()).unwrap();
+        assert!(roundtrip.compatibility.legacy_publisher_aliases);
+    }
+
+    #[test]
+    fn legacy_stats_mode_defaults_to_disabled_and_parses_only_supported_modes() {
+        let default = toml::from_str::<Config>("").unwrap();
+        assert_eq!(
+            default.compatibility.legacy_stats_mode,
+            LegacyStatsMode::Disabled
+        );
+        for (text, mode) in [
+            ("disabled", LegacyStatsMode::Disabled),
+            ("legacy_sls_1_5", LegacyStatsMode::LegacySls15),
+            ("legacy_sls_1_0", LegacyStatsMode::LegacySls10),
+        ] {
+            let parsed = toml::from_str::<Config>(&format!(
+                "[compatibility]\nlegacy_stats_mode = \"{text}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(parsed.compatibility.legacy_stats_mode, mode);
+            let roundtrip = toml::from_str::<Config>(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(roundtrip.compatibility.legacy_stats_mode, mode);
+        }
+        assert_eq!(LegacyStatsMode::default().as_str(), "disabled");
+        assert_eq!(LegacyStatsMode::LegacySls15.as_str(), "legacy_sls_1_5");
+        assert_eq!(LegacyStatsMode::LegacySls10.as_str(), "legacy_sls_1_0");
+        assert!(!LegacyStatsMode::Disabled.is_enabled());
+        assert!(LegacyStatsMode::LegacySls15.is_enabled());
+        assert!(
+            toml::from_str::<Config>("[compatibility]\nlegacy_stats_mode = \"unknown\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_publisher_aliases_and_stats_modes_can_be_set_independently() {
+        let config = toml::from_str::<Config>(
+            "[compatibility]\nlegacy_publisher_aliases = false\nlegacy_stats_mode = \"legacy_sls_1_5\"\n",
+        )
+        .unwrap();
+        assert!(!config.compatibility.legacy_publisher_aliases);
+        assert_eq!(
+            config.compatibility.legacy_stats_mode,
+            LegacyStatsMode::LegacySls15
+        );
+        let old =
+            toml::from_str::<Config>("[compatibility]\nlegacy_publisher_aliases = true\n").unwrap();
+        assert_eq!(
+            old.compatibility.legacy_stats_mode,
+            LegacyStatsMode::Disabled
+        );
     }
 
     #[test]

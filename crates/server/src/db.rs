@@ -13,13 +13,14 @@
 //!    `AuthSnapshot`; this module owns the single writer.
 
 use crate::audit::AuditLog;
+use crate::config::LegacyStatsMode;
 use crate::secret::{self, API_PREFIX, GeneratedKey, STATS_PREFIX, SecretBox, SecretError};
 use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Schema version this binary understands.
@@ -95,6 +96,17 @@ impl PlayerKey {
     }
 }
 
+/// Upper bound on aliases kept for one stream.
+pub const MAX_PUBLISHER_ALIASES_PER_STREAM: usize = 64;
+
+/// A stored legacy publisher alias, safe for management responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublisherAlias {
+    pub id: i64,
+    pub alias_hint: String,
+    pub created_at: String,
+}
+
 impl StreamDef {
     /// Whether the definition has a player key with this value.
     #[must_use]
@@ -160,8 +172,26 @@ pub struct AuthSnapshot {
     api_keys: Vec<(String, ApiKey)>,
     /// What a presented stats key resolves to, see [`StatsIndex`].
     stats_index: StatsIndex,
+    /// Whether legacy publisher aliases are consulted after regular keys miss.
+    legacy_publisher_aliases_enabled: bool,
+    /// Whether the legacy `/stats/{id}` routes may resolve stored aliases
+    /// without enabling alias authentication.
+    legacy_stats_publisher_aliases_enabled: bool,
+    /// Exact, case-sensitive alias digests resolving to canonical streams.
+    legacy_publisher_aliases: HashMap<secret::KeyDigest, LegacyAliasTarget>,
+    /// Stored rows retained so a hasher or stream rebuild can reindex them.
+    legacy_publisher_alias_rows: Vec<(i64, i64, String)>,
     /// `PRAGMA data_version` at the time of the snapshot.
     pub data_version: i64,
+    /// Position in the order the store built its snapshots, so that a late
+    /// publication cannot put an older one back (see `Auth::reload`).
+    pub(crate) generation: u64,
+}
+
+#[derive(Debug)]
+struct LegacyAliasTarget {
+    id: i64,
+    stream: Arc<StreamDef>,
 }
 
 /// Streams by the keyed hash of every key `/stats` accepts.
@@ -174,8 +204,11 @@ pub struct AuthSnapshot {
 struct StatsIndex {
     /// Stream stats keys and the players' own stats keys.
     stats_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
-    /// The player keys themselves (`api.player_key_as_stats_key`).
+    /// The player keys themselves (`api.player_key_as_stats_key` and the
+    /// SLS 1.5.2 legacy stats lookup).
     player_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
+    /// Canonical publisher keys for O(1) stats lookups.
+    publisher_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
 }
 
 impl StatsIndex {
@@ -186,6 +219,9 @@ impl StatsIndex {
             if let Some(digest) = secret::parse_digest(&stream.stats_key_hash) {
                 index.stats_keys.insert(digest, Arc::clone(stream));
             }
+            index
+                .publisher_keys
+                .insert(hasher.digest(&stream.publisher_key), Arc::clone(stream));
         }
         for stream in streams {
             for player in &stream.player_keys {
@@ -212,7 +248,12 @@ impl Default for AuthSnapshot {
             player_stats_keys: Vec::new(),
             api_keys: Vec::new(),
             stats_index: StatsIndex::default(),
+            legacy_publisher_aliases_enabled: false,
+            legacy_stats_publisher_aliases_enabled: false,
+            legacy_publisher_aliases: HashMap::new(),
+            legacy_publisher_alias_rows: Vec::new(),
             data_version: 0,
+            generation: 0,
         }
     }
 }
@@ -229,6 +270,7 @@ impl AuthSnapshot {
     pub fn with_hasher(mut self, hasher: Arc<secret::KeyHasher>) -> Self {
         self.hasher = hasher;
         self.stats_index = StatsIndex::build(&self.hasher, &self.streams);
+        self.rebuild_legacy_publisher_aliases();
         self
     }
 
@@ -245,6 +287,53 @@ impl AuthSnapshot {
             .iter()
             .find(|s| s.publisher_key == key)
             .map(Arc::as_ref)
+    }
+
+    /// Find a stream by its canonical publisher key through the precomputed
+    /// digest index (O(1), no scan over streams).
+    #[must_use]
+    pub fn stream_by_publisher_indexed(&self, key: &str) -> Option<&StreamDef> {
+        self.stats_index
+            .publisher_keys
+            .get(&self.hasher.digest(key))
+            .map(Arc::as_ref)
+    }
+
+    /// Find a stream by one of its player keys through the precomputed digest
+    /// index. Used by the SLS 1.5.2 legacy stats lookup.
+    #[must_use]
+    pub fn stream_by_player_key_indexed(&self, key: &str) -> Option<&StreamDef> {
+        self.stats_index
+            .player_keys
+            .get(&self.hasher.digest(key))
+            .map(Arc::as_ref)
+    }
+
+    /// Find a stream by an exact legacy publisher alias and return its row id too.
+    /// Disabled compatibility returns before hashing or touching the index.
+    #[must_use]
+    pub fn stream_by_legacy_publisher_alias(&self, key: &str) -> Option<(i64, &StreamDef)> {
+        if !self.legacy_publisher_aliases_enabled {
+            return None;
+        }
+        let digest = self.hasher.digest(key);
+        self.legacy_publisher_aliases
+            .get(&digest)
+            .map(|target| (target.id, target.stream.as_ref()))
+    }
+
+    /// Resolve a legacy publisher alias for the opt-in legacy stats routes.
+    /// This is gated by `legacy_stats_mode`, independent of whether
+    /// aliases are accepted as publisher credentials.
+    #[must_use]
+    pub fn stream_by_legacy_publisher_alias_for_stats(&self, key: &str) -> Option<&StreamDef> {
+        if !self.legacy_stats_publisher_aliases_enabled {
+            return None;
+        }
+        let digest = self.hasher.digest(key);
+        self.legacy_publisher_aliases
+            .get(&digest)
+            .map(|target| target.stream.as_ref())
     }
 
     /// Find a stream by one of its player keys.
@@ -353,7 +442,54 @@ impl AuthSnapshot {
             .collect();
         self.streams = streams.into_iter().map(Arc::new).collect();
         self.stats_index = StatsIndex::build(&self.hasher, &self.streams);
+        self.rebuild_legacy_publisher_aliases();
         self
+    }
+
+    /// Replace the exact legacy alias rows. Each tuple is stream id, alias id
+    /// and the stored HMAC-SHA-256 hex; no plaintext alias enters a snapshot.
+    #[must_use]
+    pub fn with_legacy_publisher_aliases(
+        mut self,
+        enabled: bool,
+        rows: Vec<(i64, i64, String)>,
+    ) -> Self {
+        self.legacy_publisher_aliases_enabled = enabled;
+        self.legacy_publisher_alias_rows = if enabled { rows } else { Vec::new() };
+        self.rebuild_legacy_publisher_aliases();
+        self
+    }
+
+    /// Enable alias resolution only for the legacy stats modes. It does not
+    /// enable alias authentication.
+    #[must_use]
+    pub fn with_legacy_stats_publisher_aliases(mut self, rows: Vec<(i64, i64, String)>) -> Self {
+        self.legacy_stats_publisher_aliases_enabled = true;
+        self.legacy_publisher_alias_rows = rows;
+        self.rebuild_legacy_publisher_aliases();
+        self
+    }
+
+    fn rebuild_legacy_publisher_aliases(&mut self) {
+        self.legacy_publisher_aliases.clear();
+        if !(self.legacy_publisher_aliases_enabled || self.legacy_stats_publisher_aliases_enabled) {
+            return;
+        }
+        for (stream_id, alias_id, hash) in &self.legacy_publisher_alias_rows {
+            let Some(stream) = self.streams.iter().find(|s| s.id == *stream_id) else {
+                continue;
+            };
+            let Some(digest) = secret::parse_digest(hash) else {
+                continue;
+            };
+            self.legacy_publisher_aliases.insert(
+                digest,
+                LegacyAliasTarget {
+                    id: *alias_id,
+                    stream: Arc::clone(stream),
+                },
+            );
+        }
     }
 
     /// Add one API key.
@@ -412,6 +548,8 @@ pub struct OpenReport {
     pub streams: usize,
     /// Number of API keys after the import.
     pub api_keys: usize,
+    /// Legacy publisher aliases written during the SLS import.
+    pub legacy_aliases_imported: usize,
     /// Backup file written before the import.
     pub backup: Option<PathBuf>,
     /// A freshly generated admin key, to be printed exactly once.
@@ -443,11 +581,13 @@ pub struct CheckReport {
 ///
 /// # Errors
 /// Same conditions as [`Store::open`]: a missing file (unless it would be
-/// created), corruption, or a schema newer than this binary.
+/// created), corruption, a schema newer than this binary, or, with
+/// `import_legacy_aliases`, SLS publisher ids the pending import would refuse.
 pub fn check(
     path: &Path,
     create_if_missing: bool,
     import_sls: bool,
+    import_legacy_aliases: bool,
 ) -> Result<CheckReport, DbError> {
     if !path.exists() {
         if create_if_missing {
@@ -519,6 +659,9 @@ pub fn check(
         sls_api_keys: 0,
     };
     if sls_import_pending {
+        if import_legacy_aliases {
+            ensure_sls_aliases_importable(&conn)?;
+        }
         report.sls_publishers = conn.query_row(
             "SELECT COUNT(DISTINCT publisher) FROM stream_ids",
             [],
@@ -545,11 +688,20 @@ pub struct Store {
     /// Hashes API and stats keys; its secret lives next to the database.
     hasher: Arc<secret::KeyHasher>,
     snapshot: arc_swap::ArcSwap<AuthSnapshot>,
+    /// Restart-level compatibility switch; alias rows live in SQLite either way.
+    legacy_publisher_aliases_enabled: AtomicBool,
+    /// Restart-level legacy stats mode selected at startup.
+    legacy_stats_mode: LegacyStatsMode,
     /// The active webhook rows, so that an event on a media thread neither
     /// waits for the database lock nor reads the disk.
     webhooks: arc_swap::ArcSwap<Vec<Arc<WebhookRow>>>,
     /// The last read of the webhook rows failed, so `webhooks` may be outdated.
     webhooks_stale: AtomicBool,
+    /// The last rebuild of `snapshot` failed, so a committed change (a revoked
+    /// alias, say) may be missing from it.
+    auth_stale: AtomicBool,
+    /// Counts the snapshots built, see [`AuthSnapshot::generation`].
+    auth_generation: AtomicU64,
 }
 
 /// An active webhook as stored, its secret still encrypted.
@@ -586,6 +738,52 @@ impl Store {
         import_sls: bool,
         backup_before_import: bool,
         admin_key_file: Option<&Path>,
+    ) -> Result<(Arc<Self>, OpenReport), DbError> {
+        Self::open_with_compatibility(
+            path,
+            create_if_missing,
+            import_sls,
+            backup_before_import,
+            admin_key_file,
+            false,
+        )
+    }
+
+    /// Open the database with the restart-level legacy alias compatibility mode.
+    ///
+    /// # Errors
+    /// Same as [`Store::open`].
+    pub fn open_with_compatibility(
+        path: &Path,
+        create_if_missing: bool,
+        import_sls: bool,
+        backup_before_import: bool,
+        admin_key_file: Option<&Path>,
+        legacy_publisher_aliases: bool,
+    ) -> Result<(Arc<Self>, OpenReport), DbError> {
+        Self::open_with_legacy_compatibility(
+            path,
+            create_if_missing,
+            import_sls,
+            backup_before_import,
+            admin_key_file,
+            legacy_publisher_aliases,
+            LegacyStatsMode::Disabled,
+        )
+    }
+
+    /// Open the database with the restart-level legacy stat and alias modes.
+    ///
+    /// # Errors
+    /// Same as [`Store::open`].
+    pub fn open_with_legacy_compatibility(
+        path: &Path,
+        create_if_missing: bool,
+        import_sls: bool,
+        backup_before_import: bool,
+        admin_key_file: Option<&Path>,
+        legacy_publisher_aliases: bool,
+        legacy_stats_mode: LegacyStatsMode,
     ) -> Result<(Arc<Self>, OpenReport), DbError> {
         let existed = path.exists();
         if !existed {
@@ -631,15 +829,20 @@ impl Store {
         let had_own_schema = table_exists(&conn, "schema_meta")?;
         let (hasher, hasher_created) = secret::KeyHasher::from_key_file(&hash_key_path, true)?;
         if hasher_created && had_own_schema {
-            let keys: i64 = conn.query_row(
+            let stored_keys: i64 = conn.query_row(
                 "SELECT (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM streams)",
                 [],
                 |r| r.get(0),
             )?;
-            if keys > 0 {
+            let aliases: i64 = if table_exists(&conn, "publisher_aliases")? {
+                conn.query_row("SELECT COUNT(*) FROM publisher_aliases", [], |r| r.get(0))?
+            } else {
+                0
+            };
+            if stored_keys + aliases > 0 {
                 let _ = std::fs::remove_file(&hash_key_path);
                 return Err(DbError::Invalid(format!(
-                    "{} is missing but {} already holds API or stats keys hashed with it; \
+                    "{} is missing but {} already holds API, stats or publisher alias keys hashed with it; \
                      restore the file from the backup of this database",
                     hash_key_path.display(),
                     path.display()
@@ -653,6 +856,7 @@ impl Store {
             imported_sls: false,
             streams: 0,
             api_keys: 0,
+            legacy_aliases_imported: 0,
             backup: None,
             admin_key: None,
         };
@@ -682,6 +886,15 @@ impl Store {
         };
 
         if import_sls && has_sls && !already_imported && user_version == 0 {
+            // Both legacy stats modes resolve the old publisher paths. Store
+            // those aliases for them too, while only the alias switch enables
+            // alias authentication.
+            let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
+            // Before anything is written: a refused database stays usable by
+            // the old server, down to its own `access_logs` table.
+            if import_legacy_aliases {
+                ensure_sls_aliases_importable(&conn)?;
+            }
             if backup_before_import && existed {
                 report.backup = Some(backup_database(path)?);
             }
@@ -690,7 +903,7 @@ impl Store {
             // (a corrupt row, a full disk) must leave the SLS database as it was,
             // so the next start retries instead of tripping over a half import.
             let tx = conn.unchecked_transaction()?;
-            let (streams, keys) = import_sls_rows(&tx, &hasher)?;
+            let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, import_legacy_aliases)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
                 params![IMPORT_MARKER, format!("sls-imported:{streams}:{keys}")],
@@ -702,9 +915,11 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             report.imported_sls = true;
+            report.legacy_aliases_imported = aliases;
             tracing::info!(
                 streams,
                 api_keys = keys,
+                legacy_aliases = aliases,
                 "imported the SLS database into the server schema"
             );
         } else {
@@ -768,8 +983,12 @@ impl Store {
             path: path.to_path_buf(),
             hasher,
             snapshot: arc_swap::ArcSwap::from_pointee(AuthSnapshot::default()),
+            legacy_publisher_aliases_enabled: AtomicBool::new(legacy_publisher_aliases),
+            legacy_stats_mode,
             webhooks: arc_swap::ArcSwap::default(),
             webhooks_stale: AtomicBool::new(false),
+            auth_stale: AtomicBool::new(false),
+            auth_generation: AtomicU64::new(0),
         });
         // The snapshot must be built *after* the admin key insert above, otherwise
         // the first start would hand out a key that the running process cannot
@@ -797,9 +1016,23 @@ impl Store {
         self.webhooks_stale.load(Ordering::Relaxed)
     }
 
-    /// Rebuild the snapshot of streams and keys; the previous one stays on error.
+    /// Whether the snapshot of streams and keys still has to be built again.
+    #[must_use]
+    pub fn auth_stale(&self) -> bool {
+        self.auth_stale.load(Ordering::Relaxed)
+    }
+
+    /// Rebuild the snapshot of streams and keys; the previous one stays on error
+    /// and is marked stale, so the maintenance tick tries again.
     fn reload_auth(&self) -> Result<(), DbError> {
+        // Held to the end: snapshots are built, numbered and marked in one order.
         let conn = self.conn.lock();
+        let built = self.build_auth(&conn);
+        self.auth_stale.store(built.is_err(), Ordering::Relaxed);
+        built
+    }
+
+    fn build_auth(&self, conn: &Connection) -> Result<(), DbError> {
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
 
         let mut streams: Vec<StreamDef> = Vec::new();
@@ -884,17 +1117,67 @@ impl Store {
             rows.collect::<Result<_, _>>()?
         };
 
+        let legacy_publisher_aliases_enabled = self
+            .legacy_publisher_aliases_enabled
+            .load(Ordering::Relaxed);
+        let legacy_stats_publisher_aliases_enabled = self.legacy_stats_mode.is_enabled();
+        let legacy_publisher_alias_rows: Vec<(i64, i64, String)> =
+            if legacy_publisher_aliases_enabled || legacy_stats_publisher_aliases_enabled {
+                let mut stmt = conn.prepare(
+                    "SELECT pa.stream_id, pa.id, pa.alias_hash FROM publisher_aliases pa \
+                     JOIN streams s ON s.id = pa.stream_id WHERE s.active = 1 ORDER BY pa.id",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<Result<_, _>>()?
+            } else {
+                Vec::new()
+            };
+
         let streams: Vec<_> = streams.into_iter().map(Arc::new).collect();
-        self.snapshot.store(Arc::new(AuthSnapshot {
+        let mut snapshot = AuthSnapshot {
             hasher: Arc::clone(&self.hasher),
             stats_index: StatsIndex::build(&self.hasher, &streams),
             streams,
             stats_keys,
             player_stats_keys,
             api_keys,
+            legacy_publisher_aliases_enabled,
+            legacy_stats_publisher_aliases_enabled,
+            legacy_publisher_aliases: HashMap::new(),
+            legacy_publisher_alias_rows,
             data_version,
-        }));
+            generation: self.auth_generation.fetch_add(1, Ordering::Relaxed) + 1,
+        };
+        snapshot.rebuild_legacy_publisher_aliases();
+        self.snapshot.store(Arc::new(snapshot));
         Ok(())
+    }
+
+    /// Set the restart-level legacy alias switch and rebuild the snapshot.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures; the previous switch and snapshot stay on error.
+    pub fn set_legacy_publisher_aliases_enabled(&self, enabled: bool) -> Result<(), DbError> {
+        let previous = self
+            .legacy_publisher_aliases_enabled
+            .swap(enabled, Ordering::Relaxed);
+        if previous == enabled {
+            return Ok(());
+        }
+        if let Err(e) = self.reload_auth() {
+            self.legacy_publisher_aliases_enabled
+                .store(previous, Ordering::Relaxed);
+            let _ = self.reload_auth();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether the snapshot currently consults legacy publisher aliases.
+    #[must_use]
+    pub fn legacy_publisher_aliases_enabled(&self) -> bool {
+        self.legacy_publisher_aliases_enabled
+            .load(Ordering::Relaxed)
     }
 
     /// Current snapshot. Cheap; the media path holds it for the duration of one
@@ -972,9 +1255,46 @@ impl Store {
         stats: GeneratedKey,
         player_keys: &[PlayerKey],
     ) -> Result<(i64, GeneratedKey), DbError> {
+        self.create_stream_with_stats_key_and_aliases(
+            publisher_key,
+            name,
+            description,
+            max_bitrate_kbps,
+            max_players,
+            takeover,
+            passphrase,
+            secrets,
+            stats,
+            player_keys,
+            &[],
+        )
+    }
+
+    /// Create a stream with its player keys and optional legacy publisher aliases
+    /// in one transaction.
+    ///
+    /// # Errors
+    /// Same as [`Store::create_stream_with_stats_key`], plus invalid, duplicate or
+    /// conflicting aliases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_stream_with_stats_key_and_aliases(
+        &self,
+        publisher_key: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        max_bitrate_kbps: Option<u32>,
+        max_players: Option<usize>,
+        takeover: i32,
+        passphrase: Option<&str>,
+        secrets: Option<&SecretBox>,
+        stats: GeneratedKey,
+        player_keys: &[PlayerKey],
+        publisher_aliases: &[String],
+    ) -> Result<(i64, GeneratedKey), DbError> {
         if publisher_key.trim().is_empty() {
             return Err(DbError::Invalid("publisher_key must not be empty".into()));
         }
+        validate_publisher_aliases(publisher_aliases)?;
         let passphrase_enc = seal_passphrase(passphrase, secrets)?;
         // One transaction for the stream and its player keys: a taken player key
         // rolls the stream back instead of leaving it behind without players.
@@ -992,6 +1312,11 @@ impl Store {
             .optional()?;
         if let Some(id) = inactive {
             tx.execute("DELETE FROM player_keys WHERE stream_id = ?1", params![id])?;
+            // A recreated stream never inherits aliases revoked with the old one.
+            tx.execute(
+                "DELETE FROM publisher_aliases WHERE stream_id = ?1",
+                params![id],
+            )?;
         }
         // The publisher key is a credential on the ingest listener: the same
         // text must not be a player or stats key of another stream (docs/API.md).
@@ -1068,6 +1393,21 @@ impl Store {
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
                     DbError::Conflict(format!("player key `{}` already exists", player.key))
+                }
+                other => DbError::Sqlite(other),
+            })?;
+        }
+        for alias in publisher_aliases {
+            let alias_hash = self.hasher.hash(alias);
+            ensure_alias_unused(&tx, &self.hasher, &alias_hash)?;
+            tx.execute(
+                "INSERT INTO publisher_aliases(stream_id, alias_hash, alias_hint) \
+                 VALUES (?1, ?2, ?3)",
+                params![id, alias_hash, secret::publisher_alias_hint(alias)],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
+                    DbError::Conflict("legacy publisher alias already exists".into())
                 }
                 other => DbError::Sqlite(other),
             })?;
@@ -1384,6 +1724,161 @@ impl Store {
             "DELETE FROM player_keys WHERE stream_id = ?1",
             params![stream_id],
         )?;
+        tx.execute(
+            "DELETE FROM publisher_aliases WHERE stream_id = ?1",
+            params![stream_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.reload_auth()?;
+        Ok(())
+    }
+
+    /// List stored legacy publisher aliases for an active stream.
+    ///
+    /// # Errors
+    /// Fails for an unknown or inactive stream, or SQLite failures.
+    pub fn list_publisher_aliases(&self, stream_id: i64) -> Result<Vec<PublisherAlias>, DbError> {
+        let conn = self.conn.lock();
+        let active: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM streams WHERE id = ?1 AND active = 1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.is_none() {
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, alias_hint, created_at FROM publisher_aliases \
+             WHERE stream_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![stream_id], |r| {
+            Ok(PublisherAlias {
+                id: r.get(0)?,
+                alias_hint: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(DbError::from)
+    }
+
+    /// List all stored aliases of active streams in one query. Used by the
+    /// panels so rendering N streams does not issue N alias requests.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
+    pub fn list_all_publisher_aliases(&self) -> Result<Vec<(i64, PublisherAlias)>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT pa.stream_id, pa.id, pa.alias_hint, pa.created_at \
+             FROM publisher_aliases pa \
+             JOIN streams s ON s.id = pa.stream_id \
+             WHERE s.active = 1 ORDER BY pa.stream_id, pa.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                PublisherAlias {
+                    id: r.get(1)?,
+                    alias_hint: r.get(2)?,
+                    created_at: r.get(3)?,
+                },
+            ))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(DbError::from)
+    }
+
+    /// Add one legacy publisher alias to an active stream.
+    ///
+    /// # Errors
+    /// Fails for an invalid, duplicate or conflicting alias, an unknown stream,
+    /// or when the per-stream alias limit is reached.
+    pub fn create_publisher_alias(
+        &self,
+        stream_id: i64,
+        alias: &str,
+    ) -> Result<PublisherAlias, DbError> {
+        secret::validate_legacy_publisher_alias(alias).map_err(DbError::Invalid)?;
+        let alias_hash = self.hasher.hash(alias);
+        let alias_hint = secret::publisher_alias_hint(alias);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM streams WHERE id = ?1 AND active = 1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.is_none() {
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM publisher_aliases WHERE stream_id = ?1",
+            params![stream_id],
+            |r| r.get(0),
+        )?;
+        if count as usize >= MAX_PUBLISHER_ALIASES_PER_STREAM {
+            return Err(DbError::Conflict(format!(
+                "a stream may have at most {MAX_PUBLISHER_ALIASES_PER_STREAM} legacy publisher aliases"
+            )));
+        }
+        ensure_alias_unused(&tx, &self.hasher, &alias_hash)?;
+        tx.execute(
+            "INSERT INTO publisher_aliases(stream_id, alias_hash, alias_hint) \
+             VALUES (?1, ?2, ?3)",
+            params![stream_id, alias_hash, alias_hint],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(_, Some(ref msg)) if msg.contains("UNIQUE") => {
+                DbError::Conflict("legacy publisher alias already exists".into())
+            }
+            other => DbError::Sqlite(other),
+        })?;
+        let id = tx.last_insert_rowid();
+        let created_at: String = tx.query_row(
+            "SELECT created_at FROM publisher_aliases WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.reload_auth()?;
+        Ok(PublisherAlias {
+            id,
+            alias_hint,
+            created_at,
+        })
+    }
+
+    /// Revoke one legacy publisher alias by numeric stream and alias ids.
+    ///
+    /// # Errors
+    /// Fails for an unknown stream or alias, or SQLite failures.
+    pub fn delete_publisher_alias(&self, stream_id: i64, alias_id: i64) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM streams WHERE id = ?1 AND active = 1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.is_none() {
+            return Err(DbError::NotFound(format!("stream {stream_id}")));
+        }
+        let changed = tx.execute(
+            "DELETE FROM publisher_aliases WHERE id = ?1 AND stream_id = ?2",
+            params![alias_id, stream_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!(
+                "publisher alias {alias_id} on stream {stream_id}"
+            )));
+        }
         tx.commit()?;
         drop(conn);
         self.reload_auth()?;
@@ -1800,6 +2295,46 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> 
     Ok(n > 0)
 }
 
+pub(crate) fn validate_publisher_aliases(aliases: &[String]) -> Result<(), DbError> {
+    if aliases.len() > MAX_PUBLISHER_ALIASES_PER_STREAM {
+        return Err(DbError::Invalid(format!(
+            "a stream may have at most {MAX_PUBLISHER_ALIASES_PER_STREAM} legacy publisher aliases"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for alias in aliases {
+        secret::validate_legacy_publisher_alias(alias).map_err(DbError::Invalid)?;
+        if !seen.insert(alias.as_str()) {
+            return Err(DbError::Conflict(
+                "legacy publisher alias is listed twice".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an alias whose digest already belongs to any credential role.
+fn ensure_alias_unused(
+    conn: &Connection,
+    hasher: &secret::KeyHasher,
+    alias_hash: &str,
+) -> Result<(), DbError> {
+    ensure_stats_key_unused(conn, hasher, alias_hash, None)?;
+    // Inactive streams retain their publisher key and can be recreated later;
+    // reject that future collision now.
+    let mut stmt = conn.prepare("SELECT publisher_key FROM streams")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let publisher_key: String = row.get(0)?;
+        if secret::constant_time_eq(&hasher.hash(&publisher_key), alias_hash) {
+            return Err(DbError::Conflict(
+                "legacy publisher alias is already used as a publisher key".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a stats key that another active stream or player already uses:
 /// `/stats?key=` resolves a key to exactly one stream, so a shared key would be
 /// ambiguous. Player keys are accepted as stats keys too, so a stats key must
@@ -1822,6 +2357,18 @@ fn ensure_stats_key_unused(
     if taken.is_some() {
         return Err(DbError::Conflict(
             "stats_key is already used by another stream".into(),
+        ));
+    }
+    let alias_taken: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM publisher_aliases WHERE alias_hash = ?1 LIMIT 1",
+            params![hash_hex],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if alias_taken.is_some() {
+        return Err(DbError::Conflict(
+            "the key is already used as a legacy publisher alias".into(),
         ));
     }
     // A player key is a stats key by default, so a stats key equal to one
@@ -1917,6 +2464,14 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
              stats_key_hint TEXT NOT NULL,
              created_at TEXT NOT NULL DEFAULT (datetime('now'))
          );
+         CREATE TABLE IF NOT EXISTS publisher_aliases (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             stream_id INTEGER NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+             alias_hash TEXT NOT NULL UNIQUE,
+             alias_hint TEXT NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         CREATE INDEX IF NOT EXISTS publisher_aliases_stream ON publisher_aliases(stream_id);
          CREATE TABLE IF NOT EXISTS api_keys (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              key_hash TEXT NOT NULL UNIQUE,
@@ -1992,6 +2547,47 @@ fn backfill_player_stats_keys(
     Ok(count)
 }
 
+/// Refuse SLS publisher ids that must be kept as aliases but cannot be.
+///
+/// Shared by the import and `--check`, so that a check before the migration
+/// names the same rows the first start would stop at. All of them are listed at
+/// once, by their `stream_ids.id` and a redacted id.
+fn ensure_sls_aliases_importable(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT MIN(id), publisher, \
+                EXISTS(SELECT 1 FROM stream_ids p WHERE p.player = s.publisher) \
+         FROM stream_ids s GROUP BY publisher ORDER BY MIN(id)",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut problems = Vec::new();
+    while let Some(row) = rows.next()? {
+        let publisher: String = row.get(1)?;
+        if secret::validate_stream_key(&publisher).is_ok() {
+            continue;
+        }
+        let reason = match secret::validate_legacy_publisher_alias(&publisher) {
+            Err(e) => e,
+            // Whoever may watch would hold a credential to publish.
+            Ok(()) if row.get(2)? => "the same id is also a player id".into(),
+            Ok(()) => continue,
+        };
+        problems.push(format!(
+            "stream_ids row {} ({}): {reason}",
+            row.get::<_, i64>(0)?,
+            secret::redact(&publisher)
+        ));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::Invalid(format!(
+        "{} SLS publisher id(s) cannot be imported as a legacy alias; nothing was imported. \
+         Change them in the old server, or import with the compatibility options off:\n  {}",
+        problems.len(),
+        problems.join("\n  ")
+    )))
+}
+
 /// Copy rows from an SLS 1.5.2 database into the own schema.
 ///
 /// SLS stores `stream_ids(publisher, player)` pairs and `api_keys(key_hash, ...)`.
@@ -2007,9 +2603,11 @@ fn backfill_player_stats_keys(
 fn import_sls_rows(
     conn: &Connection,
     hasher: &secret::KeyHasher,
-) -> Result<(usize, usize), rusqlite::Error> {
+    legacy_aliases_enabled: bool,
+) -> Result<(usize, usize, usize), DbError> {
     let has_stream_ids = table_exists(conn, "stream_ids")?;
     let mut streams = 0usize;
+    let mut pending_aliases: Vec<(i64, String)> = Vec::new();
     if has_stream_ids {
         let mut stmt =
             conn.prepare("SELECT publisher, player, description FROM stream_ids ORDER BY id")?;
@@ -2032,9 +2630,11 @@ fn import_sls_rows(
             let stream_id = match by_publisher.get(&publisher) {
                 Some(id) => *id,
                 None => {
-                    let key = if secret::validate_stream_key(&publisher).is_ok()
-                        && !used_keys.contains(&publisher)
-                    {
+                    let regular_ok = secret::validate_stream_key(&publisher).is_ok()
+                        && !used_keys.contains(&publisher);
+                    let legacy_alias =
+                        (legacy_aliases_enabled && !regular_ok).then(|| publisher.clone());
+                    let key = if regular_ok {
                         publisher.clone()
                     } else {
                         secret::generate_stream_key(secret::StreamKeyKind::Publisher).map_err(
@@ -2058,6 +2658,9 @@ fn import_sls_rows(
                     )?;
                     streams += 1;
                     let id = conn.last_insert_rowid();
+                    if let Some(alias) = legacy_alias {
+                        pending_aliases.push((id, alias));
+                    }
                     by_publisher.insert(publisher, id);
                     id
                 }
@@ -2079,6 +2682,18 @@ fn import_sls_rows(
         }
     }
 
+    let mut aliases = 0usize;
+    for (stream_id, alias) in pending_aliases {
+        let alias_hash = hasher.hash(&alias);
+        ensure_alias_unused(conn, hasher, &alias_hash)?;
+        conn.execute(
+            "INSERT INTO publisher_aliases(stream_id, alias_hash, alias_hint) \
+             VALUES (?1, ?2, ?3)",
+            params![stream_id, alias_hash, secret::publisher_alias_hint(&alias)],
+        )?;
+        aliases += 1;
+    }
+
     let mut keys = 0usize;
     if table_exists(conn, "api_keys")? {
         // Hash column name differs between SLS versions; probe for both.
@@ -2094,7 +2709,11 @@ fn import_sls_rows(
                 "INSERT OR IGNORE INTO api_keys(key_hash, name, permissions, active, last_used) \
                  SELECT {hash_col}, name, COALESCE(permissions, 'read'), COALESCE(active, 1), last_used FROM api_keys"
             );
-            keys = conn.execute(&sql, [])?;
+            conn.execute(&sql, [])?;
+            // SLS uses the same table name, so its rows are usually in place
+            // already and the statement above inserts none. Count the rows.
+            keys = conn.query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get::<_, i64>(0))?
+                as usize;
             // SLS stores plain SHA-256 hex. Mark those hashes so they are
             // accepted once and replaced by this server's keyed hash on first use.
             conn.execute(
@@ -2120,7 +2739,7 @@ fn import_sls_rows(
             }
         }
     }
-    Ok((streams, keys))
+    Ok((streams, keys, aliases))
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {

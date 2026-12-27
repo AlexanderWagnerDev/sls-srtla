@@ -57,10 +57,48 @@ The design assumes:
 - Grow memory without bound: the SRTLA group, link, pending-group and rate-source
   tables are all capped, and the registration rate is enforced per source IP.
 
+### Opt-in legacy compatibility
+
+Both compatibility features default to off:
+
+- `compatibility.legacy_publisher_aliases = false`: stored legacy path aliases
+  are never consulted for publisher authentication and disabled snapshots skip
+  alias hashing. When enabled, the regular publisher key is still checked first;
+  aliases are exact, case-sensitive, HMAC-SHA-256 digest lookups in
+  `AuthSnapshot`, bounded per stream, validated separately from regular keys
+  (ASCII letters, digits, `-._` per segment plus `/`), and never returned in
+  plaintext or logged. Unknown aliases count as failed publisher
+  authentications. Deleting an alias swaps the snapshot before answering 204 (if
+  that swap fails, the request fails and the server retries every second), and a
+  missing or replaced `streams.hashkey` fails closed.
+- `compatibility.legacy_stats_mode = "disabled"` by default. Only the explicit
+  `"legacy_sls_1_5"` and `"legacy_sls_1_0"` values enable the legacy routes; there is
+  no implicit global unauthenticated stats mode. When enabled, those routes
+  intentionally expose one stream's statistics to anyone who knows or guesses
+  a player key, publisher key or stored alias, subject to strict path
+  validation (decoded once, no traversal/double encoding/backslash/whitespace),
+  the existing per-IP `api.rate_limit_stats` bucket, and the rule that any
+  explicit modern selector (`key`, `slsstats`, `openirlstats`) never falls back
+  to legacy authentication. Legacy bodies never disclose a canonical publisher
+  key the caller did not send; the 1.0.1 body key echoes the requested ID. These routes also
+  send `Access-Control-Allow-Origin: *`, so any web page a visitor opens can read
+  them through that visitor's network; modern routes send no CORS headers. Legacy
+  `/stats/...` paths are redacted to `/stats` in access logs and metric labels,
+  and query strings are stripped. The `reset` parameter is ignored so public
+  legacy requests cannot alter modern cumulative counters. Legacy write/admin
+  APIs (`/health`, `/api/stream-ids`, `/api/keys`) are not implemented.
+
+Deployers enabling a legacy stats mode must treat the API port as a public
+statistics surface: firewall it or reverse-proxy it, keep rate limits enabled,
+and prefer the authenticated modern `/stats?key=…` routes for new clients.
+
 ### Explicit non-goals
 
 - SRTLA has no authentication or encryption of its own. It never had; SRT's own
   encryption rides through unchanged.
+- Legacy stats modes are compatibility endpoints, not a sandbox; enabling them
+  deliberately makes that stream's statistics public. They are disabled by
+  default and documented with operational precautions.
 - The server does not defend against a denial of service that saturates the link.
   Rate limits bound the *work* per request, not the bytes on the wire.
 - A compromised operator account can do anything an operator can do.

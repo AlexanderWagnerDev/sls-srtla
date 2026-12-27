@@ -186,13 +186,13 @@ fn epoll_reports_the_accepted_socket_and_wakes() {
     let epoll = Epoll::new().unwrap();
     let waker = Waker::new().unwrap();
 
-    let addr = listener.local_addr().unwrap();
-    let caller = std::thread::spawn(move || connect(addr, "publish/live/epoll", None).0);
-
-    // Poll the listener through epoll, exactly like the worker will.
+    // Register before the caller starts: libsrt reports a listener only when a
+    // connection arrives, never one that was already waiting at registration.
     epoll
         .add(listener.socket(), srt::ffi::SRT_EPOLL_IN)
         .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let caller = std::thread::spawn(move || connect(addr, "publish/live/epoll", None).0);
     let mut events = Vec::new();
     let start = Instant::now();
     let mut got = false;

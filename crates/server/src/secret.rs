@@ -164,6 +164,65 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a path-based publisher alias used by legacy SLS senders.
+///
+/// Aliases are deliberately narrower than URLs or SRT stream IDs: one or more
+/// `/`-separated segments of ASCII letters, digits and `-._`. Nothing is
+/// decoded, normalised or case-folded. In particular, an encoded path is not an
+/// alternate spelling of an alias, and dot segments have no special meaning to
+/// resolve because they are refused outright.
+///
+/// # Errors
+/// Returns the reason, so the API can answer 400 with something actionable.
+pub fn validate_legacy_publisher_alias(alias: &str) -> Result<(), String> {
+    if alias.len() > 256 {
+        return Err("a legacy publisher alias must be at most 256 bytes".into());
+    }
+    if !alias.contains('/') {
+        return Err(
+            "a legacy publisher alias must contain at least one `/` segment separator".into(),
+        );
+    }
+    for segment in alias.split('/') {
+        if segment.is_empty() {
+            return Err("a legacy publisher alias must not contain an empty path segment".into());
+        }
+        if segment.starts_with('.') || segment.ends_with('.') || segment.contains("..") {
+            return Err(
+                "a legacy publisher alias must not contain dot path segments or consecutive dots"
+                    .into(),
+            );
+        }
+        if !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return Err(
+                "a legacy publisher alias accepts only ASCII letters, digits and `-._` in non-empty path segments"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Non-reversible display hint for a legacy publisher alias.
+///
+/// Keeps only a masked tail so an operator can distinguish aliases without
+/// storing or returning the path.
+#[must_use]
+pub fn publisher_alias_hint(alias: &str) -> String {
+    let chars: Vec<char> = alias.chars().collect();
+    if chars.len() <= 4 {
+        // Never let a short alias's hint contain the complete credential.
+        let shown: String = chars.iter().take(chars.len().saturating_sub(1)).collect();
+        return format!("{shown}…");
+    }
+    let start = chars.len() - 4;
+    let tail: String = chars[start..].iter().collect();
+    format!("…{tail}")
+}
+
 /// Hashes API and stats keys: HMAC-SHA-256 under a 32-byte server secret.
 ///
 /// A plain hash would let anyone with a copy of the database test guessed keys
@@ -499,15 +558,21 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
     }
 }
 
-/// Strip the query string from a URL or path, keeping the path.
+/// Redact the query string and any stats path credentials, keeping the route.
 ///
-/// `/stats?key=sts_abc` becomes `/stats`. Used by every log line and metric label
-/// that could contain a stats key.
+/// `/stats?key=sts_abc` and `/stats/srt-handy/live_123456` both become `/stats`.
+/// Used by every log line and access-log row that could carry a stats key,
+/// player/publisher key or legacy alias in the URL.
 #[must_use]
 pub fn redacted_url(url: &str) -> &str {
-    match url.find('?') {
+    let path = match url.find('?') {
         Some(i) => &url[..i],
         None => url,
+    };
+    if path.starts_with("/stats/") {
+        "/stats"
+    } else {
+        path
     }
 }
 
@@ -701,7 +766,12 @@ mod tests {
     #[test]
     fn urls_are_redacted_before_logging() {
         assert_eq!(redacted_url("/stats?key=sts_abcdef"), "/stats");
-        assert_eq!(redacted_url("/stats/feed1?key=sts_abcdef"), "/stats/feed1");
+        assert_eq!(redacted_url("/stats/feed1?key=sts_abcdef"), "/stats");
+        assert_eq!(redacted_url("/stats/srt-handy/live_123456"), "/stats");
+        assert_eq!(
+            redacted_url("/stats/srt-handy/live_123456?legacy=1"),
+            "/stats"
+        );
         assert_eq!(redacted_url("/healthz"), "/healthz");
     }
 
@@ -752,6 +822,59 @@ mod tests {
     fn a_generated_key_passes_its_own_validator() {
         let key = generate_stream_key(StreamKeyKind::Publisher).unwrap();
         validate_stream_key(&key).expect("a generated key must be valid");
+    }
+
+    #[test]
+    fn legacy_publisher_aliases_accept_only_exact_safe_paths() {
+        for valid in [
+            "live/stream1",
+            "srt-handy/live_123456",
+            "domain/app/stream",
+            "example.com/feed/low-latency_1.ts",
+            "Case/Sensitive",
+        ] {
+            validate_legacy_publisher_alias(valid).unwrap_or_else(|e| panic!("{valid}: {e}"));
+        }
+        for invalid in [
+            "",
+            "single-token",
+            "/leading",
+            "trailing/",
+            "double//slash",
+            "./feed",
+            "live/.",
+            "live/..",
+            "live/foo.",
+            "live/.hidden",
+            "live/a..b",
+            "../feed",
+            "back\\slash",
+            "white space/feed",
+            "tab\t/feed",
+            "control\0/feed",
+            "percent%2f/feed",
+            "query?/feed",
+            "fragment#/feed",
+            "parameter&/feed",
+            "comma,/feed",
+            "wild*/feed",
+            "regex[0-9]/feed",
+            "utf8/feed-ä",
+            "example.com:8080/feed",
+            "live/feed~1",
+            "live/feed:1",
+            "live/feed+1",
+        ] {
+            assert!(
+                validate_legacy_publisher_alias(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(validate_legacy_publisher_alias(&format!("live/{}", "x".repeat(251))).is_ok());
+        assert!(validate_legacy_publisher_alias(&format!("live/{}", "x".repeat(252))).is_err());
+        assert_eq!(publisher_alias_hint("srt-handy/live_123456"), "…3456");
+        assert_eq!(publisher_alias_hint("a/b"), "a/…");
+        assert!(!publisher_alias_hint("a/b").contains("a/b"));
     }
 
     #[test]

@@ -148,6 +148,7 @@ impl PublisherGate {
                 publisher_key,
                 takeover,
                 passphrase,
+                ..
             } => {
                 // Re-check against the registry: the snapshot may be older than the
                 // registry state, and a conflict must not be resolved by luck.
