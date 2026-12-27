@@ -16,7 +16,10 @@ synthetic. The script uses only the standard library and exits with 1 when a
 check fails.
 
 Usage: migration-check.py --server BIN [--openirl BIN [--openirl-lib DIR]]
-                          [--previous BIN]... [--work DIR]
+                          [--previous BIN]...
+
+The file name of a --previous binary is its label in the output, such as v0.1.4.
+Databases and logs stay in the printed temporary directory when a check fails.
 """
 import argparse
 import concurrent.futures
@@ -35,6 +38,12 @@ import urllib.error
 import urllib.request
 
 ADMIN = "ak_migration_check_0123456789abcdef"
+OLD_PATH = "srt-handy/live_123456"
+NATIVE_ALIAS = "srt-handy/live_native"
+STREAMS = "/api/v1/streams"
+BACKUP = ".bak-"
+FINAL_STOP = "final stop"
+PASSPHRASE = "synthetic-passphrase"
 STREAM_IDS = (
     "SELECT id, publisher, player, description, created_at, updated_at "
     "FROM stream_ids ORDER BY id"
@@ -44,8 +53,8 @@ SOURCE_ROWS = [
     ("live_token1", "play_a", "main"),
     ("live_token1", "play_b", "second"),
     ("live_token1", "play_c", ""),
-    ("srt-handy/live_123456", "play_h1", "phone"),
-    ("srt-handy/live_123456", "play_h2", ""),
+    (OLD_PATH, "play_h1", "phone"),
+    (OLD_PATH, "play_h2", ""),
     ("publish/stream/live_777", "play_3seg", "three segments"),
     ("Up.Case-1/Mix_2", "PLAY_Mix", "\u00dcml\u00e4ut \"quoted\" 's; --"),
     ("m\u00fcnchen", "play_utf8", "not ASCII"),
@@ -65,6 +74,7 @@ work = None
 lock = threading.Lock()
 passed = 0
 failed = []
+started = []
 
 
 def check(name, ok, info=""):
@@ -109,14 +119,18 @@ def copy_database(source, target):
     """Copy a database with its WAL and key files into a new directory."""
     os.makedirs(target)
     for name in os.listdir(source):
-        if name.startswith("streams.") and ".bak-" not in name:
+        if name.startswith("streams.") and BACKUP not in name:
             shutil.copy(os.path.join(source, name), target)
+
+
+def schema(path):
+    return query(path, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
 
 
 def backups(directory):
     return [
         name for name in os.listdir(directory)
-        if ".bak-" in name and not name.endswith(("-wal", "-shm", "-journal"))
+        if BACKUP in name and not name.endswith(("-wal", "-shm", "-journal"))
     ]
 
 
@@ -130,10 +144,20 @@ class Process:
                 command, stdout=output, stderr=subprocess.STDOUT,
                 env={**os.environ, "NO_COLOR": "1", "RUST_LOG": "info", **(env or {})},
             )
+        started.append(self.child)
 
     def text(self):
         with open(self.log, encoding="utf-8", errors="replace") as log:
             return log.read()
+
+    def find(self, pattern):
+        """The first group of `pattern` in the log, which may be written late."""
+        for _ in range(50):
+            found = re.search(pattern, self.text())
+            if found:
+                return found.group(1)
+            time.sleep(0.1)
+        raise RuntimeError(f"{pattern!r} is not in {self.log}")
 
     def wait_ready(self, url):
         for _ in range(150):
@@ -169,7 +193,7 @@ class Rig:
         check(f"[{self.name}] {name}", ok, info)
 
     def openirl(self):
-        os.makedirs(self.directory)
+        os.makedirs(self.directory, exist_ok=True)
         config = os.path.join(self.directory, "sls.conf")
         with open(config, "w", encoding="utf-8") as output:
             output.write(f"""srt {{
@@ -247,17 +271,17 @@ legacy_stats_mode = "{mode}"
     def dry_run(self, aliases, mode):
         """`--check`: its exit status and output; it must not change anything."""
         config = self.write_config(aliases, mode)
-        before = query(self.database, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
+        before = schema(self.database)
         result = subprocess.run([args.server, "--config", config, "--check"],
                                 capture_output=True, text=True, check=False)
         written = [name for name in os.listdir(self.directory)
-                   if ".bak-" in name or name in ("streams.key", "streams.hashkey")]
-        self.check("--check writes nothing", not written and before == query(
-            self.database, "SELECT type, name, sql FROM sqlite_master ORDER BY name"), written)
+                   if BACKUP in name or name in ("streams.key", "streams.hashkey")]
+        self.check("--check writes nothing", not written and before == schema(self.database),
+                   written)
         return result.returncode, result.stdout + result.stderr
 
     def streams(self, key):
-        status, body = http("GET", self.base + "/api/v1/streams", key)
+        status, body = http("GET", self.base + STREAMS, key)
         if isinstance(body, dict):
             body = body.get("streams", [])
         return status, body
@@ -273,7 +297,7 @@ legacy_stats_mode = "{mode}"
         self.check(f"create {permissions} key", status in (200, 201) and found, (status, body))
         return found.group(1) if found else ""
 
-    def publish(self, publisher, player=None, during=None):
+    def publish(self, publisher, player=None, during=None, passphrase=None):
         """Publish test video; return (accepted, bytes one player received)."""
         def url(port, stream_id):
             # ffmpeg sends the text as it is; it does not decode percent-escapes.
@@ -284,7 +308,8 @@ legacy_stats_mode = "{mode}"
             quiet + ["-re", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
                      "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                      "-g", "15", "-b:v", "1000k", "-threads", "1", "-f", "mpegts",
-                     url(self.ingest, publisher)],
+                     url(self.ingest, publisher)
+                     + (f"&passphrase={passphrase}&pbkeylen=16" if passphrase else "")],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         received = 0
         try:
@@ -306,8 +331,10 @@ legacy_stats_mode = "{mode}"
             sender.kill()
             sender.wait()
 
-    def expect_media(self, label, publisher, player, allowed=True, during=None):
-        accepted, received = self.publish(publisher, player if allowed else None, during)
+    def expect_media(self, label, publisher, player, allowed=True, during=None,
+                     passphrase=None):
+        accepted, received = self.publish(
+            publisher, player if allowed else None, during, passphrase)
         self.check(f"{label}: publisher {'accepted' if allowed else 'refused'}",
                    accepted == allowed, accepted)
         if allowed and player:
@@ -327,7 +354,7 @@ class Source:
         process = rig.openirl()
         self.keys = {}
         try:
-            admin = re.search(r"default admin API key: (\S+)", process.text()).group(1)
+            admin = process.find(r"default admin API key: (\S+)")
             self.keys["default"] = admin
             for publisher, player, description in SOURCE_ROWS:
                 status, body = http("POST", rig.base + "/api/stream-ids", admin, {
@@ -340,7 +367,7 @@ class Source:
                 self.keys[permissions] = body.get("api_key") or body.get("key")
                 if not self.keys[permissions]:
                     raise RuntimeError(f"OpenIRL created no {permissions} key: {status} {body}")
-            rig.expect_media("reference OpenIRL server", "srt-handy/live_123456", None)
+            rig.expect_media("reference OpenIRL server", OLD_PATH, None)
             # Without a stop: what an operator copies from a running installation.
             self.live = os.path.join(work, "openirl-live-copy")
             copy_database(rig.directory, self.live)
@@ -386,10 +413,10 @@ def import_openirl(source, port, name, origin, aliases, mode):
         rig.expect_healthy("after import")
 
         rig.check("old read key reads", rig.streams(source.keys["read"])[0] == 200)
-        status, _ = http("POST", rig.base + "/api/v1/streams", source.keys["read"], {"name": "x"})
+        status, _ = http("POST", rig.base + STREAMS, source.keys["read"], {"name": "x"})
         rig.check("old read key cannot write", status == 403, status)
         for permissions in ("write", "admin", "default"):
-            status, body = http("POST", rig.base + "/api/v1/streams", source.keys[permissions],
+            status, body = http("POST", rig.base + STREAMS, source.keys[permissions],
                                 {"name": "added with " + permissions})
             rig.check(f"old {permissions} key writes", status in (200, 201), (status, body))
         status, _ = http("GET", rig.base + "/api/v1/api-keys", source.keys["write"])
@@ -397,7 +424,7 @@ def import_openirl(source, port, name, origin, aliases, mode):
         rig.check("unknown key refused", rig.streams("nope" * 8)[0] == 401)
 
         def live_stats():
-            legacy = {"legacy_sls_1_5": "play_h1", "legacy_sls_1_0": "srt-handy/live_123456"}
+            legacy = {"legacy_sls_1_5": "play_h1", "legacy_sls_1_0": OLD_PATH}
             status, body = http("GET", f"{rig.base}/stats/{legacy.get(mode, 'play_h1')}")
             if mode == "disabled":
                 rig.check("no legacy stats route", status == 404, (status, body))
@@ -405,10 +432,10 @@ def import_openirl(source, port, name, origin, aliases, mode):
                 rig.check("legacy stats of the live stream",
                           status == 200 and '"bitrate"' in json.dumps(body), (status, body))
 
-        reissued = streams["srt-handy/live_123456"]["publisher_key"]
+        reissued = streams[OLD_PATH]["publisher_key"]
         for step in ("first start", "after restart"):
             rig.expect_media(f"{step}, token id", "live_token1", "play_b")
-            rig.expect_media(f"{step}, old path id", "srt-handy/live_123456", "play_h2",
+            rig.expect_media(f"{step}, old path id", OLD_PATH, "play_h2",
                              bool(aliases))
             rig.expect_media(f"{step}, reissued key", reissued, "play_h1", during=live_stats)
             if step == "first start":
@@ -422,10 +449,26 @@ def import_openirl(source, port, name, origin, aliases, mode):
                 rig.check("restart does not import again", len(rig.streams(admin)[1]) == count
                           and backups(rig.directory) == saved)
         rig.check("no credential in the log", not [
-            secret for secret in [*source.keys.values(), "srt-handy/live_123456", "play_h1"]
+            secret for secret in [*source.keys.values(), OLD_PATH, "play_h1"]
             if secret in server.text()])
     finally:
-        rig.check("final stop", server.stop() == 0)
+        rig.check(FINAL_STOP, server.stop() == 0)
+
+
+def roll_back(source, port, imported):
+    """The documented way back: the import's backup under the original server."""
+    rig = Rig("rollback", port)
+    copy_database(source.stopped, os.path.join(work, "rollback-import"))
+    importer = Rig("rollback-import", imported)
+    rig.check("import before the rollback", importer.start(args.server).stop() == 0)
+    os.makedirs(rig.directory)
+    shutil.copy(os.path.join(importer.directory, backups(importer.directory)[0]), rig.database)
+    server = rig.openirl()
+    status, body = http("GET", rig.base + "/api/stream-ids", source.keys["default"])
+    rig.check("the original server lists every id",
+              status == 200 and len(body["data"]) == len(source.rows), (status, body))
+    rig.expect_media("the original server again", OLD_PATH, None)
+    server.stop()
 
 
 def refuse_unsupported(source, port, publishers):
@@ -442,6 +485,7 @@ def refuse_unsupported(source, port, publishers):
                 (publisher, player)).lastrowid
         connection.close()
         before = query(rig.database, STREAM_IDS)
+        tables = schema(rig.database)
         status, output = rig.dry_run(True, "legacy_sls_1_5")
         rig.check("--check names the row", status == 78 and f"stream_ids row {row} " in output,
                   (status, output))
@@ -454,25 +498,21 @@ def refuse_unsupported(source, port, publishers):
         rig.check("the error names the cause", f"stream_ids row {row} " in log,
                   log[-300:])
         rig.check("the error redacts the id", len(publisher) < 8 or publisher not in log)
-        rig.check("nothing was imported", query(rig.database, STREAM_IDS) == before
+        rig.check("the refused database is unchanged",
+                  query(rig.database, STREAM_IDS) == before and schema(rig.database) == tables
                   and query(rig.database, "PRAGMA user_version") == [(0,)]
-                  and query(rig.database, "SELECT COUNT(*) FROM streams") == [(0,)])
+                  and not backups(rig.directory))
         # The same file imports completely without the compatibility options.
         server = rig.start(args.server)
         names = {stream["name"] for stream in rig.streams(source.keys["default"])[1]}
         rig.check("imports without aliases", {row[1] for row in before} <= names | {""},
                   sorted({row[1] for row in before} - names))
-        rig.check("final stop", server.stop() == 0)
-
-
-def version_of(binary):
-    return subprocess.run([binary, "--version"], capture_output=True, text=True,
-                          check=True).stdout.split()[-1]
+        rig.check(FINAL_STOP, server.stop() == 0)
 
 
 def import_then_upgrade(source, port, binary):
     """OpenIRL -> earlier release -> this server, aliases added afterwards."""
-    rig = Rig("openirl-via-" + version_of(binary), port)
+    rig = Rig("openirl-via-" + os.path.basename(binary), port)
     copy_database(source.stopped, rig.directory)
     admin = source.keys["default"]
     server = rig.start(binary)
@@ -487,22 +527,22 @@ def import_then_upgrade(source, port, binary):
             for name, item in before.items()} == {
             name: (item["id"], item["publisher_key"], sorted(item["player_keys"]))
             for name, item in after.items()})
-        stream = after["srt-handy/live_123456"]
-        rig.expect_media("old path id before an alias exists", "srt-handy/live_123456", None, False)
+        stream = after[OLD_PATH]
+        rig.expect_media("old path id before an alias exists", OLD_PATH, None, False)
         url = f"{rig.base}/api/v1/streams/{stream['id']}/publisher-aliases"
-        status, body = http("POST", url, admin, {"alias": "srt-handy/live_123456"})
+        status, body = http("POST", url, admin, {"alias": OLD_PATH})
         rig.check("alias added afterwards", status in (200, 201), (status, body))
-        rig.expect_media("old path id with its alias", "srt-handy/live_123456", "play_h1")
+        rig.expect_media("old path id with its alias", OLD_PATH, "play_h1")
         rig.expect_media("reissued key", stream["publisher_key"], "play_h2")
         rig.expect_media("token id", "live_token1", "play_a")
         rig.expect_healthy("after upgrade")
     finally:
-        rig.check("final stop", server.stop() == 0)
+        rig.check(FINAL_STOP, server.stop() == 0)
 
 
 def upgrade_and_return(port, binary):
     """A database an earlier release created -> this server -> back -> again."""
-    rig = Rig("native-" + version_of(binary), port)
+    rig = Rig("native-" + os.path.basename(binary), port)
     os.makedirs(rig.directory)
     key_file = os.path.join(rig.directory, "admin.key")
     with open(key_file, "w", encoding="utf-8") as output:
@@ -515,10 +555,10 @@ def upgrade_and_return(port, binary):
          "max_players": 3, "max_bitrate_kbps": 9000, "takeover": 2},
         {"name": "no players", "publisher_key": "live_native2", "player_keys": []},
         {"name": "protected", "publisher_key": "live_native3", "player_keys": ["play_n3"],
-         "passphrase": "synthetic-passphrase"},
+         "passphrase": PASSPHRASE},
     ]
     for body in streams:
-        status, answer = http("POST", rig.base + "/api/v1/streams", ADMIN, body)
+        status, answer = http("POST", rig.base + STREAMS, ADMIN, body)
         rig.check("create " + body["name"], status in (200, 201), (status, answer))
     reader = rig.create_key(ADMIN, "reader", "read")
     before = rig.streams(ADMIN)[1]
@@ -534,8 +574,9 @@ def upgrade_and_return(port, binary):
         rig.check(f"{label}: read key works", rig.streams(reader)[0] == 200)
         rig.check(f"{label}: stats key works", http("GET", stats_url)[0] == 200)
         rig.expect_media(label, "live_native1", "play_n2")
-        # The passphrase is still set and still decrypts: a sender without it is refused.
+        # Both: a stored passphrase that no longer decrypts refuses everyone.
         rig.expect_media(f"{label}, no passphrase", "live_native3", None, False)
+        rig.expect_media(f"{label}, passphrase", "live_native3", None, passphrase=PASSPHRASE)
 
     # The configuration of the earlier release stays valid as it is.
     server = rig.start(args.server, extra=extra)
@@ -546,9 +587,9 @@ def upgrade_and_return(port, binary):
     server = rig.start(args.server, True, "legacy_sls_1_5", extra)
     target = next(item for item in before if item["name"] == "plain")
     url = f"{rig.base}/api/v1/streams/{target['id']}/publisher-aliases"
-    status, body = http("POST", url, ADMIN, {"alias": "srt-handy/live_native"})
+    status, body = http("POST", url, ADMIN, {"alias": NATIVE_ALIAS})
     rig.check("alias added", status in (200, 201), (status, body))
-    rig.expect_media("alias on an upgraded database", "srt-handy/live_native", "play_n1",
+    rig.expect_media("alias on an upgraded database", NATIVE_ALIAS, "play_n1",
                      during=lambda: rig.check(
                          "legacy player stats",
                          '"bitrate"' in json.dumps(http("GET", rig.base + "/stats/play_n1")[1])))
@@ -557,37 +598,18 @@ def upgrade_and_return(port, binary):
 
     server = rig.start(binary, extra=extra)
     unchanged("back on the earlier release")
-    rig.expect_media("alias on the earlier release", "srt-handy/live_native", None, False)
+    rig.expect_media("alias on the earlier release", NATIVE_ALIAS, None, False)
     rig.check("earlier release stops again", server.stop() == 0)
 
     server = rig.start(args.server, True, "legacy_sls_1_5", extra)
     unchanged("upgraded again")
-    rig.expect_media("alias survived", "srt-handy/live_native", "play_n1")
+    rig.expect_media("alias survived", NATIVE_ALIAS, "play_n1")
     rig.expect_healthy("at the end")
-    rig.check("final stop", server.stop() == 0)
+    rig.check(FINAL_STOP, server.stop() == 0)
 
 
-def main():
-    global args, work
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--server", required=True, help="the sls-srtla binary under test")
-    parser.add_argument("--openirl", help="the OpenIRL SRT Live Server 1.5.2 binary")
-    parser.add_argument("--openirl-lib", help="directory with the libsrt it was built against")
-    parser.add_argument("--previous", action="append", default=[],
-                        help="an earlier sls-srtla release binary; repeatable")
-    parser.add_argument("--work", help="keep databases and logs in this new directory")
-    parser.add_argument("--jobs", type=int, default=8, help="scenarios to run at once")
-    args = parser.parse_args()
-    if not args.openirl and not args.previous:
-        parser.error("give --openirl, --previous or both")
-    if shutil.which("ffmpeg") is None:
-        parser.error("ffmpeg with SRT support is required")
-    if args.work:
-        os.makedirs(args.work)
-        work = os.path.abspath(args.work)
-    else:
-        work = tempfile.mkdtemp(prefix="migration-check-")
-
+def plan():
+    """Every scenario as (name, function, arguments); each gets ports of its own."""
     # Below the ephemeral port range, so no outgoing socket takes one first.
     ports = iter(range(21000, 30000, 10))
     scenarios = []
@@ -601,17 +623,21 @@ def main():
                 ("import-live-copy", source.live, True, "legacy_sls_1_5")):
             scenarios.append((name, import_openirl,
                               (source, next(ports), name, origin, aliases, mode)))
+        scenarios.append(("rollback to OpenIRL", roll_back, (source, next(ports), next(ports))))
         for part in range(3):
             scenarios.append((f"unsupported ids {part + 1}/3", refuse_unsupported,
                               (source, next(ports), UNSUPPORTED[part::3])))
         for binary in args.previous:
-            scenarios.append((f"OpenIRL via {version_of(binary)}", import_then_upgrade,
+            scenarios.append((f"OpenIRL via {os.path.basename(binary)}", import_then_upgrade,
                               (source, next(ports), binary)))
     for binary in args.previous:
-        scenarios.append((f"native {version_of(binary)}", upgrade_and_return,
+        scenarios.append((f"native {os.path.basename(binary)}", upgrade_and_return,
                           (next(ports), binary)))
+    return scenarios
 
-    started = time.monotonic()
+
+def run_all(scenarios):
+    begin = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         futures = {pool.submit(run, *arguments): name for name, run, arguments in scenarios}
         for future in concurrent.futures.as_completed(futures):
@@ -619,15 +645,40 @@ def main():
             if future.exception():
                 traceback.print_exception(future.exception())
                 check(f"{name} ran to the end", False, future.exception())
-            print(f"done {name} ({time.monotonic() - started:.0f} s)", flush=True)
+            print(f"done {name} ({time.monotonic() - begin:.0f} s)", flush=True)
     print(f"migration-check: {len(scenarios)} scenarios, {passed} checks passed, "
           f"{len(failed)} failed")
     if failed:
         print("logs and databases: " + work)
         return 1
-    if not args.work:
-        shutil.rmtree(work)
+    shutil.rmtree(work)
     return 0
+
+
+def main():
+    global args, work
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--server", required=True, help="the sls-srtla binary under test")
+    parser.add_argument("--openirl", help="the OpenIRL SRT Live Server 1.5.2 binary")
+    parser.add_argument("--openirl-lib", help="directory with the libsrt it was built against")
+    parser.add_argument("--previous", action="append", default=[],
+                        help="an earlier sls-srtla release binary; repeatable")
+    parser.add_argument("--jobs", type=int, default=8, help="scenarios to run at once")
+    args = parser.parse_args()
+    if not args.openirl and not args.previous:
+        parser.error("give --openirl, --previous or both")
+    if shutil.which("ffmpeg") is None:
+        parser.error("ffmpeg with SRT support is required")
+    work = tempfile.mkdtemp(prefix="migration-check-")
+
+    try:
+        return run_all(plan())
+    finally:
+        # Only a scenario that ended in an exception leaves a server behind.
+        for child in started:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

@@ -322,9 +322,10 @@ jobs:
           HTTPLIB_REF: ed77289bd395e72632b1b6870521cce2a590ad41
         run: |
           fetch() {
-            git init -q "/tmp/openirl/$1"
-            git -C "/tmp/openirl/$1" fetch -q --depth 1 "https://github.com/$2.git" "$3"
-            git -C "/tmp/openirl/$1" checkout -q FETCH_HEAD
+            local directory="/tmp/openirl/$1" repository=$2 commit=$3
+            git init -q "$directory"
+            git -C "$directory" fetch -q --depth 1 "https://github.com/$repository.git" "$commit"
+            git -C "$directory" checkout -q FETCH_HEAD
           }
           fetch srt OpenIRL/srt "$OPENIRL_SRT_REF"
           fetch sls OpenIRL/srt-live-server "$OPENIRL_SLS_REF"
