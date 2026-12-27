@@ -826,12 +826,50 @@ fn an_api_key_can_be_created_and_deleted() {
 }
 
 #[test]
+fn check_names_every_id_the_alias_import_would_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DELETE FROM stream_ids; \
+         INSERT INTO stream_ids (id, publisher, player) VALUES \
+         (11, 'token', 'token'), (12, 'app/fine', 'play_fine'), \
+         (13, 'app/colon:id', 'play_colon'), (14, 'app/same', 'app/same'), \
+         (15, 'app/first', 'play_first'), (16, 'other', 'app/first');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let checked = server::db::check(&path, false, true, true).unwrap_err();
+    let text = checked.to_string();
+    for row in ["row 13 ", "row 14 ", "row 15 "] {
+        assert!(text.contains(row), "{text}");
+    }
+    for row in ["row 11 ", "row 12 ", "row 16 "] {
+        assert!(!text.contains(row), "{text}");
+    }
+    for id in ["app/colon:id", "app/same", "app/first"] {
+        assert!(!text.contains(id), "{text}");
+    }
+    // The start stops at the same rows, and changes nothing.
+    let refused = Store::open_with_compatibility(&path, false, true, false, None, true);
+    assert_eq!(refused.unwrap_err().to_string(), text);
+
+    // Without aliases nothing is in the way: every player keeps its stream.
+    assert!(server::db::check(&path, false, true, false).is_ok());
+    let (store, report) = Store::open(&path, false, true, false, None).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(store.snapshot().streams().len(), 6);
+}
+
+#[test]
 fn check_reads_and_never_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.db");
     sls_fixture(&path);
 
-    let report = server::db::check(&path, false, true).unwrap();
+    let report = server::db::check(&path, false, true, true).unwrap();
     assert!(report.sls_import_pending);
     assert_eq!(report.sls_publishers, 3);
     assert_eq!(report.sls_api_keys, 1);
@@ -867,11 +905,15 @@ fn check_reports_a_missing_database_without_creating_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("absent.db");
     assert!(matches!(
-        server::db::check(&path, false, true),
+        server::db::check(&path, false, true, false),
         Err(DbError::Missing { .. })
     ));
     assert!(!path.exists());
-    assert!(server::db::check(&path, true, true).unwrap().would_create);
+    assert!(
+        server::db::check(&path, true, true, false)
+            .unwrap()
+            .would_create
+    );
     assert!(!path.exists(), "check must not create the file");
 }
 

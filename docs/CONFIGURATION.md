@@ -97,7 +97,7 @@ publishing conventions without a database migration.
 |---|---|
 | `-c`, `--config <PATH>` | Configuration file. Env: `SLS_CONFIG`. |
 | `--dev` | Development defaults: create the database, bind loopback, admin key on stderr. |
-| `--check` | Validate the file and the database, then exit. Exit 78 on failure. |
+| `--check` | Validate the file and the database without changing either, then exit. Exit 78 on failure, also when the SLS import would refuse an old publisher id. |
 | `--print-config` | Print the effective configuration and exit. |
 | `--api-listen <ADDR>` | Override `api.listen`. |
 | `--sls-config <PATH>` | Translate an `sls.conf` to TOML on stdout, report on stderr, exit. |

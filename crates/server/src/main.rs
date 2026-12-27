@@ -85,6 +85,8 @@ fn main() -> std::process::ExitCode {
             &config.database.path,
             config.database.create_if_missing,
             config.database.import_sls,
+            config.compatibility.legacy_publisher_aliases
+                || config.compatibility.legacy_stats_mode.is_enabled(),
         ) {
             Ok(report) => {
                 if report.would_create {

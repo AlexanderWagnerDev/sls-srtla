@@ -62,6 +62,10 @@ workflow publishes exactly that section as the release notes.
   encode or normalize (such as `.`, `..` or empty segments) suppress the legacy
   URL while keeping the modern URL. Alias validation and messages drop `~` and `:`.
 
+- `ci`: databases created by the original OpenIRL 1.5.2 server and by every
+  earlier release are migrated with real streams on each change
+  (`scripts/migration-check.py`).
+
 ### Changed
 
 - `compatibility`: legacy publisher aliases now accept only ASCII letters,
@@ -90,6 +94,14 @@ workflow publishes exactly that section as the release notes.
 
 ### Fixed
 
+- `database`: an SLS publisher path that is also a player id stopped the import
+  with aliases on by an error about a stats key that named no stream. The start
+  now lists every id it cannot keep as an alias, by its `stream_ids` row, and
+  `--check` reports the same list before the migration instead of passing.
+- `database`: the import log counts the SLS API keys it carried over; it always
+  said `api_keys=0`.
+- `docs`: `--check` only reads. The migration guide still described it as
+  performing the import.
 - `panels`: legacy SLS stats URLs are suppressed for IDs that HTTP clients
   would normalize or require encoding for (such as `.`), while the modern
   authenticated URL remains shown. A failed stream creation keeps the legacy

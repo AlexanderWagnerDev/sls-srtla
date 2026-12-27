@@ -18,11 +18,21 @@ format. Everything else is this server's own API.
    panel or NOALBS in another container can reach it. Firewall the port or put a
    reverse proxy in front.
 
-## `--check` is not a dry run
+## Check the database first
 
-`--check` opens the database with the configured import settings. It performs the
-one-way import, writes the backup and generates the admin key when none exists.
-Take your copy first, and capture stderr: the admin key is printed only there.
+`--check` only reads. It reports how many publishers and API keys the first start
+would import, and writes no backup, schema or admin key:
+
+```sh
+sls-srtla --config sls-srtla.toml --check
+```
+
+With a compatibility option on (see
+[Opt-in legacy publisher aliases](#opt-in-legacy-publisher-aliases)), it also exits with 78 and
+lists every old publisher id the import would refuse, by its `stream_ids.id`:
+an id with unsupported characters, or a path that is a publisher id and a player
+id at once. Change those in the old server before you switch, or import with the
+compatibility options off.
 
 ## What the import does
 
@@ -210,7 +220,8 @@ rekeying every client:
    SRTLA link binding as the regular publisher key.
 5. If an invalid or conflicting legacy id stopped the import, nothing was
    committed and the marker was not written. The error names only a redacted
-   hint, never the full credential. Fix or explicitly decide that stream, then
+   hint and the `stream_ids` row, never the full credential; `--check` shows the
+   same list beforehand. Fix or explicitly decide those streams, then
    retry the import with the original database unchanged.
 
 A server that was already migrated earlier does **not** need to re-import the
@@ -319,12 +330,12 @@ operation.
 - [ ] `database.path` points at the existing database.
 - [ ] `database.create_if_missing` is off.
 - [ ] `database.import_sls` is on.
-- [ ] Admin key recorded from the `--check`/first-start output, or
+- [ ] Admin key recorded from the first-start output, or
       `database.admin_key_file` configured.
 - [ ] `sls-srtla --config … --check` passes and reports the expected stream
       and key counts.
 - [ ] The import logged "imported the SLS database into the server schema"
-      (during `--check` or the first start).
+      on the first start.
 - [ ] New publisher keys read from `GET /api/v1/streams`; the `name` is the old SLS
       string and `publisher_key` is the new token.
 - [ ] One sender reconfigured with its `live_…` key connects; one player plays with

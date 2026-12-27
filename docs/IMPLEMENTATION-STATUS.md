@@ -98,7 +98,7 @@ projects.
 - Legacy publisher aliases and opt-in legacy stats compatibility (2026-12-27,
   feature branches): Rust 1.95 Linux container — `cargo test -p sls-srtla
   --all-targets --locked` passes 262 library tests plus 19 e2e, 19 access-control,
-  2 IPv6, 29 migration, 8 passphrase, 10 publisher-alias, 7 publisher-key, 7
+  2 IPv6, 30 migration, 8 passphrase, 10 publisher-alias, 7 publisher-key, 7
   receive-buffer, 3 SRTLA e2e, 6 stats-load including real SRT/SRTLA legacy
   endpoints under concurrent polling, and 3 webhook tests. Repeated full local
   runs occasionally hit the pre-existing intermittent libsrt setup error

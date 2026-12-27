@@ -581,11 +581,13 @@ pub struct CheckReport {
 ///
 /// # Errors
 /// Same conditions as [`Store::open`]: a missing file (unless it would be
-/// created), corruption, or a schema newer than this binary.
+/// created), corruption, a schema newer than this binary, or, with
+/// `import_legacy_aliases`, SLS publisher ids the pending import would refuse.
 pub fn check(
     path: &Path,
     create_if_missing: bool,
     import_sls: bool,
+    import_legacy_aliases: bool,
 ) -> Result<CheckReport, DbError> {
     if !path.exists() {
         if create_if_missing {
@@ -657,6 +659,9 @@ pub fn check(
         sls_api_keys: 0,
     };
     if sls_import_pending {
+        if import_legacy_aliases {
+            ensure_sls_aliases_importable(&conn)?;
+        }
         report.sls_publishers = conn.query_row(
             "SELECT COUNT(DISTINCT publisher) FROM stream_ids",
             [],
@@ -2537,6 +2542,47 @@ fn backfill_player_stats_keys(
     Ok(count)
 }
 
+/// Refuse SLS publisher ids that must be kept as aliases but cannot be.
+///
+/// Shared by the import and `--check`, so that a check before the migration
+/// names the same rows the first start would stop at. All of them are listed at
+/// once, by their `stream_ids.id` and a redacted id.
+fn ensure_sls_aliases_importable(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT MIN(id), publisher, \
+                EXISTS(SELECT 1 FROM stream_ids p WHERE p.player = s.publisher) \
+         FROM stream_ids s GROUP BY publisher ORDER BY MIN(id)",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut problems = Vec::new();
+    while let Some(row) = rows.next()? {
+        let publisher: String = row.get(1)?;
+        if secret::validate_stream_key(&publisher).is_ok() {
+            continue;
+        }
+        let reason = match secret::validate_legacy_publisher_alias(&publisher) {
+            Err(e) => e,
+            // Whoever may watch would hold a credential to publish.
+            Ok(()) if row.get(2)? => "the same id is also a player id".into(),
+            Ok(()) => continue,
+        };
+        problems.push(format!(
+            "stream_ids row {} ({}): {reason}",
+            row.get::<_, i64>(0)?,
+            secret::redact(&publisher)
+        ));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::Invalid(format!(
+        "{} SLS publisher id(s) cannot be imported as a legacy alias; nothing was imported. \
+         Change them in the old server, or import with the compatibility options off:\n  {}",
+        problems.len(),
+        problems.join("\n  ")
+    )))
+}
+
 /// Copy rows from an SLS 1.5.2 database into the own schema.
 ///
 /// SLS stores `stream_ids(publisher, player)` pairs and `api_keys(key_hash, ...)`.
@@ -2555,6 +2601,9 @@ fn import_sls_rows(
     legacy_aliases_enabled: bool,
 ) -> Result<(usize, usize, usize), DbError> {
     let has_stream_ids = table_exists(conn, "stream_ids")?;
+    if has_stream_ids && legacy_aliases_enabled {
+        ensure_sls_aliases_importable(conn)?;
+    }
     let mut streams = 0usize;
     let mut pending_aliases: Vec<(i64, String)> = Vec::new();
     if has_stream_ids {
@@ -2581,17 +2630,8 @@ fn import_sls_rows(
                 None => {
                     let regular_ok = secret::validate_stream_key(&publisher).is_ok()
                         && !used_keys.contains(&publisher);
-                    let legacy_alias = if legacy_aliases_enabled && !regular_ok {
-                        if let Err(e) = secret::validate_legacy_publisher_alias(&publisher) {
-                            return Err(DbError::Invalid(format!(
-                                "SLS publisher id {} cannot be imported as a legacy alias: {e}",
-                                secret::redact(&publisher)
-                            )));
-                        }
-                        Some(publisher.clone())
-                    } else {
-                        None
-                    };
+                    let legacy_alias =
+                        (legacy_aliases_enabled && !regular_ok).then(|| publisher.clone());
                     let key = if regular_ok {
                         publisher.clone()
                     } else {
@@ -2667,7 +2707,11 @@ fn import_sls_rows(
                 "INSERT OR IGNORE INTO api_keys(key_hash, name, permissions, active, last_used) \
                  SELECT {hash_col}, name, COALESCE(permissions, 'read'), COALESCE(active, 1), last_used FROM api_keys"
             );
-            keys = conn.execute(&sql, [])?;
+            conn.execute(&sql, [])?;
+            // SLS uses the same table name, so its rows are usually in place
+            // already and the statement above inserts none. Count the rows.
+            keys = conn.query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get::<_, i64>(0))?
+                as usize;
             // SLS stores plain SHA-256 hex. Mark those hashes so they are
             // accepted once and replaced by this server's keyed hash on first use.
             conn.execute(
