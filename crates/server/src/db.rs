@@ -13,6 +13,7 @@
 //!    `AuthSnapshot`; this module owns the single writer.
 
 use crate::audit::AuditLog;
+use crate::config::LegacyStatsMode;
 use crate::secret::{self, API_PREFIX, GeneratedKey, STATS_PREFIX, SecretBox, SecretError};
 use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,6 +174,9 @@ pub struct AuthSnapshot {
     stats_index: StatsIndex,
     /// Whether legacy publisher aliases are consulted after regular keys miss.
     legacy_publisher_aliases_enabled: bool,
+    /// Whether `/stats/{id}` in OpenIRL 1.0.1 mode may resolve stored aliases
+    /// without enabling alias authentication.
+    legacy_stats_publisher_aliases_enabled: bool,
     /// Exact, case-sensitive alias digests resolving to canonical streams.
     legacy_publisher_aliases: HashMap<secret::KeyDigest, LegacyAliasTarget>,
     /// Stored rows retained so a hasher or stream rebuild can reindex them.
@@ -197,8 +201,11 @@ struct LegacyAliasTarget {
 struct StatsIndex {
     /// Stream stats keys and the players' own stats keys.
     stats_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
-    /// The player keys themselves (`api.player_key_as_stats_key`).
+    /// The player keys themselves (`api.player_key_as_stats_key` and the
+    /// OpenIRL 1.5.2 legacy stats lookup).
     player_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
+    /// Canonical publisher keys for O(1) stats lookups.
+    publisher_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
 }
 
 impl StatsIndex {
@@ -209,6 +216,9 @@ impl StatsIndex {
             if let Some(digest) = secret::parse_digest(&stream.stats_key_hash) {
                 index.stats_keys.insert(digest, Arc::clone(stream));
             }
+            index
+                .publisher_keys
+                .insert(hasher.digest(&stream.publisher_key), Arc::clone(stream));
         }
         for stream in streams {
             for player in &stream.player_keys {
@@ -236,6 +246,7 @@ impl Default for AuthSnapshot {
             api_keys: Vec::new(),
             stats_index: StatsIndex::default(),
             legacy_publisher_aliases_enabled: false,
+            legacy_stats_publisher_aliases_enabled: false,
             legacy_publisher_aliases: HashMap::new(),
             legacy_publisher_alias_rows: Vec::new(),
             data_version: 0,
@@ -274,6 +285,26 @@ impl AuthSnapshot {
             .map(Arc::as_ref)
     }
 
+    /// Find a stream by its canonical publisher key through the precomputed
+    /// digest index (O(1), no scan over streams).
+    #[must_use]
+    pub fn stream_by_publisher_indexed(&self, key: &str) -> Option<&StreamDef> {
+        self.stats_index
+            .publisher_keys
+            .get(&self.hasher.digest(key))
+            .map(Arc::as_ref)
+    }
+
+    /// Find a stream by one of its player keys through the precomputed digest
+    /// index. Used by the OpenIRL 1.5.2 legacy stats lookup.
+    #[must_use]
+    pub fn stream_by_player_key_indexed(&self, key: &str) -> Option<&StreamDef> {
+        self.stats_index
+            .player_keys
+            .get(&self.hasher.digest(key))
+            .map(Arc::as_ref)
+    }
+
     /// Find a stream by an exact legacy publisher alias and return its row id too.
     /// Disabled compatibility returns before hashing or touching the index.
     #[must_use]
@@ -284,7 +315,21 @@ impl AuthSnapshot {
         let digest = self.hasher.digest(key);
         self.legacy_publisher_aliases
             .get(&digest)
-            .map(|target| (target.id, Arc::as_ref(&target.stream)))
+            .map(|target| (target.id, target.stream.as_ref()))
+    }
+
+    /// Resolve a legacy publisher alias for the opt-in OpenIRL 1.0.1 stats
+    /// route. This is gated by `legacy_stats_mode`, independent of whether
+    /// aliases are accepted as publisher credentials.
+    #[must_use]
+    pub fn stream_by_legacy_publisher_alias_for_stats(&self, key: &str) -> Option<&StreamDef> {
+        if !self.legacy_stats_publisher_aliases_enabled {
+            return None;
+        }
+        let digest = self.hasher.digest(key);
+        self.legacy_publisher_aliases
+            .get(&digest)
+            .map(|target| target.stream.as_ref())
     }
 
     /// Find a stream by one of its player keys.
@@ -411,9 +456,19 @@ impl AuthSnapshot {
         self
     }
 
+    /// Enable alias resolution only for the OpenIRL 1.0.1 stats mode. It does
+    /// not enable alias authentication.
+    #[must_use]
+    pub fn with_legacy_stats_publisher_aliases(mut self, rows: Vec<(i64, i64, String)>) -> Self {
+        self.legacy_stats_publisher_aliases_enabled = true;
+        self.legacy_publisher_alias_rows = rows;
+        self.rebuild_legacy_publisher_aliases();
+        self
+    }
+
     fn rebuild_legacy_publisher_aliases(&mut self) {
         self.legacy_publisher_aliases.clear();
-        if !self.legacy_publisher_aliases_enabled {
+        if !(self.legacy_publisher_aliases_enabled || self.legacy_stats_publisher_aliases_enabled) {
             return;
         }
         for (stream_id, alias_id, hash) in &self.legacy_publisher_alias_rows {
@@ -626,6 +681,8 @@ pub struct Store {
     snapshot: arc_swap::ArcSwap<AuthSnapshot>,
     /// Restart-level compatibility switch; alias rows live in SQLite either way.
     legacy_publisher_aliases_enabled: AtomicBool,
+    /// Restart-level legacy stats mode selected at startup.
+    legacy_stats_mode: LegacyStatsMode,
     /// The active webhook rows, so that an event on a media thread neither
     /// waits for the database lock nor reads the disk.
     webhooks: arc_swap::ArcSwap<Vec<Arc<WebhookRow>>>,
@@ -689,6 +746,30 @@ impl Store {
         backup_before_import: bool,
         admin_key_file: Option<&Path>,
         legacy_publisher_aliases: bool,
+    ) -> Result<(Arc<Self>, OpenReport), DbError> {
+        Self::open_with_legacy_compatibility(
+            path,
+            create_if_missing,
+            import_sls,
+            backup_before_import,
+            admin_key_file,
+            legacy_publisher_aliases,
+            LegacyStatsMode::Disabled,
+        )
+    }
+
+    /// Open the database with the restart-level legacy stat and alias modes.
+    ///
+    /// # Errors
+    /// Same as [`Store::open`].
+    pub fn open_with_legacy_compatibility(
+        path: &Path,
+        create_if_missing: bool,
+        import_sls: bool,
+        backup_before_import: bool,
+        admin_key_file: Option<&Path>,
+        legacy_publisher_aliases: bool,
+        legacy_stats_mode: LegacyStatsMode,
     ) -> Result<(Arc<Self>, OpenReport), DbError> {
         let existed = path.exists();
         if !existed {
@@ -799,7 +880,12 @@ impl Store {
             // (a corrupt row, a full disk) must leave the SLS database as it was,
             // so the next start retries instead of tripping over a half import.
             let tx = conn.unchecked_transaction()?;
-            let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, legacy_publisher_aliases)?;
+            // OpenIRL 1.0.1 stats resolves the old publisher paths. Store those
+            // aliases for that mode too, while only the alias switch enables
+            // alias authentication.
+            let import_legacy_aliases =
+                legacy_publisher_aliases || legacy_stats_mode == LegacyStatsMode::Openirl10;
+            let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, import_legacy_aliases)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
                 params![IMPORT_MARKER, format!("sls-imported:{streams}:{keys}")],
@@ -880,6 +966,7 @@ impl Store {
             hasher,
             snapshot: arc_swap::ArcSwap::from_pointee(AuthSnapshot::default()),
             legacy_publisher_aliases_enabled: AtomicBool::new(legacy_publisher_aliases),
+            legacy_stats_mode,
             webhooks: arc_swap::ArcSwap::default(),
             webhooks_stale: AtomicBool::new(false),
         });
@@ -999,8 +1086,10 @@ impl Store {
         let legacy_publisher_aliases_enabled = self
             .legacy_publisher_aliases_enabled
             .load(Ordering::Relaxed);
+        let legacy_stats_publisher_aliases_enabled =
+            self.legacy_stats_mode == LegacyStatsMode::Openirl10;
         let legacy_publisher_alias_rows: Vec<(i64, i64, String)> =
-            if legacy_publisher_aliases_enabled {
+            if legacy_publisher_aliases_enabled || legacy_stats_publisher_aliases_enabled {
                 let mut stmt = conn.prepare(
                     "SELECT pa.stream_id, pa.id, pa.alias_hash FROM publisher_aliases pa \
                      JOIN streams s ON s.id = pa.stream_id WHERE s.active = 1 ORDER BY pa.id",
@@ -1020,6 +1109,7 @@ impl Store {
             player_stats_keys,
             api_keys,
             legacy_publisher_aliases_enabled,
+            legacy_stats_publisher_aliases_enabled,
             legacy_publisher_aliases: HashMap::new(),
             legacy_publisher_alias_rows,
             data_version,
@@ -1636,6 +1726,32 @@ impl Store {
                 alias_hint: r.get(1)?,
                 created_at: r.get(2)?,
             })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(DbError::from)
+    }
+
+    /// List all stored aliases of active streams in one query. Used by the
+    /// panels so rendering N streams does not issue N alias requests.
+    ///
+    /// # Errors
+    /// Propagates SQLite failures.
+    pub fn list_all_publisher_aliases(&self) -> Result<Vec<(i64, PublisherAlias)>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT pa.stream_id, pa.id, pa.alias_hint, pa.created_at \
+             FROM publisher_aliases pa \
+             JOIN streams s ON s.id = pa.stream_id \
+             WHERE s.active = 1 ORDER BY pa.stream_id, pa.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                PublisherAlias {
+                    id: r.get(1)?,
+                    alias_hint: r.get(2)?,
+                    created_at: r.get(3)?,
+                },
+            ))
         })?;
         rows.collect::<Result<_, _>>().map_err(DbError::from)
     }

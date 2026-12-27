@@ -25,8 +25,9 @@ through its SLS and OpenIRL adapters) and measurement on real hardware; see
 - **HTTP API** on `0.0.0.0:8080`: `/api/v1` for streams, sessions, keys,
   webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
   SLS/OpenIRL shapes on request (fields described in
-  [`docs/STATISTICS.md`](docs/STATISTICS.md)); `/healthz`, `/readyz` and
-  `/metrics`.
+  [`docs/STATISTICS.md`](docs/STATISTICS.md)); optional unauthenticated legacy
+  OpenIRL 1.5.2 and 1.0.1 stats paths via `compatibility.legacy_stats_mode`;
+  `/healthz`, `/readyz` and `/metrics`.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
 
@@ -95,7 +96,14 @@ stored legacy path-based publisher IDs such as `srt-handy/live_123456` as
 additional credentials for an existing canonical stream. Regular publisher keys
 and all existing token rules are unchanged. The option requires a restart;
 alias creation and revocation through `/api/v1/streams/{id}/publisher-aliases`
-take effect immediately. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#compatibility),
+take effect immediately.
+
+`[compatibility] legacy_stats_mode` (default `"disabled"`) optionally serves
+the legacy OpenIRL SLS 1.5.2 (`"openirl_1_5"`) or 1.0.1 (`"openirl_1_0"`)
+unauthenticated stats endpoints for older clients. Modern authenticated
+`/stats?key=…` and `/api/v1/stats` endpoints stay unchanged and are recommended
+for new setups; legacy modes require a restart and expose stream statistics
+without a key. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#compatibility),
 [`docs/API.md`](docs/API.md), and [`docs/MIGRATION.md`](docs/MIGRATION.md#opt-in-legacy-publisher-aliases).
 
 ## Deployment

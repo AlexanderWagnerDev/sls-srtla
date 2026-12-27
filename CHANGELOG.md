@@ -29,6 +29,54 @@ workflow publishes exactly that section as the release notes.
   publisher IDs as aliases and reports the count; unsupported IDs or conflicts
   roll the import back. See `docs/API.md` and `docs/MIGRATION.md`.
 
+- `compatibility`: opt-in `compatibility.legacy_stats_mode` (restart-level,
+  default `"disabled"`, values `"openirl_1_5"` and `"openirl_1_0"`) serves the
+  legacy OpenIRL SLS stats paths without changing the modern authenticated
+  `/stats?key=…`, `&slsstats`, `&openirlstats`, `/stats/{publisher}?key=…`,
+  `/api/v1/stats` or `/api/v1/stats/{publisher}` routes. `"openirl_1_5"` serves
+  `GET /stats/{player_id}` (default OpenIRL 1.5.2 body with SRTLA peers/totals,
+  or deprecated `publishers.live` camelCase body with `?legacy=1` plus
+  `Deprecation`/`Warning` headers); `"openirl_1_0"` serves
+  `GET /stats/{publisher_id}` keyed by the requested ID, resolving exact stored
+  legacy aliases in O(1) independent of alias authentication. Responses preserve
+  online/offline, invalid-ID HTTP codes, numeric types and units; `reset` is
+  accepted but ignored so public legacy requests cannot reset modern cumulative
+  counters. `/api/v1/server` advertises
+  `capabilities.legacy_stats.{supported,enabled,mode}`. Legacy modes are opt-in
+  unauthenticated compatibility endpoints with documented firewall/rate-limit
+  requirements. See `docs/API.md`, `docs/STATISTICS.md`, `docs/CONFIGURATION.md`
+  and `docs/MIGRATION.md`.
+- `api`: `GET /api/v1/publisher-aliases` (requires `read`) lists aliases of all
+  active streams in one flat request (`stream_id`, `id`, `alias_hint`,
+  `created_at`), ordered by `stream_id` and alias id. Panels use it once instead
+  of one alias request per stream (N+1 fix); per-stream alias endpoints remain.
+- `panels`: all public and private panel branches feature-detect
+  `capabilities.legacy_stats` from `/api/v1/server` and show mode-dependent
+  legacy stats URLs (`openirl_1_5`: player default plus `?legacy=1` URLs;
+  `openirl_1_0`: publisher URL) alongside the recommended modern authenticated
+  URLs. Old or disabled backends hide legacy URLs; alias validation and messages
+  drop `~` and `:`.
+
+### Changed
+
+- `compatibility`: legacy publisher aliases now accept only ASCII letters,
+  digits and `-._` per non-empty non-dot path segment plus `/`; `~` and `:` are
+  rejected. The regular `validate_stream_key()` rules are unchanged.
+- `api`: legacy stats path validation rejects percent encoding, backslashes,
+  control characters, whitespace and empty/dot segments; lookup uses the
+  precomputed O(1) `AuthSnapshot` indexes, so no SQLite query is added per
+  request or media packet. Tests cover real SRT/SRTLA publishers, concurrent
+  legacy polling, offline/invalid IDs and modern-selector precedence.
+
+### Security
+
+- `api`: access logs, log lines and metrics redact `/stats/{credential}`
+  paths to `/stats` in addition to stripping query strings, so legacy aliases,
+  player keys, publisher keys and stats keys never reach logs. Legacy stats
+  bodies never disclose a canonical publisher key or another stream's
+  credential; legacy modes require explicit opt-in and no unauthenticated
+  stats route exists by default.
+
 ### Fixed
 
 - `release`: pushing a `v*` tag skipped every job after the tag and version

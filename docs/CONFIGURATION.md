@@ -208,9 +208,12 @@ to parse, so nothing is silently ignored.
 | `player_key_as_stats_key` | `true` | Accept a player key as the key on `/stats?key=`. Off requires the stream's or a player's own stats key. |
 | `max_body_bytes` | `65536` | Maximum request body. |
 
-`/stats` always requires a key: the stream's stats key, a player's own stats
-key, or (while `player_key_as_stats_key` is on) a player key. The old
-`api.require_stats_key` opt-out was removed.
+The modern `/stats` routes always require a key: the stream's stats key, a
+player's own stats key, or (while `player_key_as_stats_key` is on) a player key.
+The old `api.require_stats_key` opt-out was removed. The opt-in legacy paths
+selected by `compatibility.legacy_stats_mode` are deliberately unauthenticated
+compatibility endpoints; keep the API port firewalled or behind a proxy and
+prefer the modern stats URLs for new setups.
 
 A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/readyz`
 and `/metrics` are never throttled, so a monitoring scrape cannot be starved by user
@@ -228,8 +231,9 @@ traffic.
 These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
 `ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings,
-`compatibility.legacy_publisher_aliases` and `server.worker_threads`. Alias
-creation and revocation remain immediate. The log names them:
+`compatibility.legacy_publisher_aliases`, `compatibility.legacy_stats_mode` and
+`server.worker_threads`. Alias creation and revocation remain immediate. The log
+names them:
 
 ```
 WARN configuration reloaded; these need a restart needs_restart="ingest.listen, srtla"
@@ -290,22 +294,48 @@ API (see `docs/API.md`): never, from the same source address, or always.
 | Key | Default | Meaning |
 |---|---|---|
 | `legacy_publisher_aliases` | `false` | Also accept stored path-based legacy publisher aliases as alternate credentials for their canonical stream. |
+| `legacy_stats_mode` | `"disabled"` | Restart-only opt-in legacy stats endpoints: `"disabled"`, `"openirl_1_5"` or `"openirl_1_0"`. |
 
-When disabled, stored aliases are never consulted for publisher authentication.
-When enabled, the regular publisher key is checked first; only after a miss is
-the exact, case-sensitive alias digest looked up in the in-memory
-`AuthSnapshot`. Changing this option requires a restart (a `SIGHUP` reload
-reports it as restart-required). Alias creation and revocation through the API
-or SQLite take effect without a restart, including changes made by another
-process.
+When `legacy_publisher_aliases` is disabled, stored aliases are never consulted
+for publisher authentication. When enabled, the regular publisher key is checked
+first; only after a miss is the exact, case-sensitive alias digest looked up in
+the in-memory `AuthSnapshot`. Changing either switch requires a restart (a
+`SIGHUP` reload reports it as restart-required). Alias creation and revocation
+through the API or SQLite take effect without a restart, including changes made
+by another process.
 
 Aliases are validated separately from regular stream keys. They must contain
-at least one `/`, be at most 256 bytes, and use one or more non-empty,
-non-dot segments made of ASCII letters, digits and `-._~:`. Empty segments,
+at least one `/`, be at most 256 bytes, and use one or more non-empty, non-dot
+segments made of ASCII letters, digits and `-._` (no `~` or `:`). Empty segments,
 `.`/`..`, percent encoding, backslashes, whitespace, control characters,
 reserved SRT characters, wildcards, UTF-8 and case folding are rejected. The
-regular `validate_stream_key()` rules are unchanged. See `docs/API.md` for the
-management endpoints and `docs/MIGRATION.md` for automatic SLS import.
+regular `validate_stream_key()` rules are unchanged.
+
+`legacy_stats_mode` selects which unauthenticated legacy stats path is served
+while leaving the modern `/stats?key=...`, `/stats/{publisher}?key=...`,
+`/api/v1/stats` and `/api/v1/stats/{publisher}` routes unchanged:
+
+- `"openirl_1_5"` serves OpenIRL SLS 1.5.2 at `GET /stats/{player_id}` (and,
+  while a direct publisher is active, `GET /stats/{publisher_key}`): the
+  default OpenIRL 1.5.2 body with SRTLA peers and totals, or the deprecated
+  `publishers.live` camelCase body with `?legacy=1` plus `Deprecation` and
+  `Warning` headers.
+- `"openirl_1_0"` serves OpenIRL SLS 1.0.1 at `GET /stats/{publisher_id}`,
+  resolving an exact stored legacy publisher alias (or a canonical publisher
+  key) and keying the ten-field response by the requested ID. Alias stats
+  lookup is independent of `legacy_publisher_aliases`, which still controls
+  alias authentication; the SLS import stores aliases when either setting
+  requests them.
+- `"disabled"` (the default) returns the modern 404 error on legacy paths.
+
+Both legacy modes are opt-in and unauthenticated: anyone who knows or can guess
+player, publisher or alias IDs can read the corresponding stream statistics.
+Restrict port `8080` with a firewall or reverse proxy, rely on
+`api.rate_limit_stats`, and prefer the authenticated modern endpoints. Legacy
+requests accept the old `reset` parameter but deliberately ignore it so a public
+request cannot reset modern cumulative counters. Access logs redact every
+`/stats/{...}` credential path to `/stats`. See `docs/API.md` for exact bodies,
+headers, codes and the security contract, and `docs/STATISTICS.md` for fields.
 
 ## Validation rules
 

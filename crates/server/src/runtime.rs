@@ -391,6 +391,9 @@ impl Server {
         {
             needs_restart.push("compatibility.legacy_publisher_aliases");
         }
+        if next.compatibility.legacy_stats_mode != before.compatibility.legacy_stats_mode {
+            needs_restart.push("compatibility.legacy_stats_mode");
+        }
         if next.server.control_threads != before.server.control_threads
             || next.server.shutdown_grace != before.server.shutdown_grace
             || next.server.webhook_queue != before.server.webhook_queue
@@ -795,6 +798,8 @@ mod tests {
             next.egress.min_latency_ms += 1;
             next.api.max_body_bytes += 1;
             next.limits.max_bitrate_kbps += 1;
+            next.compatibility.legacy_publisher_aliases = true;
+            next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::Openirl15;
             let needs_restart = server.apply_reload(&next);
             assert!(
                 needs_restart.iter().any(|name| name.contains("latency")),
@@ -807,6 +812,14 @@ mod tests {
             assert!(
                 needs_restart.iter().any(|name| name.contains("limits")),
                 "a limit change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.contains(&"compatibility.legacy_publisher_aliases"),
+                "an alias compatibility change must be reported: {needs_restart:?}"
+            );
+            assert!(
+                needs_restart.contains(&"compatibility.legacy_stats_mode"),
+                "a legacy stats mode change must be reported: {needs_restart:?}"
             );
             server.shutdown();
         }

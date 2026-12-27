@@ -15,12 +15,13 @@
 //! directly except through the store's methods, which serialise writes.
 
 use crate::audit::AccessRow;
+use crate::config::LegacyStatsMode;
 use crate::db::{Permissions, PlayerKey, StreamDef};
 use crate::registry::StreamState;
 use crate::runtime::Shared;
 use crate::stats::{self, SCHEMA};
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, OriginalUri, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -180,9 +181,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/stats", get(sls_stats))
-        .route("/stats/{publisher}", get(sls_stats_for))
+        .route("/stats/{*publisher}", get(sls_stats_for))
         .route("/api/v1/server", get(server_info))
         .route("/api/v1/streams", get(list_streams).post(create_stream))
+        .route("/api/v1/publisher-aliases", get(list_all_publisher_aliases))
         .route(
             "/api/v1/streams/{id}",
             get(get_stream).patch(patch_stream).delete(delete_stream),
@@ -300,8 +302,13 @@ async fn record_access(
         // Only authenticated endpoints are logged: `/healthz` and `/metrics` are
         // not part of the audit trail and would only add noise.
         if path.starts_with("/api/v1") || path.starts_with("/stats") {
-            // `path` has no query string, which can carry a stats key.
-            let mut row = AccessRow::now(path, method, ip, response.status().as_u16());
+            // Query strings and `/stats/{credential}` path segments are redacted.
+            let mut row = AccessRow::now(
+                crate::secret::redacted_url(&path).to_owned(),
+                method,
+                ip,
+                response.status().as_u16(),
+            );
             row.api_key_id = api_key_id;
             state.shared.store.audit().access(row);
         }
@@ -542,6 +549,12 @@ struct StatsQuery {
     openirlstats: Option<String>,
     /// `&slsstats`: answer in the SLS classic shape.
     slsstats: Option<String>,
+    /// OpenIRL SLS 1.5.2 `?legacy=1`: answer in the classic `publishers.live` shape.
+    legacy: Option<String>,
+    /// Old `?reset` parameter. Deliberately ignored: public legacy requests must
+    /// not mutate modern cumulative statistics.
+    #[allow(dead_code)]
+    reset: Option<String>,
 }
 
 impl StatsQuery {
@@ -553,6 +566,17 @@ impl StatsQuery {
     /// OpenIRL format when requested and SLS was not.
     fn wants_openirl(&self) -> bool {
         self.openirlstats.is_some() && !self.wants_sls()
+    }
+
+    /// Any explicit modern selector (even an empty/invalid key) keeps the modern
+    /// authentication path; it never falls back to a legacy public route.
+    fn has_modern_selector(&self) -> bool {
+        self.key.is_some() || self.slsstats.is_some() || self.openirlstats.is_some()
+    }
+
+    /// OpenIRL 1.5.2 only treats the exact value `1` as legacy format.
+    fn wants_legacy_shape(&self) -> bool {
+        self.legacy.as_deref() == Some("1")
     }
 }
 
@@ -568,6 +592,134 @@ fn stats_body(stats: &stats::StreamStats, query: &StatsQuery) -> Response {
     }
 }
 
+fn stats_error_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"status": "error"})),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct LegacyPlayerError {
+    status: &'static str,
+    message: &'static str,
+}
+
+fn add_legacy_deprecation_headers(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert("deprecation", HeaderValue::from_static("true"));
+    response.headers_mut().insert(
+        "warning",
+        HeaderValue::from_static(
+            "299 - \"The legacy stats format is deprecated and will be removed in a future release. Use the default stats format.\"",
+        ),
+    );
+}
+
+fn legacy_15_invalid_player_response(legacy: bool) -> Response {
+    let mut response = (
+        StatusCode::NOT_FOUND,
+        Json(LegacyPlayerError {
+            status: "error",
+            message: "Invalid player key",
+        }),
+    )
+        .into_response();
+    if legacy {
+        add_legacy_deprecation_headers(&mut response);
+    }
+    response
+}
+
+fn legacy_15_response(body: impl Serialize, legacy: bool) -> Response {
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    if legacy {
+        add_legacy_deprecation_headers(&mut response);
+    }
+    response
+}
+
+/// Reject raw path traversal, decoding tricks and unsafe segments before a
+/// legacy route resolves a credential-like path. The decoded form must equal
+/// the raw path, so `%2F`, `%2E`, `..` and empty segments never reach a lookup.
+fn legacy_path_is_safe(uri_path: &str, decoded: &str) -> bool {
+    let Some(raw) = uri_path.strip_prefix("/stats/") else {
+        return false;
+    };
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw != decoded
+        || raw.contains('%')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    !raw.split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+}
+
+fn legacy_openirl_15(
+    state: &ApiState,
+    uri_path: &str,
+    player_id: &str,
+    query: &StatsQuery,
+) -> Response {
+    if !legacy_path_is_safe(uri_path, player_id) {
+        return legacy_15_invalid_player_response(query.wants_legacy_shape());
+    }
+    let shared = &state.shared;
+    let snapshot = shared.auth.snapshot();
+    // OpenIRL 1.5.2 maps player keys to publishers, then falls back to a
+    // directly named active publisher. `player_stream` decides whether a valid
+    // mapping exists even while the publisher is offline.
+    let player_stream = snapshot.stream_by_player_key_indexed(player_id);
+    let stream = match player_stream {
+        Some(stream) => stream,
+        None => match snapshot.stream_by_publisher_indexed(player_id) {
+            Some(stream) => stream,
+            None => return legacy_15_invalid_player_response(query.wants_legacy_shape()),
+        },
+    };
+    let stats = stream_stats(shared, stream);
+    if !stats.publisher_connected && player_stream.is_none() {
+        // A direct publisher key only works while the reference server has the
+        // publisher in its active map; an offline direct key is an invalid id.
+        return legacy_15_invalid_player_response(query.wants_legacy_shape());
+    }
+    if query.wants_legacy_shape() {
+        legacy_15_response(stats::to_openirl_15_legacy(&stats), true)
+    } else {
+        legacy_15_response(stats::to_openirl_15(&stats), false)
+    }
+}
+
+fn legacy_openirl_10(state: &ApiState, uri_path: &str, publisher_id: &str) -> Response {
+    if !legacy_path_is_safe(uri_path, publisher_id) {
+        return stats_error_response();
+    }
+    let shared = &state.shared;
+    let snapshot = shared.auth.snapshot();
+    let mut stream = None;
+    if crate::secret::validate_legacy_publisher_alias(publisher_id).is_ok() {
+        stream = snapshot.stream_by_legacy_publisher_alias_for_stats(publisher_id);
+    }
+    if stream.is_none() && crate::secret::validate_stream_key(publisher_id).is_ok() {
+        stream = snapshot.stream_by_publisher_indexed(publisher_id);
+    }
+    let Some(stream) = stream else {
+        return (StatusCode::OK, Json(stats::OpenIrl10Stats::empty())).into_response();
+    };
+    let stats = stream_stats(shared, stream);
+    (
+        StatusCode::OK,
+        Json(stats::to_openirl_10(&stats, publisher_id)),
+    )
+        .into_response()
+}
+
 /// `GET /stats?key=<stats_key>`: exactly one publisher, SLS field names.
 async fn sls_stats(
     State(state): State<ApiState>,
@@ -578,11 +730,7 @@ async fn sls_stats(
     let ip = state.client_ip(&conn, &headers);
     let Some(key) = &query.key else {
         // No key is indistinguishable from a wrong key: 404, never 401.
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"status": "error"})),
-        )
-            .into_response();
+        return stats_error_response();
     };
     let Some(stream) = state.shared.auth.stats(
         key,
@@ -590,55 +738,52 @@ async fn sls_stats(
         Instant::now(),
         state.shared.api_runtime.load().player_key_as_stats_key,
     ) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"status": "error"})),
-        )
-            .into_response();
+        return stats_error_response();
     };
     let stats = stream_stats(&state.shared, &stream);
     stats_body(&stats, &query)
 }
 
-/// `GET /stats/{publisher}?key=<stats_key>`: the same body when the path names the
-/// publisher that owns the key.
+/// `GET /stats/{publisher}?key=<stats_key>` (modern), plus the opt-in legacy
+/// OpenIRL routes on the same wildcard path. A modern selector (`key`,
+/// `slsstats`, `openirlstats`) always takes the authenticated modern path,
+/// even if the key is empty or wrong; legacy mode is only considered when none
+/// of them is present.
 async fn sls_stats_for(
     State(state): State<ApiState>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    OriginalUri(original): OriginalUri,
     Path(publisher): Path<String>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
-    let ip = state.client_ip(&conn, &headers);
-    let Some(key) = &query.key else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"status": "error"})),
-        )
-            .into_response();
-    };
-    let Some(stream) = state.shared.auth.stats(
-        key,
-        ip,
-        Instant::now(),
-        state.shared.api_runtime.load().player_key_as_stats_key,
-    ) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"status": "error"})),
-        )
-            .into_response();
-    };
-    if stream.publisher_key != publisher {
-        // The key does not own this publisher; same 404 as an unknown key.
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"status": "error"})),
-        )
-            .into_response();
+    if query.has_modern_selector() {
+        let ip = state.client_ip(&conn, &headers);
+        let Some(key) = &query.key else {
+            return stats_error_response();
+        };
+        let Some(stream) = state.shared.auth.stats(
+            key,
+            ip,
+            Instant::now(),
+            state.shared.api_runtime.load().player_key_as_stats_key,
+        ) else {
+            return stats_error_response();
+        };
+        if stream.publisher_key != publisher {
+            // The key does not own this publisher; same 404 as an unknown key.
+            return stats_error_response();
+        }
+        let stats = stream_stats(&state.shared, &stream);
+        return stats_body(&stats, &query);
     }
-    let stats = stream_stats(&state.shared, &stream);
-    stats_body(&stats, &query)
+    match state.shared.config.compatibility.legacy_stats_mode {
+        LegacyStatsMode::Disabled => stats_error_response(),
+        LegacyStatsMode::Openirl15 => {
+            legacy_openirl_15(&state, original.path(), &publisher, &query)
+        }
+        LegacyStatsMode::Openirl10 => legacy_openirl_10(&state, original.path(), &publisher),
+    }
 }
 
 /// Average kbit/s of the current publisher since it connected; `None` in its
@@ -805,6 +950,11 @@ async fn server_info(
             "legacy_publisher_aliases": {
                 "supported": true,
                 "enabled": shared.config.compatibility.legacy_publisher_aliases,
+            },
+            "legacy_stats": {
+                "supported": true,
+                "enabled": shared.config.compatibility.legacy_stats_mode.is_enabled(),
+                "mode": shared.config.compatibility.legacy_stats_mode.as_str(),
             },
         },
     })))
@@ -1324,6 +1474,40 @@ impl From<crate::db::PublisherAlias> for PublisherAliasView {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct StreamPublisherAliasView {
+    stream_id: i64,
+    id: i64,
+    alias_hint: String,
+    created_at: String,
+}
+
+/// `GET /api/v1/publisher-aliases`: all aliases of active streams in one
+/// request, so panels do not issue one request per stream (N+1).
+async fn list_all_publisher_aliases(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<StreamPublisherAliasView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let aliases = state
+        .shared
+        .store
+        .list_all_publisher_aliases()
+        .map_err(store_problem)?;
+    Ok(Json(
+        aliases
+            .into_iter()
+            .map(|(stream_id, alias)| StreamPublisherAliasView {
+                stream_id,
+                id: alias.id,
+                alias_hint: alias.alias_hint,
+                created_at: alias.created_at,
+            })
+            .collect(),
+    ))
+}
+
 async fn list_publisher_aliases(
     State(state): State<ApiState>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
@@ -1797,7 +1981,7 @@ async fn stats_for(
     let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
-        .stream_by_publisher(&publisher)
+        .stream_by_publisher_indexed(&publisher)
         .ok_or_else(|| Problem::not_found("stream"))?;
     Ok(Json(stream_stats(&state.shared, stream)))
 }
@@ -2093,15 +2277,23 @@ mod tests {
     fn app_with_compatibility(
         legacy_publisher_aliases: bool,
     ) -> (Router, Arc<Shared>, String, tempfile::TempDir) {
+        app_with_legacy_modes(legacy_publisher_aliases, LegacyStatsMode::Disabled)
+    }
+
+    fn app_with_legacy_modes(
+        legacy_publisher_aliases: bool,
+        legacy_stats_mode: LegacyStatsMode,
+    ) -> (Router, Arc<Shared>, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api.db");
-        let (store, report) = crate::db::Store::open_with_compatibility(
+        let (store, report) = crate::db::Store::open_with_legacy_compatibility(
             &path,
             true,
             false,
             false,
             None,
             legacy_publisher_aliases,
+            legacy_stats_mode,
         )
         .unwrap();
         let admin = report
@@ -2132,6 +2324,7 @@ mod tests {
                 let mut config = Config::default();
                 config.database.path = path.clone();
                 config.compatibility.legacy_publisher_aliases = legacy_publisher_aliases;
+                config.compatibility.legacy_stats_mode = legacy_stats_mode;
                 config
             },
             store,
@@ -4087,6 +4280,51 @@ mod tests {
                 serde_json::json!({"supported": true, "enabled": expected}),
                 "{body}"
             );
+            assert_eq!(
+                body["capabilities"]["legacy_stats"],
+                serde_json::json!({
+                    "supported": true,
+                    "enabled": false,
+                    "mode": "disabled"
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn server_info_reports_legacy_stats_modes() {
+        for mode in [
+            LegacyStatsMode::Disabled,
+            LegacyStatsMode::Openirl15,
+            LegacyStatsMode::Openirl10,
+        ] {
+            let (app, _shared, admin, _dir) = app_with_legacy_modes(false, mode);
+            let (status, body) = call(
+                &app,
+                with_conn(
+                    Request::builder()
+                        .uri("/api/v1/server")
+                        .header("authorization", format!("Bearer {admin}")),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                body["capabilities"]["legacy_stats"],
+                serde_json::json!({
+                    "supported": true,
+                    "enabled": mode.is_enabled(),
+                    "mode": mode.as_str(),
+                }),
+                "{mode:?}: {body}"
+            );
+            assert_eq!(
+                body["capabilities"]["legacy_publisher_aliases"],
+                serde_json::json!({"supported": true, "enabled": false}),
+                "{body}"
+            );
         }
     }
 
@@ -4296,5 +4534,585 @@ mod tests {
                 .publisher("old/path", "127.0.0.1".parse().unwrap(), Instant::now()),
             crate::auth::PublisherAuth::UnknownKey
         ));
+    }
+
+    #[tokio::test]
+    async fn all_publisher_aliases_are_listed_in_one_readable_request() {
+        let (app, shared, admin, _dir) = app_with_compatibility(true);
+        let bearer = format!("Bearer {admin}");
+        let mut ids = Vec::new();
+        for (publisher, alias) in [
+            ("live_list_a", "srt-handy/live_a"),
+            ("live_list_b", "srt-group/live_b"),
+        ] {
+            let create = Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "publisher_key": publisher,
+                        "player_keys": [],
+                        "publisher_aliases": [alias],
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let (status, body) = call(&app, attach_conn(create)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            ids.push(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+                    .as_i64()
+                    .unwrap(),
+            );
+        }
+        let request = Request::builder()
+            .uri("/api/v1/publisher-aliases")
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rows = list.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+        assert_eq!(rows[0]["stream_id"].as_i64(), Some(ids[0]), "{body}");
+        assert_eq!(rows[1]["stream_id"].as_i64(), Some(ids[1]), "{body}");
+        assert!(rows[0]["id"].is_i64(), "{body}");
+        assert!(rows[0]["alias_hint"].is_string(), "{body}");
+        assert!(rows[0]["created_at"].is_string(), "{body}");
+        assert!(!body.contains("live_a"), "aliases must stay masked: {body}");
+
+        let (_, read_key) = shared
+            .store
+            .create_api_key("alias reader", Permissions::Read)
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let read_request = Request::builder()
+            .uri("/api/v1/publisher-aliases")
+            .header("authorization", format!("Bearer {}", read_key.plaintext))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(read_request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let anonymous = with_conn(Request::builder().uri("/api/v1/publisher-aliases"));
+        assert_eq!(call(&app, anonymous).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    const LEGACY_STATS_KEY: &str = "sts_legacy_stats1";
+    const LEGACY_PUBLISHER: &str = "live_legacy";
+    const LEGACY_PLAYER: &str = "play_legacy";
+    const LEGACY_ALIAS: &str = "srt-handy/live_123456";
+    const LEGACY_SLASH_PLAYER: &str = "srt-handy/play_legacy";
+
+    /// Seed one stream, player, alias and optionally a live SRT/SRTLA publisher.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_stats_app(
+        mode: LegacyStatsMode,
+        alias_auth: bool,
+        online: bool,
+        with_srtla: bool,
+        slash_player: bool,
+    ) -> (Router, Arc<Shared>, String, tempfile::TempDir) {
+        use std::time::Duration;
+        let (_, mut shared, admin, dir) = app_with_legacy_modes(alias_auth, mode);
+        let hasher = shared.store.hasher().clone();
+        let key = crate::secret::supplied_stats_key(&hasher, LEGACY_STATS_KEY).unwrap();
+        let player = crate::db::PlayerKey::with_generated_stats(&hasher, LEGACY_PLAYER).unwrap();
+        let (id, _) = shared
+            .store
+            .create_stream_with_stats_key_and_aliases(
+                LEGACY_PUBLISHER,
+                None,
+                None,
+                None,
+                None,
+                1,
+                None,
+                None,
+                key,
+                &[player],
+                &[LEGACY_ALIAS.to_string()],
+            )
+            .unwrap();
+        if slash_player {
+            // Imported SLS player keys may contain path separators; the store
+            // rejects them on API input, so seed it like an SLS migration would.
+            let slash_player =
+                crate::db::PlayerKey::with_generated_stats(&hasher, LEGACY_SLASH_PLAYER).unwrap();
+            let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+            conn.execute(
+                "INSERT INTO player_keys(stream_id, player_key, stats_key_hash, stats_key_hint) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    id,
+                    slash_player.key,
+                    slash_player.stats_key_hash,
+                    slash_player.stats_key_hint
+                ],
+            )
+            .unwrap();
+        }
+        shared.store.reload().unwrap();
+        shared.auth.reload(shared.store.snapshot());
+
+        if online {
+            let now = Instant::now();
+            let session = Arc::new(crate::registry::PublisherSession {
+                stream_id: id,
+                publisher_key: LEGACY_PUBLISHER.into(),
+                peer_ip: "192.0.2.1".parse().unwrap(),
+                started: now.checked_sub(Duration::from_secs(100)).unwrap(),
+                worker: 0,
+                via_srtla: with_srtla,
+                bytes_received: 68_750_000.into(),
+                packets_received: 1000.into(),
+                rtt_ms: 30.0f64.to_bits().into(),
+                latency_ms: Some(2000),
+                kick: false.into(),
+                bitrate: crate::stats::BitrateWindow::default(),
+                srt: crate::stats::SrtReceive::default(),
+            });
+            session.bitrate.record(5000, Duration::from_secs(60), now);
+            let sample = srt::Stats {
+                pkt_recv_unique_total: 997,
+                pkt_rcv_loss_total: 3,
+                pkt_rcv_drop_total: 1,
+                ms_rcv_buf: 1200,
+                ..srt::Stats::default()
+            };
+            session.srt.record(&sample, Duration::from_secs(60), now);
+            let entry = shared.registry.entry(id, LEGACY_PUBLISHER);
+            shared.registry.set_publisher(&entry, session);
+            if with_srtla {
+                let link = srtla::receiver::LinkStats {
+                    link_id: 0xBEEF,
+                    state: srtla::receiver::LinkState::Active,
+                    age_ms: 3,
+                    uptime_ms: 99_500,
+                    retrans_pkts: 7,
+                    rtt_ms: Some(41.5),
+                    duplicate_pkts: 1,
+                    throughput_kbit_s: Some(6200.0),
+                    unique_kbit_s: Some(6000.0),
+                    share_pct: Some(100.0),
+                    jitter_ms: Some(1.25),
+                    owd_rel_ms: Some(3),
+                    ack_stride: 10,
+                };
+                let status = Arc::new(crate::srtla_glue::SrtlaStatus::default());
+                status.set_per_stream(std::iter::once((id, Arc::new(vec![link]))).collect());
+                Arc::get_mut(&mut shared).unwrap().srtla = Some(status);
+            }
+        }
+        let app = router(Arc::clone(&shared));
+        (app, shared, admin, dir)
+    }
+
+    #[tokio::test]
+    async fn legacy_stats_routes_are_disabled_by_default_and_keep_modern_stats() {
+        let (app, _shared, admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Disabled, true, true, false, false);
+        for uri in [
+            format!("/stats/{LEGACY_PLAYER}"),
+            format!("/stats/{LEGACY_PLAYER}?legacy=1"),
+            format!("/stats/{LEGACY_ALIAS}"),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"error"}"#, "{uri}");
+        }
+        let modern = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={LEGACY_STATS_KEY}"))),
+        )
+        .await;
+        assert_eq!(modern.0, StatusCode::OK, "{}", modern.1);
+        assert!(modern.1.contains("\"schema\":\"stats.v1\""), "{}", modern.1);
+        let (_, admin_body) = send_json(&app, &admin, "GET", "/api/v1/server", "").await;
+        let info: serde_json::Value = serde_json::from_str(&admin_body).unwrap();
+        assert_eq!(
+            info["capabilities"]["legacy_stats"],
+            serde_json::json!({"supported": true, "enabled": false, "mode": "disabled"}),
+            "{admin_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_openirl_1_5_serves_player_stats_legacy_shape_online_and_offline() {
+        let (app, _shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Openirl15, true, true, false, true);
+        let request = with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}")));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        let publisher = &body["publisher"];
+        assert_eq!(publisher["dropped_pkts"], 1, "{body}");
+        assert_eq!(publisher["rtt"], 30.0, "{body}");
+        assert_eq!(publisher["buffer"], 1200, "{body}");
+        assert_eq!(publisher["bitrate"], 5000, "{body}");
+        assert!(publisher["throughput"].as_u64().unwrap_or(0) > 0, "{body}");
+        assert_eq!(publisher["uptime"], 100, "{body}");
+        assert_eq!(publisher["latency"], 2000, "{body}");
+        assert!(publisher.get("peers").is_none(), "{body}");
+        assert_eq!(publisher.as_object().unwrap().len(), 7, "{body}");
+        assert!(body.get("publishers").is_none(), "{body}");
+
+        // A path-based player ID resolves exactly like a plain player key.
+        let (status, slash_body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_SLASH_PLAYER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{slash_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&slash_body).unwrap()["publisher"]["bitrate"],
+            5000
+        );
+
+        // ?legacy=1 uses the classic publishers.live body, camelCase fields and
+        // deprecation headers, without peers or an inner status field.
+        let request = Request::builder().uri(format!("/stats/{LEGACY_PLAYER}?legacy=1"));
+        let response = app
+            .clone()
+            .oneshot(attach_conn(request.body(Body::empty()).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(
+            response
+                .headers()
+                .get("warning")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("legacy stats format is deprecated")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(legacy["status"], "ok", "{legacy}");
+        assert_eq!(legacy.as_object().unwrap().len(), 2, "{legacy}");
+        let entry = &legacy["publishers"]["live"];
+        for field in [
+            "pktRcvLoss",
+            "pktRcvDrop",
+            "bytesRcvLoss",
+            "bytesRcvDrop",
+            "mbpsRecvRate",
+            "rtt",
+            "msRcvBuf",
+            "mbpsBandwidth",
+            "bitrate",
+            "throughput",
+            "uptime",
+            "latency",
+        ] {
+            assert!(entry.get(field).is_some(), "missing {field}: {legacy}");
+        }
+        assert_eq!(entry["pktRcvLoss"], 3, "{legacy}");
+        assert_eq!(entry["pktRcvDrop"], 1, "{legacy}");
+        assert_eq!(entry["bytesRcvLoss"], 0, "{legacy}");
+        assert_eq!(entry["bytesRcvDrop"], 0, "{legacy}");
+        assert_eq!(entry["bitrate"], 5000, "{legacy}");
+        assert_eq!(entry["rtt"], 30.0, "{legacy}");
+        assert_eq!(entry["msRcvBuf"], 1200, "{legacy}");
+        assert_eq!(entry["latency"], 2000, "{legacy}");
+        assert_eq!(entry["uptime"], 100, "{legacy}");
+        assert_eq!(entry["mbpsRecvRate"], 5.0, "{legacy}");
+        assert!(entry.get("status").is_none(), "{legacy}");
+        assert!(entry.get("peers").is_none(), "{legacy}");
+        assert_eq!(entry.as_object().unwrap().len(), 12, "{legacy}");
+
+        // ?reset=1 must not reset the modern cumulative counters.
+        let reset = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}?reset=1"))),
+        )
+        .await;
+        assert_eq!(reset.0, StatusCode::OK, "{}", reset.1);
+        let modern = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={LEGACY_STATS_KEY}"))),
+        )
+        .await;
+        assert_eq!(modern.0, StatusCode::OK, "{}", modern.1);
+        let modern: serde_json::Value = serde_json::from_str(&modern.1).unwrap();
+        assert_eq!(modern["pkt_loss_total"], 3, "{modern}");
+        assert_eq!(modern["pkt_rcv_drop_total"], 1, "{modern}");
+
+        for uri in [
+            "/stats/unknown_player".to_string(),
+            "/stats/../play_legacy".to_string(),
+            "/stats/play%2Elegacy".to_string(),
+            "/stats/live%2Flegacy".to_string(),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(
+                body, r#"{"status":"error","message":"Invalid player key"}"#,
+                "{uri}"
+            );
+        }
+        // Explicit modern selectors never fall back to the legacy route.
+        for uri in [
+            "/stats/play_legacy?key=".to_string(),
+            "/stats/play_legacy?key=wrong".to_string(),
+            "/stats/play_legacy?slsstats=1".to_string(),
+            "/stats/play_legacy?openirlstats=1".to_string(),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"error"}"#, "{uri}");
+        }
+        // Canonical publisher key fallback works while the publisher is online.
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PUBLISHER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"publisher\""));
+    }
+
+    #[tokio::test]
+    async fn legacy_openirl_1_5_supports_srtla_peers_and_totals() {
+        let (app, _shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Openirl15, false, true, true, false);
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let publisher = &response["publisher"];
+        assert_eq!(publisher["bitrate"], 6000, "{body}");
+        assert_eq!(publisher["throughput"], 6200, "{body}");
+        let peers = publisher["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1, "{body}");
+        assert_eq!(peers[0]["connection_id"], "0000beef");
+        assert_eq!(peers[0]["bitrate"], 6000);
+        assert_eq!(peers[0]["throughput"], 6200);
+        assert_eq!(peers[0]["jitter"], 1.25);
+        assert_eq!(peers[0]["uptime"], 99);
+        assert_eq!(peers[0].as_object().unwrap().len(), 5);
+
+        // The classic ?legacy=1 response has no peers and no SRTLA override.
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}?legacy=1"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let entry = &response["publishers"]["live"];
+        assert_eq!(entry["bitrate"], 5000, "{body}");
+        assert!(entry.get("peers").is_none(), "{body}");
+        assert!(entry.get("throughput").is_some(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn legacy_openirl_1_5_offline_player_is_ok_and_bad_player_is_404() {
+        let (app, _shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Openirl15, false, false, false, false);
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            r#"{"status":"ok","message":"Publisher is currently not streaming"}"#
+        );
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}?legacy=1"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let legacy: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(legacy["status"], "ok");
+        assert_eq!(legacy["message"], "Publisher is currently not streaming");
+        assert!(legacy["publishers"].as_object().unwrap().is_empty());
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats/unknown_player")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, r#"{"status":"error","message":"Invalid player key"}"#);
+        // The direct publisher fallback is only valid while it is active.
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PUBLISHER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, r#"{"status":"error","message":"Invalid player key"}"#);
+    }
+
+    #[tokio::test]
+    async fn legacy_openirl_1_0_resolves_alias_to_canonical_stream_without_alias_auth() {
+        let (app, shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Openirl10, false, true, true, false);
+        // Alias authentication remains off even though the 1.0.1 stats route
+        // resolves the stored alias hash.
+        assert!(matches!(
+            shared.auth.publisher(
+                LEGACY_ALIAS,
+                "198.51.100.1".parse().unwrap(),
+                Instant::now()
+            ),
+            crate::auth::PublisherAuth::UnknownKey
+        ));
+
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_ALIAS}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["status"], "ok", "{body}");
+        assert_eq!(response.as_object().unwrap().len(), 2, "{body}");
+        assert_eq!(
+            response["publishers"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![LEGACY_ALIAS],
+            "{body}"
+        );
+        let entry = &response["publishers"][LEGACY_ALIAS];
+        for field in [
+            "pktRcvLoss",
+            "pktRcvDrop",
+            "bytesRcvLoss",
+            "bytesRcvDrop",
+            "mbpsRecvRate",
+            "rtt",
+            "msRcvBuf",
+            "mbpsBandwidth",
+            "bitrate",
+            "uptime",
+        ] {
+            assert!(entry.get(field).is_some(), "missing {field}: {body}");
+        }
+        assert_eq!(entry.as_object().unwrap().len(), 10, "{body}");
+        assert_eq!(entry["pktRcvLoss"], 3);
+        assert_eq!(entry["pktRcvDrop"], 1);
+        assert_eq!(entry["bitrate"], 5000);
+        assert_eq!(entry["rtt"], 30.0);
+        assert_eq!(entry["msRcvBuf"], 1200);
+        assert_eq!(entry["uptime"], 100);
+        assert!(entry.get("throughput").is_none(), "{body}");
+        assert!(entry.get("latency").is_none(), "{body}");
+        assert!(entry.get("peers").is_none(), "{body}");
+
+        // The canonical key also works; player key and unknown alias return the
+        // reference empty object with HTTP 200, not an error.
+        let (status, canonical) = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PUBLISHER}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{canonical}");
+        let canonical: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(canonical["publishers"][LEGACY_PUBLISHER]["bitrate"], 5000);
+        for uri in [
+            format!("/stats/{LEGACY_PLAYER}"),
+            "/stats/unknown/publisher".to_string(),
+            "/stats/SRT-HANDY/LIVE_123456".to_string(),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"ok","publishers":{}}"#, "{uri}");
+        }
+        for uri in [
+            "/stats/../publisher".to_string(),
+            "/stats/srt-handy%2Flive_123456".to_string(),
+            "/stats/srt-handy/%2e%2e/live".to_string(),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"error"}"#, "{uri}");
+        }
+
+        // Modern authenticated routes and explicit selectors are unchanged and
+        // an invalid key never falls back to the legacy alias.
+        let modern = call(
+            &app,
+            with_conn(Request::builder().uri(format!("/stats?key={LEGACY_STATS_KEY}"))),
+        )
+        .await;
+        assert_eq!(modern.0, StatusCode::OK, "{}", modern.1);
+        assert!(modern.1.contains("\"schema\":\"stats.v1\""), "{}", modern.1);
+        let modern_path = call(
+            &app,
+            with_conn(
+                Request::builder().uri(format!("/stats/{LEGACY_PUBLISHER}?key={LEGACY_STATS_KEY}")),
+            ),
+        )
+        .await;
+        assert_eq!(modern_path.0, StatusCode::OK, "{}", modern_path.1);
+        for uri in [
+            format!("/stats/{LEGACY_ALIAS}?key=wrong"),
+            format!("/stats/{LEGACY_PUBLISHER}?key=wrong"),
+            format!("/stats/{LEGACY_ALIAS}?key="),
+            format!("/stats/{LEGACY_ALIAS}?slsstats=1"),
+            format!("/stats/{LEGACY_ALIAS}?openirlstats=1"),
+            format!("/stats/{LEGACY_ALIAS}?key=wrong&legacy=1"),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"error"}"#, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_openirl_1_0_offline_unknown_and_missing_alias_are_empty_ok() {
+        let (app, _shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::Openirl10, false, false, false, false);
+        for uri in [
+            format!("/stats/{LEGACY_ALIAS}"),
+            format!("/stats/{LEGACY_PUBLISHER}"),
+            "/stats/unknown/path".to_string(),
+        ] {
+            let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body, r#"{"status":"ok","publishers":{}}"#, "{uri}");
+        }
+        // The alias resolver does not accept aliases with ':'/'~' any more.
+        let (status, body) = call(
+            &app,
+            with_conn(Request::builder().uri("/stats/domain.example:8080/feed~1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, r#"{"status":"ok","publishers":{}}"#);
     }
 }

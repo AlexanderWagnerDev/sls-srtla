@@ -9,11 +9,13 @@ One process, four ports:
 | 4000 | UDP | Players. |
 | 4001 | UDP | Publishers. |
 | 5000 | UDP | SRTLA. |
-| 8080 | TCP | HTTP API. It binds every interface by default; firewall it or put a reverse proxy in front. |
+| 8080 | TCP | HTTP API. It binds every interface by default; firewall it or put a reverse proxy in front. With `compatibility.legacy_stats_mode` enabled it also serves unauthenticated legacy stats paths; keep that opt-in behind the same firewall/proxy and rate limit. |
 
 Run it as an unprivileged user that owns the database directory. The default
 `database.path` is `/var/lib/sls/streams.db`, the same path an SLS deployment
-uses, so an existing database is found and imported.
+uses, so an existing database is found and imported. Note that the legacy SLS
+`/health`, `/api/stream-ids` and `/api/keys` endpoints are not implemented; use
+`/healthz`, `/readyz`, `/api/v1/streams` and `/api/v1/api-keys`.
 
 ### systemd
 
@@ -190,7 +192,8 @@ Suggested alerts:
 
 `GET /healthz` is for liveness, `GET /readyz` for readiness. Readiness requires
 the database to answer, so a degraded database takes the instance out of rotation
-instead of failing requests.
+instead of failing requests. The legacy SLS `/health` path is not served; update
+probes to `/healthz` or `/readyz`.
 
 ## Logging
 
@@ -203,8 +206,13 @@ RUST_LOG=server=debug,libsrt=debug  # libsrt internals, very loud
 RUST_LOG=server::worker=trace       # per-socket detail
 ```
 
-Keys are never logged. A stats key in a URL is stripped before the line is
-written, so `GET /stats?key=sts_…` appears as `GET /stats`.
+Keys are never logged. A stats key in a query string and every credential path
+under `/stats/` are stripped before the line is written, so
+`GET /stats?key=sts_…`, `GET /stats/play_feed1` and
+`GET /stats/srt-handy/live_123456?legacy=1` all appear as `GET /stats`.
+Access-log rows and Prometheus labels contain only `/stats` or numeric stream
+ids, including for the opt-in legacy stats endpoints. Client software (such as
+NOALBS) can still log URLs it sends; treat those logs as sensitive.
 
 ## Troubleshooting
 
@@ -276,12 +284,14 @@ The database and its two secrets belong together:
 ```
 
 Losing `streams.hashkey` makes every API and stats key unusable and also makes
-stored legacy publisher aliases unmatchable; when streams, API keys or aliases
-exist the server refuses to start (exit 78) rather than mint a new secret.
-Replacing it with a different secret likewise prevents stored hashes from
-matching, so aliases fail closed. Back up and restore the three files together.
-An alias-only change can be rolled back by revoking the aliases or setting
-`compatibility.legacy_publisher_aliases = false` and restarting; no database
+stored legacy publisher aliases unmatchable (including the hash index used by
+the `openirl_1_0` legacy stats route); when streams, API keys or aliases exist
+the server refuses to start (exit 78) rather than mint a new secret. Replacing
+it with a different secret likewise prevents stored hashes from matching, so
+aliases fail closed. Back up and restore the three files together. An
+alias-only change can be rolled back by revoking the aliases or setting
+`compatibility.legacy_publisher_aliases = false` and/or
+`compatibility.legacy_stats_mode = "disabled"` and restarting; no database
 restore is needed. A migration rollback uses the pre-import `.bak-*` copy plus
 matching `streams.key` and `streams.hashkey`.
 

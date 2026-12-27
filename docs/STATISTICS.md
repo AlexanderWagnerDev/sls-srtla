@@ -12,12 +12,18 @@ routes; this document describes the bodies.
 | `GET /stats?key=<stats_key>&slsstats` | as above | [SLS shape](#sls-shape-slsstats) |
 | `GET /stats?key=<stats_key>&openirlstats` | as above | [OpenIRL shape](#openirl-shape-openirlstats) |
 | `GET /stats/{publisher}?key=<stats_key>` | as above, and `{publisher}` must be the key's own publisher | as above |
+| `GET /stats/{player_id}` (`compatibility.legacy_stats_mode = "openirl_1_5"`) | none (opt-in compatibility) | [legacy OpenIRL 1.5.2](#opt-in-legacy-openirl-endpoints) default or `?legacy=1` SLS shape |
+| `GET /stats/{publisher_id}` (`compatibility.legacy_stats_mode = "openirl_1_0"`) | none (opt-in compatibility) | [legacy OpenIRL 1.0.1](#opt-in-legacy-openirl-endpoints) shape |
 | `GET /api/v1/stats/{publisher}` | bearer, `read` | `stats.v1` |
 | `GET /api/v1/stats` | bearer, `admin` | array of `stats.v1` with `stream_id`, one per active stream |
 | `GET /metrics` | none | Prometheus text, see [`OPERATIONS.md`](OPERATIONS.md#monitoring) |
 
-`{publisher}` is always the stream's publisher key. The format flags only need to
-be present; their value is ignored. With both flags, `slsstats` wins.
+`{publisher}` on the modern keyed route is always the stream's publisher key.
+The format flags only need to be present; their value is ignored. With both
+flags, `slsstats` wins. Any modern selector (`key`, `slsstats` or `openirlstats`)
+takes the authenticated modern path even if empty or wrong; legacy endpoints
+are used only when none is present and `compatibility.legacy_stats_mode` is
+enabled.
 
 Every body is computed when it is requested, from counters the media path
 updates. The libsrt values (`rtt_ms`, the `pkt_*` counters except
@@ -222,18 +228,107 @@ That offline body, with HTTP 200, is exactly what OpenIRL SLS 1.5.2 answers
 publisher, so the message is not an error status. The SLS shape keeps its own
 offline body above.
 
+## Opt-in legacy OpenIRL endpoints
+
+When `compatibility.legacy_stats_mode` is `openirl_1_5` or `openirl_1_0`, the
+legacy routes serve the exact reference field sets below. They are
+**unauthenticated opt-in compatibility endpoints**: anyone who knows or guesses
+a player key, publisher key or stored alias can read that stream's stats.
+Restrict the API port or proxy, keep `api.rate_limit_stats` enabled, and prefer
+the authenticated modern routes. The modern `&slsstats` and `&openirlstats`
+flags above stay byte-for-byte unchanged; for example `&openirlstats` omits an
+unknown `rtt` and does not apply SRTLA totals, while the legacy 1.5.2 route
+does both. The legacy `reset` parameter is ignored so a public request cannot
+reset modern cumulative counters.
+
+### OpenIRL 1.5.2 (`legacy_stats_mode = "openirl_1_5"`)
+
+`GET /stats/{player_id}` resolves an exact player key (even while the publisher
+is offline) or, while connected, a direct publisher key. The default body
+matches OpenIRL 1.5.2 `create_json_stats_for_publisher`:
+
+| Field | From `stats.v1` | When unknown |
+|---|---|---|
+| `dropped_pkts` | `pkt_rcv_drop_total` | |
+| `rtt` | `rtt_ms` | `0.0` (always a JSON number) |
+| `buffer` | `buffer_ms` | `0` |
+| `bitrate` | `bitrate_kbps`, overridden by the sum of `peers[].bitrate` when SRTLA peers exist | `0` |
+| `throughput` | `throughput_kbps`, overridden by the sum of `peers[].throughput` when SRTLA peers exist | `0` |
+| `uptime` | `uptime_s` | |
+| `latency` | `latency_ms`, capped at 65535 | |
+| `peers[]` | `links[]`; fields `connection_id`, `bitrate` (`unique_kbps` else `throughput_kbps`), `throughput` (`throughput_kbps`), `jitter` (`jitter_ms`), `uptime` (`uptime_s`), with `0`/`0.0` when unknown | omitted for plain SRT |
+
+`GET /stats/{player_id}?legacy=1` (only the exact value `1`) returns the
+deprecated classic SLS body and adds `Deprecation: true` and the `Warning: 299`
+header. Its fixed `publishers.live` object has exactly these camelCase numeric
+fields:
+
+| Field | From `stats.v1` | When unknown |
+|---|---|---|
+| `pktRcvLoss` | `pkt_loss_total` | |
+| `pktRcvDrop` | `pkt_rcv_drop_total` | |
+| `bytesRcvLoss` | always `0` (no byte-loss counter in `stats.v1`) | |
+| `bytesRcvDrop` | always `0` (no byte-loss counter in `stats.v1`) | |
+| `mbpsRecvRate` | `bitrate_kbps` / 1000 | `0.0` |
+| `rtt` | `rtt_ms` | `0.0` |
+| `msRcvBuf` | `buffer_ms` | `0` |
+| `mbpsBandwidth` | `throughput_kbps` / 1000 (server average since connect, not libsrt's bandwidth estimate) | `0.0` |
+| `bitrate` | `bitrate_kbps` | `0` |
+| `throughput` | `throughput_kbps` | `0` |
+| `uptime` | `uptime_s` | |
+| `latency` | `latency_ms`, capped at 65535 | |
+
+The legacy object has no `peers` and no inner `status`. A known player key with
+no connected publisher answers HTTP 200 with
+`{"status":"ok","message":"Publisher is currently not streaming","publishers":{}}`;
+an unknown player, an offline direct publisher, or an unsafe path answers HTTP
+404 `{"status":"error","message":"Invalid player key"}`.
+
+### OpenIRL 1.0.1 (`legacy_stats_mode = "openirl_1_0"`)
+
+`GET /stats/{publisher_id}` resolves an exact stored legacy publisher alias for
+an active stream (in the in-memory digest index, independent of alias
+authentication) or a canonical publisher key. The single `publishers` entry is
+keyed by the requested ID, not the canonical key, and has exactly ten camelCase
+fields matching OpenIRL 1.0.1 `create_json_stats_for_publisher`:
+
+| Field | From `stats.v1` | When unknown |
+|---|---|---|
+| `pktRcvLoss` | `pkt_loss_total` | |
+| `pktRcvDrop` | `pkt_rcv_drop_total` | |
+| `bytesRcvLoss` | always `0` | |
+| `bytesRcvDrop` | always `0` | |
+| `mbpsRecvRate` | `bitrate_kbps` / 1000 | `0.0` |
+| `rtt` | `rtt_ms` | `0.0` |
+| `msRcvBuf` | `buffer_ms` | `0` |
+| `mbpsBandwidth` | `throughput_kbps` / 1000 | `0.0` |
+| `bitrate` | `bitrate_kbps` | `0` |
+| `uptime` | `uptime_s` | |
+
+There is no `throughput`, `latency`, `peers` or inner `status`. A known stream
+whose publisher is offline and any unknown safe path answer HTTP 200
+`{"status":"ok","publishers":{}}`. An unsafe path answers HTTP 404
+`{"status":"error"}`. Lookup is O(1) in `AuthSnapshot`; no per-request SQLite
+query or media-path lookup is added.
+
 ## Errors on `/stats`
 
-A missing key, a wrong key, an unknown stream and, on `/stats/{publisher}`, a
-key that belongs to another publisher all answer the same:
+On the modern routes, a missing key, a wrong key, an unknown stream and, on
+`/stats/{publisher}?key=`, a key that belongs to another publisher all answer
+the same:
 
 ```
 HTTP/1.1 404 Not Found
 {"status":"error"}
 ```
 
-A 401 would confirm that a publisher exists, so the route never sends one. Ten
-failed stats keys from one address within a minute block that address for a
-minute; while blocked, it gets the same 404 even with the right key. Over
+A 401 would confirm that a publisher exists, so the modern routes never send
+one. Ten failed stats keys from one address within a minute block that address
+for a minute; while blocked, it gets the same 404 even with the right key. Over
 `api.rate_limit_stats` (300 requests per minute per IP by default) the answer
-is 429 with `Retry-After: 1`.
+is 429 with `Retry-After: 1`, for modern and legacy stats requests alike (same
+per-IP bucket). Legacy `openirl_1_5` invalid player/unsafe path answers 404 with
+`{"status":"error","message":"Invalid player key"}`; `openirl_1_0` unsafe path
+answers 404 `{"status":"error"}`. Legacy offline/unknown responses stay HTTP
+200 as documented above. When `legacy_stats_mode = "disabled"` (the default),
+a request without a modern selector returns the same 404 `{"status":"error"}`.

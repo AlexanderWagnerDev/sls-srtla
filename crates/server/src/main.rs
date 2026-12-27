@@ -122,13 +122,14 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let (store, report) = match Store::open_with_compatibility(
+    let (store, report) = match Store::open_with_legacy_compatibility(
         &config.database.path,
         config.database.create_if_missing,
         config.database.import_sls,
         config.database.backup_before_import,
         config.database.admin_key_file.as_deref(),
         config.compatibility.legacy_publisher_aliases,
+        config.compatibility.legacy_stats_mode,
     ) {
         Ok(v) => v,
         Err(e) => {

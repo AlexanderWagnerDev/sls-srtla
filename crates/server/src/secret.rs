@@ -167,7 +167,7 @@ pub fn validate_stream_key(key: &str) -> Result<(), String> {
 /// Validate a path-based publisher alias used by legacy SLS senders.
 ///
 /// Aliases are deliberately narrower than URLs or SRT stream IDs: one or more
-/// `/`-separated segments of ASCII letters, digits and `-._~:`. Nothing is
+/// `/`-separated segments of ASCII letters, digits and `-._`. Nothing is
 /// decoded, normalised or case-folded. In particular, an encoded path is not an
 /// alternate spelling of an alias, and dot segments have no special meaning to
 /// resolve because they are refused outright.
@@ -195,10 +195,10 @@ pub fn validate_legacy_publisher_alias(alias: &str) -> Result<(), String> {
         }
         if !segment
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         {
             return Err(
-                "a legacy publisher alias accepts only ASCII letters, digits and `-._~:` in non-empty path segments"
+                "a legacy publisher alias accepts only ASCII letters, digits and `-._` in non-empty path segments"
                     .into(),
             );
         }
@@ -558,15 +558,21 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
     }
 }
 
-/// Strip the query string from a URL or path, keeping the path.
+/// Redact the query string and any stats path credentials, keeping the route.
 ///
-/// `/stats?key=sts_abc` becomes `/stats`. Used by every log line and metric label
-/// that could contain a stats key.
+/// `/stats?key=sts_abc` and `/stats/srt-handy/live_123456` both become `/stats`.
+/// Used by every log line and access-log row that could carry a stats key,
+/// player/publisher key or legacy alias in the URL.
 #[must_use]
 pub fn redacted_url(url: &str) -> &str {
-    match url.find('?') {
+    let path = match url.find('?') {
         Some(i) => &url[..i],
         None => url,
+    };
+    if path.starts_with("/stats/") {
+        "/stats"
+    } else {
+        path
     }
 }
 
@@ -760,7 +766,12 @@ mod tests {
     #[test]
     fn urls_are_redacted_before_logging() {
         assert_eq!(redacted_url("/stats?key=sts_abcdef"), "/stats");
-        assert_eq!(redacted_url("/stats/feed1?key=sts_abcdef"), "/stats/feed1");
+        assert_eq!(redacted_url("/stats/feed1?key=sts_abcdef"), "/stats");
+        assert_eq!(redacted_url("/stats/srt-handy/live_123456"), "/stats");
+        assert_eq!(
+            redacted_url("/stats/srt-handy/live_123456?legacy=1"),
+            "/stats"
+        );
         assert_eq!(redacted_url("/healthz"), "/healthz");
     }
 
@@ -819,7 +830,7 @@ mod tests {
             "live/stream1",
             "srt-handy/live_123456",
             "domain/app/stream",
-            "example.com:8080/feed/low-latency_1.ts~",
+            "example.com/feed/low-latency_1.ts",
             "Case/Sensitive",
         ] {
             validate_legacy_publisher_alias(valid).unwrap_or_else(|e| panic!("{valid}: {e}"));
@@ -849,6 +860,10 @@ mod tests {
             "wild*/feed",
             "regex[0-9]/feed",
             "utf8/feed-ä",
+            "example.com:8080/feed",
+            "live/feed~1",
+            "live/feed:1",
+            "live/feed+1",
         ] {
             assert!(
                 validate_legacy_publisher_alias(invalid).is_err(),
