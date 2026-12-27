@@ -215,7 +215,7 @@ The SRT rejection reason carries an HTTP-like status:
 | Status | Cause |
 |---|---|
 | 401 | No stream id. |
-| 403 | Unknown publisher key, inactive stream, or a player key used on the ingest port. |
+| 403 | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, or a player key used on the ingest port. |
 | 404 | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting). |
 | 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
 | 429 | The stream limit, the player limit or the brute-force ban. |
@@ -275,8 +275,15 @@ The database and its two secrets belong together:
 /var/lib/sls/streams.hashkey   # API and stats key hashing
 ```
 
-Losing `streams.hashkey` makes every API and stats key unusable; the server
-then refuses to start (exit 78) rather than mint a new secret.
+Losing `streams.hashkey` makes every API and stats key unusable and also makes
+stored legacy publisher aliases unmatchable; when streams, API keys or aliases
+exist the server refuses to start (exit 78) rather than mint a new secret.
+Replacing it with a different secret likewise prevents stored hashes from
+matching, so aliases fail closed. Back up and restore the three files together.
+An alias-only change can be rolled back by revoking the aliases or setting
+`compatibility.legacy_publisher_aliases = false` and restarting; no database
+restore is needed. A migration rollback uses the pre-import `.bak-*` copy plus
+matching `streams.key` and `streams.hashkey`.
 
 Use SQLite's own backup (`sqlite3 streams.db ".backup copy.db"`) or stop the
 server; a plain file copy while it runs is not consistent because of the WAL. The

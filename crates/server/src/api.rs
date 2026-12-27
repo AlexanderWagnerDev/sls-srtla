@@ -187,6 +187,14 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/api/v1/streams/{id}",
             get(get_stream).patch(patch_stream).delete(delete_stream),
         )
+        .route(
+            "/api/v1/streams/{id}/publisher-aliases",
+            get(list_publisher_aliases).post(create_publisher_alias),
+        )
+        .route(
+            "/api/v1/streams/{id}/publisher-aliases/{alias_id}",
+            delete(delete_publisher_alias),
+        )
         .route("/api/v1/streams/{id}/players", post(add_players))
         .route(
             "/api/v1/streams/{id}/players/{player}",
@@ -793,6 +801,12 @@ async fn server_info(
             "links": s.links(),
             "listen": shared.config.srtla.listen.to_string(),
         })),
+        "capabilities": {
+            "legacy_publisher_aliases": {
+                "supported": true,
+                "enabled": shared.config.compatibility.legacy_publisher_aliases,
+            },
+        },
     })))
 }
 
@@ -895,6 +909,8 @@ struct CreateStream {
     /// stats key (generated when omitted) and every one is shown once in the
     /// response.
     player_keys: Option<Vec<PlayerInput>>,
+    /// Optional legacy path-based publisher aliases for this stream.
+    publisher_aliases: Option<Vec<String>>,
 }
 
 /// One player in a request body.
@@ -1075,6 +1091,8 @@ async fn create_stream(
         None => crate::secret::generate_stream_key(crate::secret::StreamKeyKind::Publisher)
             .map_err(|e| Problem::server(e.to_string()))?,
     };
+    let publisher_aliases = body.publisher_aliases.unwrap_or_default();
+    crate::db::validate_publisher_aliases(&publisher_aliases).map_err(store_problem)?;
     let stats = match body.stats_key.as_deref() {
         Some(key) => crate::secret::supplied_stats_key(state.shared.store.hasher(), key)
             .map_err(Problem::bad_request)?,
@@ -1125,7 +1143,7 @@ async fn create_stream(
     let (id, key) = state
         .shared
         .store
-        .create_stream_with_stats_key(
+        .create_stream_with_stats_key_and_aliases(
             &publisher_key,
             body.name.as_deref(),
             body.description.as_deref(),
@@ -1136,6 +1154,7 @@ async fn create_stream(
             secrets.as_ref(),
             stats,
             &players,
+            &publisher_aliases,
         )
         .map_err(|e| match e {
             crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
@@ -1283,6 +1302,80 @@ async fn delete_stream(
         .shared
         .store
         .delete_stream(id)
+        .map_err(store_problem)?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+struct PublisherAliasView {
+    id: i64,
+    alias_hint: String,
+    created_at: String,
+}
+
+impl From<crate::db::PublisherAlias> for PublisherAliasView {
+    fn from(value: crate::db::PublisherAlias) -> Self {
+        Self {
+            id: value.id,
+            alias_hint: value.alias_hint,
+            created_at: value.created_at,
+        }
+    }
+}
+
+async fn list_publisher_aliases(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<PublisherAliasView>>, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let aliases = state
+        .shared
+        .store
+        .list_publisher_aliases(id)
+        .map_err(store_problem)?;
+    Ok(Json(
+        aliases.into_iter().map(PublisherAliasView::from).collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePublisherAlias {
+    alias: String,
+}
+
+async fn create_publisher_alias(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<CreatePublisherAlias>,
+) -> Result<(StatusCode, Json<PublisherAliasView>), Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    crate::secret::validate_legacy_publisher_alias(&body.alias).map_err(Problem::bad_request)?;
+    let alias = state
+        .shared
+        .store
+        .create_publisher_alias(id, &body.alias)
+        .map_err(store_problem)?;
+    state.shared.auth.reload(state.shared.store.snapshot());
+    Ok((StatusCode::CREATED, Json(PublisherAliasView::from(alias))))
+}
+
+async fn delete_publisher_alias(
+    State(state): State<ApiState>,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((id, alias_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, Problem> {
+    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    state
+        .shared
+        .store
+        .delete_publisher_alias(id, alias_id)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     Ok(StatusCode::NO_CONTENT)
@@ -1994,9 +2087,23 @@ mod tests {
     }
 
     fn app() -> (Router, Arc<Shared>, String, tempfile::TempDir) {
+        app_with_compatibility(false)
+    }
+
+    fn app_with_compatibility(
+        legacy_publisher_aliases: bool,
+    ) -> (Router, Arc<Shared>, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api.db");
-        let (store, report) = crate::db::Store::open(&path, true, false, false, None).unwrap();
+        let (store, report) = crate::db::Store::open_with_compatibility(
+            &path,
+            true,
+            false,
+            false,
+            None,
+            legacy_publisher_aliases,
+        )
+        .unwrap();
         let admin = report
             .admin_key
             .expect("fresh database has an admin key")
@@ -2024,6 +2131,7 @@ mod tests {
             config: {
                 let mut config = Config::default();
                 config.database.path = path.clone();
+                config.compatibility.legacy_publisher_aliases = legacy_publisher_aliases;
                 config
             },
             store,
@@ -2058,7 +2166,10 @@ mod tests {
     }
 
     fn with_conn(builder: axum::http::request::Builder) -> Request<Body> {
-        let mut req = builder.body(Body::empty()).unwrap();
+        attach_conn(builder.body(Body::empty()).unwrap())
+    }
+
+    fn attach_conn(mut req: Request<Body>) -> Request<Body> {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
         req
@@ -3954,5 +4065,236 @@ mod tests {
         assert_eq!(sessions[0]["players"][0]["id"], 1, "{sessions}");
         assert_eq!(sessions[0]["players"][1]["id"], 2, "{sessions}");
         assert_eq!(sessions[0]["players"][0]["packets_dropped"], 7);
+    }
+
+    #[tokio::test]
+    async fn server_info_reports_legacy_publisher_alias_capabilities() {
+        for (enabled, expected) in [(false, false), (true, true)] {
+            let (app, _shared, admin, _dir) = app_with_compatibility(enabled);
+            let (status, body) = call(
+                &app,
+                with_conn(
+                    Request::builder()
+                        .uri("/api/v1/server")
+                        .header("authorization", format!("Bearer {admin}")),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                body["capabilities"]["legacy_publisher_aliases"],
+                serde_json::json!({"supported": true, "enabled": expected}),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_publisher_aliases_are_created_listed_authenticated_and_deleted() {
+        let (app, shared, admin, _dir) = app_with_compatibility(true);
+        let bearer = format!("Bearer {admin}");
+        let create = Request::builder()
+            .method("POST")
+            .uri("/api/v1/streams")
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"publisher_key":"live_alias_api","player_keys":[],"publisher_aliases":["srt-handy/live_123456","group/stream1"]}"#,
+            ))
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(create)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let stream: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = stream["id"].as_i64().unwrap();
+
+        let list = Request::builder()
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(list)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let aliases: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(aliases.as_array().unwrap().len(), 2, "{body}");
+        assert!(aliases[0]["id"].is_i64(), "{body}");
+        assert!(aliases[0]["alias_hint"].as_str().unwrap().starts_with('…'));
+        assert!(aliases[0]["created_at"].is_string(), "{body}");
+        assert!(!body.contains("srt-handy/live_123456"), "{body}");
+        assert!(!body.contains("alias_hash"), "{body}");
+        assert!(
+            !body.contains(shared.store.hasher().hash("group/stream1").as_str()),
+            "{body}"
+        );
+
+        let ip = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            shared.auth.publisher("group/stream1", ip, Instant::now()),
+            crate::auth::PublisherAuth::Accepted {
+                stream_id,
+                ref publisher_key,
+                publisher_alias_id: Some(_),
+                ..
+            } if stream_id == id && publisher_key == "live_alias_api"
+        ));
+
+        let add = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"alias":"domain/app/stream"}"#))
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(add)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let third: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let third_id = third["id"].as_i64().unwrap();
+
+        for (alias, expected) in [
+            ("group/stream1", StatusCode::CONFLICT),
+            ("../escape", StatusCode::BAD_REQUEST),
+        ] {
+            let duplicate = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"alias": alias}).to_string()))
+                .unwrap();
+            let (status, body) = call(&app, attach_conn(duplicate)).await;
+            assert_eq!(status, expected, "{alias}: {body}");
+        }
+
+        let delete = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases/{third_id}"))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(delete)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(matches!(
+            shared
+                .auth
+                .publisher("domain/app/stream", ip, Instant::now()),
+            crate::auth::PublisherAuth::UnknownKey
+        ));
+        assert!(matches!(
+            shared.auth.publisher("group/stream1", ip, Instant::now()),
+            crate::auth::PublisherAuth::Accepted { .. }
+        ));
+
+        let (read_id, read_key) = shared
+            .store
+            .create_api_key("reader", Permissions::Read)
+            .unwrap();
+        assert!(read_id > 0);
+        shared.auth.reload(shared.store.snapshot());
+        let read_list = Request::builder()
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+            .header("authorization", format!("Bearer {}", read_key.plaintext))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&app, attach_conn(read_list)).await.0, StatusCode::OK);
+        let read_add = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+            .header("authorization", format!("Bearer {}", read_key.plaintext))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"alias":"read/denied"}"#))
+            .unwrap();
+        assert_eq!(
+            call(&app, attach_conn(read_add)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_creation_with_a_conflicting_alias_rolls_back_the_stream() {
+        let (app, _shared, admin, _dir) = app_with_compatibility(true);
+        let bearer = format!("Bearer {admin}");
+        let create = |publisher: &str, alias: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/streams")
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "publisher_key": publisher,
+                        "player_keys": [],
+                        "publisher_aliases": [alias],
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            attach_conn(request)
+        };
+        let (status, body) = call(&app, create("live_first", "shared/alias")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = call(&app, create("live_second", "shared/alias")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let list = Request::builder()
+            .uri("/api/v1/streams")
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(list)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let streams: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(streams.as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(streams[0]["publisher_key"], "live_first", "{body}");
+    }
+
+    #[tokio::test]
+    async fn deleting_and_recreating_a_stream_never_reactivates_its_alias() {
+        let (app, shared, admin, _dir) = app_with_compatibility(true);
+        let bearer = format!("Bearer {admin}");
+        let post = |body: serde_json::Value| {
+            attach_conn(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/streams")
+                    .header("authorization", &bearer)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let (status, body) = call(
+            &app,
+            post(serde_json::json!({
+                "publisher_key": "live_recreate",
+                "player_keys": [],
+                "publisher_aliases": ["old/path"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let delete = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/streams/{id}"))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            call(&app, attach_conn(delete)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, body) = call(
+            &app,
+            post(serde_json::json!({"publisher_key": "live_recreate", "player_keys": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(matches!(
+            shared
+                .auth
+                .publisher("old/path", "127.0.0.1".parse().unwrap(), Instant::now()),
+            crate::auth::PublisherAuth::UnknownKey
+        ));
     }
 }

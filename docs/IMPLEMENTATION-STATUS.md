@@ -1,7 +1,7 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest
-short version, as of 0.1.4 (alpha): the server works and is tested on real
+short version, as of 0.1.5 (alpha): the server works and is tested on real
 sockets and with real clients; NOALBS reads it through its existing SLS and
 OpenIRL adapters. A native NOALBS adapter and dedicated-hardware measurements
 remain open.
@@ -33,6 +33,7 @@ projects.
 | Media worker, fan-out, slow player | done | unit and end-to-end |
 | Registry, takeover, limits | done | unit tests |
 | SQLite, fail-closed startup, SLS import | done | tests against a real SLS schema |
+| Legacy publisher aliases | added | opt-in `compatibility.legacy_publisher_aliases` (default off, restart to toggle), separate strict path validator, HMAC-hashed SQLite aliases with FK/unique/index and transactional CRUD/stream creation, constant-time digest index in `AuthSnapshot`, atomic SRT/SRTLA/access-control auth with canonical stream identity, capability in `/api/v1/server`, opt-in SLS import with rollback/report, panels updated across all target branches; unit/API/store/migration/lib-SRT tests |
 | SLS import with an existing `access_logs` | fixed | SLS's `access_logs` (`timestamp`) made the own schema's index on `at` fail, so a first start on an upgraded SLS volume exited 78; it is renamed to `sls_access_logs_legacy` (rows kept) before the schema is created, and the import fixture now ships the real table |
 | Auth, keys, brute force | done | unit tests |
 | Key prefixes and own keys | done | `live_` publisher, `play_` player, `sts_` stats key, for generated keys; own keys through the API need no prefix (token rules, stats key at least 8 characters); API tests for each rule |
@@ -93,6 +94,14 @@ projects.
 
 ## Verified by running
 
+- Legacy publisher aliases (branch `feat/legacy-publisher-aliases`, 2026-12-27):
+  Rust 1.95 Linux container - `cargo test --workspace --all-targets -- --skip
+  receive_buffer_regression` and `cargo test --workspace --doc` all green,
+  including new alias store/API/auth/import/SRT/SRTLA-gate/access-control/passphrase
+  tests; `cargo clippy -p sls-srtla --all-targets --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, `scripts/docs-check.sh` and
+  `scripts/release-check.py --tag v0.1.5` passed. Existing caches/instances were
+  empty or synthetic test databases only; no production database was touched.
 - Audit run-2 (branch `audit/run-2-fixes`, rebased on `e06f680`, 2026-12-25):
   Linux x86_64 WSL (Ubuntu, rustc 1.100.1) — `cargo test --workspace
   --no-fail-fast` all green, `cargo clippy --workspace --all-targets -- -D

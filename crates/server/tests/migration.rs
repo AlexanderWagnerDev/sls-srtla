@@ -98,6 +98,10 @@ fn an_sls_database_is_imported_once_and_only_read() {
     assert!(report.imported_sls);
     assert_eq!(report.streams, 3, "three publishers");
     assert_eq!(report.api_keys, 1);
+    assert_eq!(
+        report.legacy_aliases_imported, 0,
+        "disabled mode imports no aliases"
+    );
     assert!(
         report.backup.is_some(),
         "a backup must exist before the import"
@@ -241,6 +245,114 @@ fn an_sls_database_is_imported_once_and_only_read() {
         "the import marker must prevent a second run"
     );
     assert_eq!(store2.snapshot().len(), 3);
+}
+
+#[test]
+fn enabled_compatibility_imports_legacy_publisher_ids_as_aliases_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let (store, report) =
+        Store::open_with_compatibility(&path, false, true, true, None, true).unwrap();
+    assert!(report.imported_sls);
+    assert_eq!(report.legacy_aliases_imported, 2);
+    assert!(report.backup.as_ref().is_some_and(|p| p.exists()));
+
+    let snapshot = store.snapshot();
+    let auth = auth_for(Arc::clone(&snapshot));
+    let ip = "127.0.0.1".parse().unwrap();
+    for old in ["publish/live/feed1", "publish/live/feed2"] {
+        match auth.publisher(old, ip, Instant::now()) {
+            server::auth::PublisherAuth::Accepted {
+                stream_id,
+                publisher_key,
+                ..
+            } => {
+                let stream = snapshot
+                    .streams()
+                    .iter()
+                    .find(|s| s.id == stream_id)
+                    .unwrap();
+                assert_eq!(publisher_key, stream.publisher_key);
+                assert!(!publisher_key.contains('/'));
+                assert_eq!(stream.name.as_deref(), Some(old));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(matches!(
+        auth.publisher("live_existing_token", ip, Instant::now()),
+        server::auth::PublisherAuth::Accepted { .. }
+    ));
+    assert_eq!(
+        snapshot
+            .streams()
+            .iter()
+            .find(|s| s.publisher_key == "live_existing_token")
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("live_existing_token")
+    );
+    let feed1 = snapshot
+        .streams()
+        .iter()
+        .find(|s| s.name.as_deref() == Some("publish/live/feed1"))
+        .unwrap();
+    assert_eq!(store.list_publisher_aliases(feed1.id).unwrap().len(), 1);
+
+    drop(store);
+    let (reopened, report2) =
+        Store::open_with_compatibility(&path, false, true, true, None, true).unwrap();
+    assert!(!report2.imported_sls);
+    assert_eq!(report2.legacy_aliases_imported, 0);
+    assert_eq!(
+        reopened.list_publisher_aliases(feed1.id).unwrap().len(),
+        1,
+        "a restart must not duplicate aliases"
+    );
+}
+
+#[test]
+fn unsupported_legacy_id_rolls_back_the_alias_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO stream_ids (publisher, player, description) \
+         VALUES ('unsupported,id', 'play/unsupported', NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let err = Store::open_with_compatibility(&path, false, true, true, None, true).unwrap_err();
+    assert!(matches!(err, DbError::Invalid(_)), "{err}");
+    assert!(
+        err.to_string()
+            .contains("cannot be imported as a legacy alias"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("unsupported,id"), "{err}");
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM streams", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_meta WHERE key = 'sls_import'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    // Disabled compatibility preserves the original migration behavior.
+    drop(conn);
+    let (_store, report) = Store::open(&path, false, true, false, None).unwrap();
+    assert!(report.imported_sls);
 }
 
 #[test]

@@ -386,6 +386,11 @@ impl Server {
         if next.server.worker_threads != before.server.worker_threads {
             needs_restart.push("server.worker_threads");
         }
+        if next.compatibility.legacy_publisher_aliases
+            != before.compatibility.legacy_publisher_aliases
+        {
+            needs_restart.push("compatibility.legacy_publisher_aliases");
+        }
         if next.server.control_threads != before.server.control_threads
             || next.server.shutdown_grace != before.server.shutdown_grace
             || next.server.webhook_queue != before.server.webhook_queue

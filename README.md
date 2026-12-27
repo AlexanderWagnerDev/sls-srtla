@@ -7,7 +7,7 @@ and serves the stream to SRT players. Built on Haivision's libsrt.
 It is compatible with an SLS deployment: the same ports, the same
 `streams.db` (imported once), one process instead of a supervisor.
 
-**Status: 0.1.4, alpha.** Ingest, egress, SRTLA, the media path, the
+**Status: 0.1.5, alpha.** Ingest, egress, SRTLA, the media path, the
 database and the API work and are tested against real libsrt sockets and real
 clients. What is missing includes a native NOALBS adapter (NOALBS works today
 through its SLS and OpenIRL adapters) and measurement on real hardware; see
@@ -89,6 +89,14 @@ One TOML file, validated at startup, no silent fallbacks:
 
 See [`examples/config/production.toml`](examples/config/production.toml) for a
 commented reference. Durations are written `"10s"`, `"500ms"`, `"2m"` or `"1h"`.
+
+`[compatibility] legacy_publisher_aliases` (default `false`) optionally accepts
+stored legacy path-based publisher IDs such as `srt-handy/live_123456` as
+additional credentials for an existing canonical stream. Regular publisher keys
+and all existing token rules are unchanged. The option requires a restart;
+alias creation and revocation through `/api/v1/streams/{id}/publisher-aliases`
+take effect immediately. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#compatibility),
+[`docs/API.md`](docs/API.md), and [`docs/MIGRATION.md`](docs/MIGRATION.md#opt-in-legacy-publisher-aliases).
 
 ## Deployment
 

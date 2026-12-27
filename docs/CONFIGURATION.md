@@ -227,8 +227,9 @@ traffic.
 
 These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
-`ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings and
-`server.worker_threads`. The log names them:
+`ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings,
+`compatibility.legacy_publisher_aliases` and `server.worker_threads`. Alias
+creation and revocation remain immediate. The log names them:
 
 ```
 WARN configuration reloaded; these need a restart needs_restart="ingest.listen, srtla"
@@ -283,6 +284,28 @@ that would invalidate them all.
 
 Which publisher may replace a live one is set per stream, through the stream
 API (see `docs/API.md`): never, from the same source address, or always.
+
+## `[compatibility]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `legacy_publisher_aliases` | `false` | Also accept stored path-based legacy publisher aliases as alternate credentials for their canonical stream. |
+
+When disabled, stored aliases are never consulted for publisher authentication.
+When enabled, the regular publisher key is checked first; only after a miss is
+the exact, case-sensitive alias digest looked up in the in-memory
+`AuthSnapshot`. Changing this option requires a restart (a `SIGHUP` reload
+reports it as restart-required). Alias creation and revocation through the API
+or SQLite take effect without a restart, including changes made by another
+process.
+
+Aliases are validated separately from regular stream keys. They must contain
+at least one `/`, be at most 256 bytes, and use one or more non-empty,
+non-dot segments made of ASCII letters, digits and `-._~:`. Empty segments,
+`.`/`..`, percent encoding, backslashes, whitespace, control characters,
+reserved SRT characters, wildcards, UTF-8 and case folding are rejected. The
+regular `validate_stream_key()` rules are unchanged. See `docs/API.md` for the
+management endpoints and `docs/MIGRATION.md` for automatic SLS import.
 
 ## Validation rules
 

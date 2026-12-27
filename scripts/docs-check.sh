@@ -33,6 +33,8 @@ echo "== documented routes exist in the router"
 for route in /healthz /readyz /metrics /stats /stats/{publisher} \
              /api/v1/streams /api/v1/sessions /api/v1/stats \
              /api/v1/api-keys /api/v1/webhooks /api/v1/server \
+             /api/v1/streams/{id}/publisher-aliases \
+             /api/v1/streams/{id}/publisher-aliases/{alias_id} \
              /api/v1/streams/{id}/players/{player}/rotate-stats-key \
              /api/v1/streams/{id}/rotate-stats-key; do
   check "route $route" has_route "$route"
@@ -77,6 +79,7 @@ check_struct_keys DatabaseConfig path create_if_missing import_sls \
 check_struct_keys ServerConfig shutdown_grace worker_threads control_threads \
   publisher_exit_delay idle_streams_timeout webhook_queue
 check_struct_keys LimitsConfig max_bitrate_kbps bitrate_window bitrate_action
+check_struct_keys CompatibilityConfig legacy_publisher_aliases
 
 # limits.takeover was removed: the policy is per stream, set through the API.
 check "removed key limits.takeover has no table row" \
@@ -108,6 +111,7 @@ top = {
     "database": "DatabaseConfig",
     "server": "ServerConfig",
     "limits": "LimitsConfig",
+    "compatibility": "CompatibilityConfig",
 }
 errors = []
 def walk(table, struct, path):

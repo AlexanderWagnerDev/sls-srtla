@@ -99,3 +99,9 @@ webhook_queue = 10000
 max_bitrate_kbps = 0
 bitrate_window = "5s"
 bitrate_action = "warn"
+
+[compatibility]
+# Accept stored legacy path-based publisher aliases as alternate credentials for
+# canonical streams. Off by default; changing it requires a restart. Alias CRUD
+# through the API takes effect without one.
+legacy_publisher_aliases = false

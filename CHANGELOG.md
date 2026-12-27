@@ -11,6 +11,24 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-27
+
+### Added
+
+- `compatibility`: opt-in `compatibility.legacy_publisher_aliases` (default
+  `false`) accepts stored path-based legacy SLS publisher IDs for existing
+  canonical streams over SRT, SRTLA and supported SRT access-control stream IDs.
+  Aliases are validated separately, stored as HMAC-SHA-256 digests plus masked
+  hints, indexed by digest in `AuthSnapshot`, and managed transactionally through
+  `GET`/`POST /api/v1/streams/{id}/publisher-aliases` and
+  `DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}` or optional
+  `publisher_aliases` on stream creation. `/api/v1/server` advertises
+  `capabilities.legacy_publisher_aliases.supported` and `.enabled`. Existing
+  keys, stats, players, takeover, passphrases, limits and NOALBS behavior stay
+  canonical. When enabled, SLS import additionally preserves supported legacy
+  publisher IDs as aliases and reports the count; unsupported IDs or conflicts
+  roll the import back. See `docs/API.md` and `docs/MIGRATION.md`.
+
 ### Fixed
 
 - `release`: pushing a `v*` tag skipped every job after the tag and version
@@ -477,7 +495,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.1...v0.1.2

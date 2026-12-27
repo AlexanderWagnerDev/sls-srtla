@@ -30,6 +30,8 @@ pub struct Config {
     pub server: ServerConfig,
     /// Bitrate and player limits applied to every stream unless overridden.
     pub limits: LimitsConfig,
+    /// Optional compatibility with legacy publisher stream IDs.
+    pub compatibility: CompatibilityConfig,
 }
 
 impl Default for Config {
@@ -42,8 +44,18 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
             limits: LimitsConfig::default(),
+            compatibility: CompatibilityConfig::default(),
         }
     }
+}
+
+/// Compatibility with path-based publisher stream IDs from legacy SLS senders.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompatibilityConfig {
+    /// Resolve stored aliases only after the regular publisher key did not match.
+    /// Changing this switch takes effect after a restart; alias CRUD is immediate.
+    pub legacy_publisher_aliases: bool,
 }
 
 /// Settings that can change at runtime without rebinding a socket.
@@ -667,6 +679,17 @@ mod tests {
     fn unknown_keys_are_rejected() {
         let err = toml::from_str::<Config>("[api]\nnot_a_key = 1\n").unwrap_err();
         assert!(err.to_string().contains("not_a_key"), "{err}");
+    }
+
+    #[test]
+    fn legacy_publisher_aliases_are_disabled_unless_explicitly_enabled() {
+        let disabled = toml::from_str::<Config>("").unwrap();
+        assert!(!disabled.compatibility.legacy_publisher_aliases);
+        let enabled =
+            toml::from_str::<Config>("[compatibility]\nlegacy_publisher_aliases = true\n").unwrap();
+        assert!(enabled.compatibility.legacy_publisher_aliases);
+        let roundtrip = toml::from_str::<Config>(&toml::to_string(&enabled).unwrap()).unwrap();
+        assert!(roundtrip.compatibility.legacy_publisher_aliases);
     }
 
     #[test]

@@ -40,7 +40,7 @@ RFC 9457 `application/problem+json`:
 | 401 | No token, or an unknown token. |
 | 403 | The token lacks the required permission. |
 | 404 | The resource does not exist. |
-| 409 | A publisher, player or stats key is already used. |
+| 409 | A publisher, player, stats or alias key is already used, or a credential conflict exists. |
 | 429 | Rate limited, or too many failed authentications. |
 | 413 | The request body is larger than `api.max_body_bytes`. |
 | 500 | Internal error. |
@@ -53,7 +53,7 @@ RFC 9457 `application/problem+json`:
 No authentication. Returns 200 while serving, 503 while draining.
 
 ```json
-{"status":"ok","version":"0.1.4","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68}
+{"status":"ok","version":"0.1.5","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68}
 ```
 
 ### `GET /readyz`
@@ -72,15 +72,20 @@ Requires `read`. Version, libsrt version, uptime, limits, listener addresses and
 SRTLA group counts.
 
 ```json
-{"version":"0.1.4","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
+{"version":"0.1.5","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
  "draining":false,
  "limits":{"max_streams":256,"max_players_per_stream":16,
            "max_players_total":1024,"max_bitrate_kbps":0},
  "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":120},
- "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"}}
+ "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"},
+ "capabilities":{"legacy_publisher_aliases":{"supported":true,"enabled":false}}}
 ```
 
-`srtla` is `null` when the SRTLA receiver is disabled.
+`srtla` is `null` when the SRTLA receiver is disabled. `capabilities` is the
+feature-detection contract for clients: `supported` means the build implements
+legacy publisher aliases, and `enabled` reflects the restart-level
+`compatibility.legacy_publisher_aliases` configuration. Clients must not infer
+this from the version number; an older server omits the object.
 
 ## Streams
 
@@ -111,7 +116,8 @@ Requires `write`. Answers 201. The `stats_key` is returned exactly once.
 ```json
 {"name":"Feed 1","player_keys":["play_feed1"],
  "max_bitrate_kbps":8000,"max_players":4,"takeover":1,
- "passphrase":"optional-srt-passphrase"}
+ "passphrase":"optional-srt-passphrase",
+ "publisher_aliases":["srt-handy/live_123456"]}
 ```
 
 Omit a key to have it generated; generated keys always carry their prefix. Supply
@@ -122,6 +128,7 @@ a key to use your own; it needs no prefix:
 | `publisher_key` | generated, `live_` + 26 base32 characters | any token |
 | `player_keys` | one key is generated, `play_…`; send `[]` for no players | any tokens |
 | `stats_key` | generated, `sts_` + 52 base32 characters | any token of at least 8 characters, without `+` or `%` |
+| `publisher_aliases` | none | up to 64 legacy aliases per stream, validated separately |
 
 An entry of `player_keys` is either the player key itself or an object
 `{"player_key":"play_feed1","stats_key":"sts_…"}`. Every player gets its own
@@ -132,7 +139,11 @@ A supplied key must be one token (see
 [stream keys](CONFIGURATION.md#stream-keys)) of at most 256 bytes in UTF-8;
 a longer key, a path, whitespace or `, # ? &` is rejected with 400. A publisher key, player key or stats key that another stream
 already uses answers 409. The request is checked
-before anything is written, so a rejected request creates nothing.
+before anything is written, so a rejected request creates nothing. Optional
+`publisher_aliases` are stored in the same transaction as the stream and its
+players; an invalid, duplicate or conflicting alias rolls the whole request
+back. Aliases wait in storage until `compatibility.legacy_publisher_aliases` is
+enabled, and never replace the canonical publisher key.
 
 ```json
 {"publisher_key":"myfeed","stats_key":"mystatskey1",
@@ -166,8 +177,54 @@ with the updated stream.
 
 ### `DELETE /api/v1/streams/{id}`
 
-Requires `admin`. Deactivates the stream, drops its player keys and kicks the
-publisher. Answers 204.
+Requires `admin`. Deactivates the stream, drops its player keys and legacy
+publisher aliases, and kicks the publisher. Answers 204. Recreating a stream
+with the same publisher key never reactivates aliases revoked with the old one.
+
+### `GET /api/v1/streams/{id}/publisher-aliases`
+
+Requires `read`. Lists stored aliases for an active stream, ordered by numeric
+alias id. Only `id`, a masked non-reversible `alias_hint` and `created_at` are
+returned; the full alias and its HMAC-SHA-256 digest are never exposed.
+
+```json
+[{"id":1,"alias_hint":"…3456","created_at":"2026-12-27 12:00:00"}]
+```
+
+Unknown or inactive streams answer 404. This endpoint works while
+compatibility is disabled so operators can prepare or revoke aliases before a
+restart.
+
+### `POST /api/v1/streams/{id}/publisher-aliases`
+
+Requires `write`. Adds one exact, case-sensitive legacy alias and answers 201
+with `{id, alias_hint, created_at}`. Each stream may hold at most 64 aliases.
+
+```json
+{"alias":"srt-handy/live_123456"}
+```
+
+Aliases must contain at least one `/`, be at most 256 bytes, and consist of
+non-empty, non-dot path segments made of ASCII letters, digits and `-._~:`.
+Empty segments, `.`/`..`, percent encoding, backslashes, whitespace, control
+characters, SRT-reserved `, # ? &`, wildcards, UTF-8 and case folding are
+rejected with 400. Nothing is normalized or silently rewritten. A duplicate or
+conflict with any existing publisher, player, stats or alias credential answers
+409; checks run in the same immediate SQLite transaction as the insert.
+
+When compatibility is enabled, an SRT, SRTLA or supported SRT access-control
+publisher (for example `#!::r=srt-handy/live_123456,m=publish`) may present the
+alias. The canonical stream, sessions, stats, webhooks, NOALBS, limits,
+takeover and SRTLA links stay tied to the regular publisher key. All existing
+passphrase, IP, rate-limit, ban and resource checks apply unchanged. Unknown
+aliases count as failed publisher authentications.
+
+### `DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}`
+
+Requires `write`. Revokes one alias by numeric stream and alias ids and answers
+204 (404 if that stream has no such alias). The snapshot is swapped before the
+response, so the next publisher connection cannot use it. Aliases are not
+reactivated when a stream is deleted and recreated.
 
 ### `POST /api/v1/streams/{id}/players`
 

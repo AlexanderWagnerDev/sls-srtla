@@ -33,7 +33,7 @@ On first start, when `database.path` names an existing SLS database and
 |---|---|
 | 1 | `streams.db.bak-<unix seconds>` is written next to the database using SQLite's online backup API. |
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
-| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
+| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. With `compatibility.legacy_publisher_aliases = true`, each such reissued legacy id is also stored as an HMAC-SHA-256-hashed publisher alias for that canonical stream (the plaintext alias is not stored; only a masked hint). An unsupported legacy id or a credential conflict aborts the import transaction and rolls everything back with a redacted error. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
 | 4 | `api_keys` rows keep their SLS SHA-256 hash, marked as legacy, so **existing API keys keep working**. The first successful use of each key replaces that hash with this server's HMAC-SHA-256; a key never used stays on SHA-256 until it is. |
 | 5 | Each imported stream gets a new per-stream `stats_key` (`sts_…`), and each imported player gets its own `stats_key` too. Only hashes and hints are stored; the plaintext is discarded. |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
@@ -45,7 +45,8 @@ server reads and writes its own schema.
 ## What keeps working
 
 - **Ports** 4000 (players), 4001 (publishers), 5000/udp (SRTLA).
-- **Player keys.** The stream ids are the same strings.
+- **Player keys.** The stream ids are the same strings, including imported path-based keys with `/` (percent-encoded as `%2F` in API paths and `%2F`-encoded in SRT player URLs).
+- **Existing path-based publisher stream ids** only when `compatibility.legacy_publisher_aliases = true` is enabled before the import: they become aliases of the reissued canonical publisher key. This is not a general legacy API compatibility mode.
 - **Existing API keys and their permissions.**
 - **The `/stats` shape NOALBS reads**, with the publisher entry under the fixed key `live`.
 
@@ -71,7 +72,7 @@ path.
 
 | SLS | This server |
 |---|---|
-| Publisher stream ids | Kept when they are already a valid token; paths are reissued as `live_…` tokens, and the old string becomes the stream name |
+| Publisher stream ids | Kept when they are already a valid token; paths are reissued as `live_…` tokens, and the old string becomes the stream name. With opt-in legacy compatibility the old path also keeps authenticating as a hashed alias; endpoints, stats shapes and panel APIs are not otherwise made SLS-compatible |
 | `/stats/{player}` | `/stats?key=<stats_key>`: the stream stats key, a player stats key, or (by default) the player key |
 | `/stats` without auth | 404 without a valid key; there is no unauthenticated mode |
 | `publishers["<streamid>"]` | `publishers["live"]` (fixed key) |
@@ -90,6 +91,86 @@ player key in a URL is a credential every encoder can see, so the statistics key
 exists separately, per stream and per player. The player key itself is still
 accepted as a stats key by default (`api.player_key_as_stats_key`), which is what
 keeps SLS-style stats URLs working; turn that off to require the stats keys.
+
+## Opt-in legacy publisher aliases
+
+Older senders may be configured with path-based IDs such as
+`srt-handy/live_123456`, `group/stream1` or `domain/app/stream`. New streams
+still accept only single-token publisher keys. To keep existing senders without
+rekeying every client:
+
+1. Stop the server and back up the database plus `streams.key` and
+   `streams.hashkey`.
+2. Set the following in `config.toml` **before** importing an SLS database, if
+   the automatic import should create aliases:
+
+   ```toml
+   [compatibility]
+   legacy_publisher_aliases = true
+   ```
+
+   Enabling or disabling this switch requires a restart. The default is
+   `false`; in that mode the import behavior is unchanged and aliases never
+   authenticate.
+3. Start the server. During SLS import, each replaced legacy publisher id is
+   stored as a hashed alias, transactionally with its stream and players. The
+   import log and startup report count the aliases created. The backup written
+   before import is `streams.db.bak-<unix seconds>`.
+4. Verify the automatic aliases:
+
+   ```sh
+   curl -H "Authorization: Bearer $SLS_API_KEY" \
+     http://127.0.0.1:8080/api/v1/streams/1/publisher-aliases
+   ```
+
+   Only numeric ids, masked hints and creation times are returned. The old
+   sender can keep its path-based ID; it resolves to the same canonical stream,
+   limits, takeover, passphrase, stats, players, webhooks, NOALBS route and
+   SRTLA link binding as the regular publisher key.
+5. If an invalid or conflicting legacy id stopped the import, nothing was
+   committed and the marker was not written. The error names only a redacted
+   hint, never the full credential. Fix or explicitly decide that stream, then
+   retry the import with the original database unchanged.
+
+A server that was already migrated earlier does **not** need to re-import the
+old SLS database. Enable the compatibility switch, restart, and add aliases to
+the existing canonical stream, either in the panel or through the API:
+
+```sh
+curl -X POST -H "Authorization: Bearer $SLS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"alias":"srt-handy/live_123456"}' \
+  http://127.0.0.1:8080/api/v1/streams/1/publisher-aliases
+```
+
+Revoke an alias immediately with
+`DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}`. Deletion swaps the
+in-memory auth snapshot before answering, so new connections cannot use a
+revoked alias. Deleting a stream also deletes its aliases; recreating the same
+stream never revives them. A restart never duplicates aliases.
+
+Supported aliases are exact, case-sensitive, `/`-separated path segments up to
+256 bytes with ASCII letters, digits and `-._~:`. Unsafe or ambiguous forms are
+rejected, never normalized (see `docs/CONFIGURATION.md` and `docs/API.md`).
+Player keys are unchanged; imported player keys containing `/` remain valid and
+must be percent-encoded in API paths. There are no player aliases.
+
+Security and performance notes: only HMAC-SHA-256 digests and masked hints are
+stored; aliases are indexed by digest in the existing `AuthSnapshot`, so
+publisher authentication adds no SQLite query per connection and no lookup in
+the media path. Every existing ban, brute-force, passphrase, IP, limit and
+takeover check still applies. A missing `streams.hashkey` alongside stored
+aliases fails startup; a replaced hash secret cannot match stored alias digests,
+so alias authentication fails closed. HTTP API clients must feature-detect
+`capabilities.legacy_publisher_aliases` in `/api/v1/server`; this is not full
+legacy SLS API compatibility.
+
+Rollback for an alias-only change does not require restoring the database:
+delete the aliases through the API or set
+`compatibility.legacy_publisher_aliases = false` and restart. For a migration
+rollback, stop the server and restore the pre-import backup (and its matching
+hash/encryption key files), accepting that API changes made after import are
+lost.
 
 ## NOALBS
 Until native NOALBS support is implemented and verified (see the
@@ -148,6 +229,10 @@ operation.
       string and `publisher_key` is the new token.
 - [ ] One sender reconfigured with its `live_…` key connects; one player plays with
       its carried-over key.
+- [ ] Optional legacy compatibility enabled before import; `GET
+      /api/v1/streams/{id}/publisher-aliases` shows the expected masked aliases,
+      and an unchanged path-based SRT/SRTLA publisher connects to the canonical
+      stream. Revocation blocks the next connection.
 - [ ] NOALBS switched to the new `statsUrl` with `"publisher": "live"`, and shows
       the stream.
 - [ ] API keys still authenticate against `/api/v1`.

@@ -122,12 +122,13 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let (store, report) = match Store::open(
+    let (store, report) = match Store::open_with_compatibility(
         &config.database.path,
         config.database.create_if_missing,
         config.database.import_sls,
         config.database.backup_before_import,
         config.database.admin_key_file.as_deref(),
+        config.compatibility.legacy_publisher_aliases,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -139,6 +140,7 @@ fn main() -> std::process::ExitCode {
         tracing::info!(
             streams = report.streams,
             api_keys = report.api_keys,
+            legacy_aliases = report.legacy_aliases_imported,
             "SLS database imported"
         );
     }
