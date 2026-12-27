@@ -174,7 +174,7 @@ pub struct AuthSnapshot {
     stats_index: StatsIndex,
     /// Whether legacy publisher aliases are consulted after regular keys miss.
     legacy_publisher_aliases_enabled: bool,
-    /// Whether `/stats/{id}` in OpenIRL 1.0.1 mode may resolve stored aliases
+    /// Whether `/stats/{id}` in SLS 1.0.1 mode may resolve stored aliases
     /// without enabling alias authentication.
     legacy_stats_publisher_aliases_enabled: bool,
     /// Exact, case-sensitive alias digests resolving to canonical streams.
@@ -202,7 +202,7 @@ struct StatsIndex {
     /// Stream stats keys and the players' own stats keys.
     stats_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
     /// The player keys themselves (`api.player_key_as_stats_key` and the
-    /// OpenIRL 1.5.2 legacy stats lookup).
+    /// SLS 1.5.2 legacy stats lookup).
     player_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
     /// Canonical publisher keys for O(1) stats lookups.
     publisher_keys: HashMap<secret::KeyDigest, Arc<StreamDef>>,
@@ -296,7 +296,7 @@ impl AuthSnapshot {
     }
 
     /// Find a stream by one of its player keys through the precomputed digest
-    /// index. Used by the OpenIRL 1.5.2 legacy stats lookup.
+    /// index. Used by the SLS 1.5.2 legacy stats lookup.
     #[must_use]
     pub fn stream_by_player_key_indexed(&self, key: &str) -> Option<&StreamDef> {
         self.stats_index
@@ -318,7 +318,7 @@ impl AuthSnapshot {
             .map(|target| (target.id, target.stream.as_ref()))
     }
 
-    /// Resolve a legacy publisher alias for the opt-in OpenIRL 1.0.1 stats
+    /// Resolve a legacy publisher alias for the opt-in SLS 1.0.1 stats
     /// route. This is gated by `legacy_stats_mode`, independent of whether
     /// aliases are accepted as publisher credentials.
     #[must_use]
@@ -456,7 +456,7 @@ impl AuthSnapshot {
         self
     }
 
-    /// Enable alias resolution only for the OpenIRL 1.0.1 stats mode. It does
+    /// Enable alias resolution only for the SLS 1.0.1 stats mode. It does
     /// not enable alias authentication.
     #[must_use]
     pub fn with_legacy_stats_publisher_aliases(mut self, rows: Vec<(i64, i64, String)>) -> Self {
@@ -880,11 +880,11 @@ impl Store {
             // (a corrupt row, a full disk) must leave the SLS database as it was,
             // so the next start retries instead of tripping over a half import.
             let tx = conn.unchecked_transaction()?;
-            // OpenIRL 1.0.1 stats resolves the old publisher paths. Store those
+            // SLS 1.0.1 stats resolves the old publisher paths. Store those
             // aliases for that mode too, while only the alias switch enables
             // alias authentication.
             let import_legacy_aliases =
-                legacy_publisher_aliases || legacy_stats_mode == LegacyStatsMode::Openirl10;
+                legacy_publisher_aliases || legacy_stats_mode == LegacyStatsMode::LegacySls10;
             let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, import_legacy_aliases)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
@@ -1087,7 +1087,7 @@ impl Store {
             .legacy_publisher_aliases_enabled
             .load(Ordering::Relaxed);
         let legacy_stats_publisher_aliases_enabled =
-            self.legacy_stats_mode == LegacyStatsMode::Openirl10;
+            self.legacy_stats_mode == LegacyStatsMode::LegacySls10;
         let legacy_publisher_alias_rows: Vec<(i64, i64, String)> =
             if legacy_publisher_aliases_enabled || legacy_stats_publisher_aliases_enabled {
                 let mut stmt = conn.prepare(

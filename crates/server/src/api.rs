@@ -549,7 +549,7 @@ struct StatsQuery {
     openirlstats: Option<String>,
     /// `&slsstats`: answer in the SLS classic shape.
     slsstats: Option<String>,
-    /// OpenIRL SLS 1.5.2 `?legacy=1`: answer in the classic `publishers.live` shape.
+    /// SLS 1.5.2 `?legacy=1`: answer in the classic `publishers.live` shape.
     legacy: Option<String>,
     /// Old `?reset` parameter. Deliberately ignored: public legacy requests must
     /// not mutate modern cumulative statistics.
@@ -574,7 +574,7 @@ impl StatsQuery {
         self.key.is_some() || self.slsstats.is_some() || self.openirlstats.is_some()
     }
 
-    /// OpenIRL 1.5.2 only treats the exact value `1` as legacy format.
+    /// SLS 1.5.2 only treats the exact value `1` as legacy format.
     fn wants_legacy_shape(&self) -> bool {
         self.legacy.as_deref() == Some("1")
     }
@@ -661,7 +661,7 @@ fn legacy_path_is_safe(uri_path: &str, decoded: &str) -> bool {
         .any(|segment| segment.is_empty() || segment == "." || segment == "..")
 }
 
-fn legacy_openirl_15(
+fn legacy_sls_15(
     state: &ApiState,
     uri_path: &str,
     player_id: &str,
@@ -672,7 +672,7 @@ fn legacy_openirl_15(
     }
     let shared = &state.shared;
     let snapshot = shared.auth.snapshot();
-    // OpenIRL 1.5.2 maps player keys to publishers, then falls back to a
+    // SLS 1.5.2 maps player keys to publishers, then falls back to a
     // directly named active publisher. `player_stream` decides whether a valid
     // mapping exists even while the publisher is offline.
     let player_stream = snapshot.stream_by_player_key_indexed(player_id);
@@ -683,20 +683,20 @@ fn legacy_openirl_15(
             None => return legacy_15_invalid_player_response(query.wants_legacy_shape()),
         },
     };
-    let stats = stream_stats(shared, stream);
+    let (stats, legacy) = stream_snapshot(shared, stream);
     if !stats.publisher_connected && player_stream.is_none() {
         // A direct publisher key only works while the reference server has the
         // publisher in its active map; an offline direct key is an invalid id.
         return legacy_15_invalid_player_response(query.wants_legacy_shape());
     }
     if query.wants_legacy_shape() {
-        legacy_15_response(stats::to_openirl_15_legacy(&stats), true)
+        legacy_15_response(stats::to_legacy_sls_15_classic(&stats, &legacy), true)
     } else {
-        legacy_15_response(stats::to_openirl_15(&stats), false)
+        legacy_15_response(stats::to_legacy_sls_15(&stats, &legacy), false)
     }
 }
 
-fn legacy_openirl_10(state: &ApiState, uri_path: &str, publisher_id: &str) -> Response {
+fn legacy_sls_10(state: &ApiState, uri_path: &str, publisher_id: &str) -> Response {
     if !legacy_path_is_safe(uri_path, publisher_id) {
         return stats_error_response();
     }
@@ -710,12 +710,12 @@ fn legacy_openirl_10(state: &ApiState, uri_path: &str, publisher_id: &str) -> Re
         stream = snapshot.stream_by_publisher_indexed(publisher_id);
     }
     let Some(stream) = stream else {
-        return (StatusCode::OK, Json(stats::OpenIrl10Stats::empty())).into_response();
+        return (StatusCode::OK, Json(stats::LegacySls10Stats::empty())).into_response();
     };
-    let stats = stream_stats(shared, stream);
+    let (stats, legacy) = stream_snapshot(shared, stream);
     (
         StatusCode::OK,
-        Json(stats::to_openirl_10(&stats, publisher_id)),
+        Json(stats::to_legacy_sls_10(&stats, &legacy, publisher_id)),
     )
         .into_response()
 }
@@ -745,7 +745,7 @@ async fn sls_stats(
 }
 
 /// `GET /stats/{publisher}?key=<stats_key>` (modern), plus the opt-in legacy
-/// OpenIRL routes on the same wildcard path. A modern selector (`key`,
+/// legacy SLS stats routes on the same wildcard path. A modern selector (`key`,
 /// `slsstats`, `openirlstats`) always takes the authenticated modern path,
 /// even if the key is empty or wrong; legacy mode is only considered when none
 /// of them is present.
@@ -779,10 +779,8 @@ async fn sls_stats_for(
     }
     match state.shared.config.compatibility.legacy_stats_mode {
         LegacyStatsMode::Disabled => stats_error_response(),
-        LegacyStatsMode::Openirl15 => {
-            legacy_openirl_15(&state, original.path(), &publisher, &query)
-        }
-        LegacyStatsMode::Openirl10 => legacy_openirl_10(&state, original.path(), &publisher),
+        LegacyStatsMode::LegacySls15 => legacy_sls_15(&state, original.path(), &publisher, &query),
+        LegacyStatsMode::LegacySls10 => legacy_sls_10(&state, original.path(), &publisher),
     }
 }
 
@@ -799,6 +797,16 @@ fn average_kbps(bytes: u64, uptime: std::time::Duration) -> Option<u64> {
 
 /// Build a `stats.v1` snapshot for one stream.
 fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
+    stream_snapshot(shared, stream).0
+}
+
+/// Build a `stats.v1` snapshot and the cached libsrt receive measurements used
+/// by the opt-in legacy serializers. Both come from the same session snapshot;
+/// no extra libsrt query or database access happens here.
+fn stream_snapshot(
+    shared: &Shared,
+    stream: &StreamDef,
+) -> (stats::StreamStats, stats::LegacyMetrics) {
     use std::sync::atomic::Ordering::Relaxed;
     let entry = shared.registry.get(stream.id);
     let counters = shared.counters.get(stream.id);
@@ -846,7 +854,8 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
             .and_then(|s| s.links_for(stream.id))
             .map(|stats| stats.iter().map(stats_to_link_stats).collect())
     };
-    stats::StreamStats {
+    let legacy_metrics = stats::LegacyMetrics::from_sample(srt.map(|reading| reading.sample));
+    let snapshot = stats::StreamStats {
         schema: SCHEMA.into(),
         // The last bitrate window the worker closed for this publisher.
         bitrate_kbps: publisher.and_then(|p| {
@@ -881,7 +890,8 @@ fn stream_stats(shared: &Shared, stream: &StreamDef) -> stats::StreamStats {
         publisher_connected,
         links,
         health: srt.and_then(|s| s.health()),
-    }
+    };
+    (snapshot, legacy_metrics)
 }
 
 /// Convert one SRTLA link snapshot into the API shape.
@@ -4185,7 +4195,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        // Exactly what OpenIRL SLS 1.5.2 sends: status is set to ok before the
+        // Exactly what SLS 1.5.2 sends: status is set to ok before the
         // publisher lookup, and the route answers 200 for it.
         assert_eq!(
             body,
@@ -4296,8 +4306,8 @@ mod tests {
     async fn server_info_reports_legacy_stats_modes() {
         for mode in [
             LegacyStatsMode::Disabled,
-            LegacyStatsMode::Openirl15,
-            LegacyStatsMode::Openirl10,
+            LegacyStatsMode::LegacySls15,
+            LegacyStatsMode::LegacySls10,
         ] {
             let (app, _shared, admin, _dir) = app_with_legacy_modes(false, mode);
             let (status, body) = call(
@@ -4688,6 +4698,10 @@ mod tests {
                 pkt_recv_unique_total: 997,
                 pkt_rcv_loss_total: 3,
                 pkt_rcv_drop_total: 1,
+                byte_rcv_loss_total: 4_321,
+                byte_rcv_drop_total: 876,
+                mbps_recv_rate: 6.2,
+                mbps_bandwidth: 7.8,
                 ms_rcv_buf: 1200,
                 ..srt::Stats::default()
             };
@@ -4749,9 +4763,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_openirl_1_5_serves_player_stats_legacy_shape_online_and_offline() {
+    async fn legacy_sls_1_5_serves_player_stats_legacy_shape_online_and_offline() {
         let (app, _shared, _admin, _dir) =
-            legacy_stats_app(LegacyStatsMode::Openirl15, true, true, false, true);
+            legacy_stats_app(LegacyStatsMode::LegacySls15, true, true, false, true);
         let request = with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}")));
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4833,14 +4847,16 @@ mod tests {
         }
         assert_eq!(entry["pktRcvLoss"], 3, "{legacy}");
         assert_eq!(entry["pktRcvDrop"], 1, "{legacy}");
-        assert_eq!(entry["bytesRcvLoss"], 0, "{legacy}");
-        assert_eq!(entry["bytesRcvDrop"], 0, "{legacy}");
+        assert_eq!(entry["bytesRcvLoss"], 4_321, "{legacy}");
+        assert_eq!(entry["bytesRcvDrop"], 876, "{legacy}");
         assert_eq!(entry["bitrate"], 5000, "{legacy}");
         assert_eq!(entry["rtt"], 30.0, "{legacy}");
         assert_eq!(entry["msRcvBuf"], 1200, "{legacy}");
         assert_eq!(entry["latency"], 2000, "{legacy}");
         assert_eq!(entry["uptime"], 100, "{legacy}");
-        assert_eq!(entry["mbpsRecvRate"], 5.0, "{legacy}");
+        assert_eq!(entry["mbpsRecvRate"], 6.2, "{legacy}");
+        assert_eq!(entry["mbpsBandwidth"], 7.8, "{legacy}");
+        assert_eq!(entry["throughput"], 6200, "{legacy}");
         assert!(entry.get("status").is_none(), "{legacy}");
         assert!(entry.get("peers").is_none(), "{legacy}");
         assert_eq!(entry.as_object().unwrap().len(), 12, "{legacy}");
@@ -4897,9 +4913,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_openirl_1_5_supports_srtla_peers_and_totals() {
+    async fn legacy_sls_1_5_supports_srtla_peers_and_totals() {
         let (app, _shared, _admin, _dir) =
-            legacy_stats_app(LegacyStatsMode::Openirl15, false, true, true, false);
+            legacy_stats_app(LegacyStatsMode::LegacySls15, false, true, true, false);
         let (status, body) = call(
             &app,
             with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}"))),
@@ -4934,9 +4950,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_openirl_1_5_offline_player_is_ok_and_bad_player_is_404() {
+    async fn legacy_sls_1_5_offline_player_is_ok_and_bad_player_is_404() {
         let (app, _shared, _admin, _dir) =
-            legacy_stats_app(LegacyStatsMode::Openirl15, false, false, false, false);
+            legacy_stats_app(LegacyStatsMode::LegacySls15, false, false, false, false);
         let (status, body) = call(
             &app,
             with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}"))),
@@ -4975,9 +4991,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_openirl_1_0_resolves_alias_to_canonical_stream_without_alias_auth() {
+    async fn legacy_sls_1_0_resolves_alias_to_canonical_stream_without_alias_auth() {
         let (app, shared, _admin, _dir) =
-            legacy_stats_app(LegacyStatsMode::Openirl10, false, true, true, false);
+            legacy_stats_app(LegacyStatsMode::LegacySls10, false, true, true, false);
         // Alias authentication remains off even though the 1.0.1 stats route
         // resolves the stored alias hash.
         assert!(matches!(
@@ -5025,6 +5041,10 @@ mod tests {
         assert_eq!(entry.as_object().unwrap().len(), 10, "{body}");
         assert_eq!(entry["pktRcvLoss"], 3);
         assert_eq!(entry["pktRcvDrop"], 1);
+        assert_eq!(entry["bytesRcvLoss"], 4_321);
+        assert_eq!(entry["bytesRcvDrop"], 876);
+        assert_eq!(entry["mbpsRecvRate"], 6.2);
+        assert_eq!(entry["mbpsBandwidth"], 7.8);
         assert_eq!(entry["bitrate"], 5000);
         assert_eq!(entry["rtt"], 30.0);
         assert_eq!(entry["msRcvBuf"], 1200);
@@ -5094,9 +5114,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_openirl_1_0_offline_unknown_and_missing_alias_are_empty_ok() {
+    async fn legacy_sls_1_0_offline_unknown_and_missing_alias_are_empty_ok() {
         let (app, _shared, _admin, _dir) =
-            legacy_stats_app(LegacyStatsMode::Openirl10, false, false, false, false);
+            legacy_stats_app(LegacyStatsMode::LegacySls10, false, false, false, false);
         for uri in [
             format!("/stats/{LEGACY_ALIAS}"),
             format!("/stats/{LEGACY_PUBLISHER}"),
@@ -5114,5 +5134,53 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, r#"{"status":"ok","publishers":{}}"#);
+    }
+    #[tokio::test]
+    async fn legacy_aliases_are_not_stats_keys_and_modern_formats_survive_every_mode() {
+        for mode in [
+            LegacyStatsMode::Disabled,
+            LegacyStatsMode::LegacySls15,
+            LegacyStatsMode::LegacySls10,
+        ] {
+            let (app, _shared, _admin, _dir) = legacy_stats_app(mode, true, true, false, false);
+            let modern_ok = [
+                format!("/stats?key={LEGACY_STATS_KEY}"),
+                format!("/stats?key={LEGACY_STATS_KEY}&slsstats"),
+                format!("/stats?key={LEGACY_STATS_KEY}&openirlstats"),
+                format!("/stats/{LEGACY_PUBLISHER}?key={LEGACY_STATS_KEY}"),
+            ];
+            for uri in modern_ok {
+                let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+                assert_eq!(status, StatusCode::OK, "{mode:?} {uri}: {body}");
+            }
+            let modern_bad = [
+                format!("/stats?key={LEGACY_ALIAS}"),
+                format!("/stats?key={LEGACY_ALIAS}&slsstats"),
+                format!("/stats?key={LEGACY_ALIAS}&openirlstats"),
+                format!("/stats/{LEGACY_PUBLISHER}?key={LEGACY_ALIAS}"),
+                format!("/stats/{LEGACY_ALIAS}?key={LEGACY_ALIAS}"),
+                format!("/stats/{LEGACY_ALIAS}?key=wrong"),
+                format!("/stats/{LEGACY_ALIAS}?slsstats=1"),
+                format!("/stats/{LEGACY_ALIAS}?openirlstats=1"),
+            ];
+            for uri in modern_bad {
+                let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?} {uri}: {body}");
+                assert_eq!(body, r#"{"status":"error"}"#, "{mode:?} {uri}");
+            }
+            // The historical SLS route is the only place an alias may resolve,
+            // and only in the legacy_sls_1_0 mode.
+            let (status, body) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats/{LEGACY_ALIAS}"))),
+            )
+            .await;
+            if mode == LegacyStatsMode::LegacySls10 {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.contains("\"publishers\""), "{body}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?} {body}");
+            }
+        }
     }
 }

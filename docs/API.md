@@ -7,7 +7,7 @@ Two shapes live side by side:
 
 Plus `/healthz`, `/readyz` and `/metrics`. With
 `compatibility.legacy_stats_mode` enabled, `/stats/{...}` additionally serves
-the opt-in legacy OpenIRL 1.5.2 or 1.0.1 endpoints described below.
+the opt-in legacy SLS 1.5.2 or 1.0.1 endpoints described below.
 
 What each statistics field means, where it comes from and which values are not
 measured yet is in [`STATISTICS.md`](STATISTICS.md).
@@ -33,7 +33,7 @@ attacker hammering the API cannot lock out a sender.
 Two restart-level settings under `[compatibility]` are opt-in and disabled by
 default: `legacy_publisher_aliases = false` keeps stored path-based publisher
 aliases from authenticating, and `legacy_stats_mode = "disabled"` keeps the
-legacy OpenIRL 1.5.2/1.0.1 stats paths returning 404. An empty or missing
+legacy SLS 1.5.2/1.0.1 stats paths returning 404. An empty or missing
 `[compatibility]` table is valid. See
 [`CONFIGURATION.md`](CONFIGURATION.md#compatibility), [`API.md`](API.md), and
 [`STATISTICS.md`](STATISTICS.md) for endpoints, shapes and security notes.
@@ -100,7 +100,7 @@ feature-detection contract for clients: `supported` means the build implements
 the feature, and `enabled` reflects the restart-level configuration.
 `legacy_publisher_aliases.enabled` mirrors
 `compatibility.legacy_publisher_aliases`; `legacy_stats.enabled` is `true` only
-when `mode` is `openirl_1_5` or `openirl_1_0` (the configured
+when `mode` is `legacy_sls_1_5` or `legacy_sls_1_0` (the configured
 `compatibility.legacy_stats_mode` string). Clients must not infer this from the
 version number; an older server omits the objects. Panels show legacy stats URLs
 only for a reported enabled mode and offer the modern authenticated URLs as the
@@ -455,7 +455,7 @@ adapter reads:
 ```
 
 `peers` appears only for an SRTLA publisher. Offline, the `publisher` object is
-absent and the answer is exactly what OpenIRL SLS 1.5.2 sends, with HTTP 200:
+absent and the answer is exactly what SLS 1.5.2 sends, with HTTP 200:
 `{"status":"ok","message":"Publisher is currently not streaming"}`. If both
 flags are given, `slsstats` wins. The flags need no value, and both work on
 `/stats/{publisher}` too.
@@ -489,7 +489,7 @@ invalid explicit key never falls back to a legacy endpoint. Without any modern
 selector, `compatibility.legacy_stats_mode` selects the legacy handler below,
 or the same `404 {"status":"error"}` when the mode is disabled.
 
-### Opt-in legacy OpenIRL stats routes
+### Opt-in legacy SLS stats routes
 
 These routes are served only when `compatibility.legacy_stats_mode` is enabled
 at startup (restart required). **They are unauthenticated compatibility
@@ -508,14 +508,14 @@ as described above. The old `?reset` parameter is accepted but **deliberately
 ignored** on legacy requests: public legacy callers cannot reset modern
 cumulative counters (a limitation of safe compatibility).
 
-#### OpenIRL SLS 1.5.2 (`legacy_stats_mode = "openirl_1_5"`)
+#### SLS 1.5.2 (`legacy_stats_mode = "legacy_sls_1_5"`)
 
 `GET /stats/{player_id}` requires no key. `{player_id}` resolves to a stream by
 an exact player key, including path-based player keys imported from SLS, even
 when that publisher is offline. If it is not a player key, an active publisher
 key is accepted as a direct fallback while the publisher is connected.
 
-Default body (HTTP 200, OpenIRL 1.5.2 field names and types):
+Default body (HTTP 200, SLS 1.5.2 field names and types):
 
 ```json
 {"status":"ok","publisher":{"dropped_pkts":0,"rtt":41.2,"buffer":1986,
@@ -524,9 +524,11 @@ Default body (HTTP 200, OpenIRL 1.5.2 field names and types):
  "jitter":0.4,"uptime":60}]}}
 ```
 
-`rtt` is always a number (`0.0` before the first closed window). For an SRTLA
-publisher `bitrate` is the sum of peer bitrates, `throughput` the sum of peer
-throughputs, and `peers` lists every peer; a plain SRT publisher omits `peers`.
+`rtt` is always a number (`0.0` before the first closed window). For a plain
+SRT publisher `throughput` is `mbpsRecvRate * 1000` from libsrt's cached
+measurement. For an SRTLA publisher `bitrate` is the sum of peer bitrates,
+`throughput` is the sum of peer throughputs, and `peers` lists every peer; a
+plain SRT publisher omits `peers`.
 A known player key whose publisher is not streaming answers HTTP 200
 `{"status":"ok","message":"Publisher is currently not streaming"}`. An unknown
 player key, an offline direct publisher key, an unsafe path or a mismatch
@@ -534,12 +536,14 @@ returns HTTP 404 `{"status":"error","message":"Invalid player key"}`.
 
 `GET /stats/{player_id}?legacy=1` (only the exact value `1`) returns the
 deprecated classic SLS body under fixed `publishers.live`, with camelCase fields,
-numeric defaults instead of `null`, no `peers` and no inner `status`:
+numeric defaults instead of `null`, no `peers` and no inner `status`. The
+byte-loss, byte-drop, receive-rate and bandwidth fields are libsrt's cached
+measurements, not invented constants or `throughput_kbps`/1000 approximations:
 
 ```json
 {"status":"ok","publishers":{"live":{"pktRcvLoss":12,"pktRcvDrop":0,
- "bytesRcvLoss":0,"bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,
- "msRcvBuf":1986,"mbpsBandwidth":1.706,"bitrate":1699,"throughput":1706,
+ "bytesRcvLoss":15840,"bytesRcvDrop":0,"mbpsRecvRate":1.699,"rtt":41.2,
+ "msRcvBuf":1986,"mbpsBandwidth":1.706,"bitrate":1699,"throughput":1699,
  "uptime":68,"latency":2000}}}
 ```
 
@@ -550,7 +554,7 @@ When offline it is HTTP 200
 Other `legacy` values are ignored and return the default body. Old NOALBS SLS
 adapters accept these numeric fields; see [`STATISTICS.md`](STATISTICS.md).
 
-#### OpenIRL SLS 1.0.1 (`legacy_stats_mode = "openirl_1_0"`)
+#### SLS 1.0.1 (`legacy_stats_mode = "legacy_sls_1_0"`)
 
 `GET /stats/{publisher_id}` requires no key. `{publisher_id}` resolves first as
 an exact stored legacy publisher alias for its canonical stream (only active
@@ -561,13 +565,17 @@ canonical key:
 
 ```json
 {"status":"ok","publishers":{"srt-handy/live_123456":{
- "pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":0,"bytesRcvDrop":0,
+ "pktRcvLoss":12,"pktRcvDrop":0,"bytesRcvLoss":15840,"bytesRcvDrop":0,
  "mbpsRecvRate":1.699,"rtt":41.2,"msRcvBuf":1986,"mbpsBandwidth":1.706,
  "bitrate":1699,"uptime":68}}}
 ```
 
 There are exactly ten fields: no `throughput`, `latency`, `peers` or inner
-`status`. A known stream whose publisher is offline, and any unknown safe path,
+`status`. `pktRcvLoss`/`pktRcvDrop` are libsrt's receive loss/drop totals;
+`bytesRcvLoss`/`bytesRcvDrop` are its actual byte loss/drop totals;
+`mbpsRecvRate`/`mbpsBandwidth` are its cached receive-rate and bandwidth
+estimates; `bitrate` is the server's last closed bitrate window. Before the
+first closed window these numeric fields are `0`/`0.0`. A known stream whose publisher is offline, and any unknown safe path,
 answers HTTP 200 `{"status":"ok","publishers":{}}`. An unsafe path (rules
 above) answers HTTP 404 `{"status":"error"}`. SLS import stores legacy aliases
 when this mode or `legacy_publisher_aliases` is enabled.

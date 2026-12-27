@@ -21,9 +21,9 @@ The server already provides `GET /stats?key=<stats_key>` (default
 `stats.v1`), and explicit `&slsstats` / `&openirlstats` formats.
 Use native stats for the new integration. No separate NOALBS-only HTTP route
 or server process is required unless contract testing establishes a need.
-Older NOALBS/OpenIRL clients that require the original path-based URLs can use
-the explicitly opt-in `compatibility.legacy_stats_mode` (`openirl_1_5` serves
-`/stats/{player_id}` and `?legacy=1`; `openirl_1_0` serves
+Older NOALBS/SLS clients that require the original path-based URLs can use
+the explicitly opt-in `compatibility.legacy_stats_mode` (`legacy_sls_1_5` serves
+`/stats/{player_id}` and `?legacy=1`; `legacy_sls_1_0` serves
 `/stats/{publisher_id}` with stored aliases). Those routes are unauthenticated
 compatibility endpoints, default disabled, and are documented in
 [`API.md`](API.md) and [`STATISTICS.md`](STATISTICS.md).

@@ -302,7 +302,7 @@ legacy_stats_mode = "disabled"
 | Key | Default | Meaning |
 |---|---|---|
 | `legacy_publisher_aliases` | `false` | Also accept stored path-based legacy publisher aliases as alternate credentials for their canonical stream. |
-| `legacy_stats_mode` | `"disabled"` | Restart-only opt-in legacy stats endpoints: `"disabled"`, `"openirl_1_5"` or `"openirl_1_0"`. |
+| `legacy_stats_mode` | `"disabled"` | Restart-only opt-in legacy stats endpoints: `"disabled"`, `"legacy_sls_1_5"` or `"legacy_sls_1_0"`. |
 
 When `legacy_publisher_aliases` is disabled, stored aliases are never consulted
 for publisher authentication. When enabled, the regular publisher key is checked
@@ -323,12 +323,12 @@ regular `validate_stream_key()` rules are unchanged.
 while leaving the modern `/stats?key=...`, `/stats/{publisher}?key=...`,
 `/api/v1/stats` and `/api/v1/stats/{publisher}` routes unchanged:
 
-- `"openirl_1_5"` serves OpenIRL SLS 1.5.2 at `GET /stats/{player_id}` (and,
+- `"legacy_sls_1_5"` serves SLS 1.5.2 at `GET /stats/{player_id}` (and,
   while a direct publisher is active, `GET /stats/{publisher_key}`): the
-  default OpenIRL 1.5.2 body with SRTLA peers and totals, or the deprecated
+  default SLS 1.5.2 body with SRTLA peers and totals, or the deprecated
   `publishers.live` camelCase body with `?legacy=1` plus `Deprecation` and
   `Warning` headers.
-- `"openirl_1_0"` serves OpenIRL SLS 1.0.1 at `GET /stats/{publisher_id}`,
+- `"legacy_sls_1_0"` serves SLS 1.0.1 at `GET /stats/{publisher_id}`,
   resolving an exact stored legacy publisher alias (or a canonical publisher
   key) and keying the ten-field response by the requested ID. Alias stats
   lookup is independent of `legacy_publisher_aliases`, which still controls

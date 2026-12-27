@@ -799,7 +799,7 @@ mod tests {
             next.api.max_body_bytes += 1;
             next.limits.max_bitrate_kbps += 1;
             next.compatibility.legacy_publisher_aliases = true;
-            next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::Openirl15;
+            next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::LegacySls15;
             let needs_restart = server.apply_reload(&next);
             assert!(
                 needs_restart.iter().any(|name| name.contains("latency")),

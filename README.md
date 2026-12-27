@@ -26,7 +26,7 @@ through its SLS and OpenIRL adapters) and measurement on real hardware; see
   webhooks and statistics; `/stats?key=…` with `stats.v1` by default and the
   SLS/OpenIRL shapes on request (fields described in
   [`docs/STATISTICS.md`](docs/STATISTICS.md)); optional unauthenticated legacy
-  OpenIRL 1.5.2 and 1.0.1 stats paths via `compatibility.legacy_stats_mode`;
+  SLS 1.5.2 and 1.0.1 stats paths via `compatibility.legacy_stats_mode`;
   `/healthz`, `/readyz` and `/metrics`.
 - **SQLite** with a one-way import of an existing SLS `streams.db`, fail-closed
   startup, and encrypted stream passphrases.
@@ -91,7 +91,7 @@ One TOML file, validated at startup, no silent fallbacks:
 See [`examples/config/production.toml`](examples/config/production.toml) for a
 commented reference. Durations are written `"10s"`, `"500ms"`, `"2m"` or `"1h"`.
 
-## Legacy SLS/OpenIRL compatibility
+## Legacy SLS compatibility
 
 Both compatibility features are **off by default** and require a restart to
 change. Existing configurations without a `[compatibility]` table keep working
@@ -106,7 +106,7 @@ legacy_stats_mode = "disabled"
 | Setting | Default | What it enables |
 |---|---|---|
 | `legacy_publisher_aliases` | `false` | Accept stored path-based legacy publisher IDs such as `srt-handy/live_123456` as additional credentials for an existing canonical stream. Regular publisher keys, players, stats, takeover, passphrases, limits and NOALBS behavior stay canonical. Manage aliases through `/api/v1/streams/{id}/publisher-aliases` or `publisher_aliases` on stream creation; SLS import preserves replaced legacy IDs when enabled before import. |
-| `legacy_stats_mode` | `"disabled"` | Serve the legacy OpenIRL stats paths in addition to the unchanged modern routes: `"openirl_1_5"` serves `GET /stats/{player_id}` (default OpenIRL 1.5.2 body with SRTLA peers/totals, or deprecated `publishers.live` camelCase body with `?legacy=1` and `Deprecation`/`Warning` headers); `"openirl_1_0"` serves `GET /stats/{publisher_id}` with the ten-field OpenIRL 1.0.1 body keyed by the requested ID, resolving exact stored legacy aliases. |
+| `legacy_stats_mode` | `"disabled"` | Serve the legacy SLS stats paths in addition to the unchanged modern routes: `"legacy_sls_1_5"` serves `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals, or deprecated `publishers.live` camelCase body with `?legacy=1` and `Deprecation`/`Warning` headers); `"legacy_sls_1_0"` serves `GET /stats/{publisher_id}` with the ten-field SLS 1.0.1 body keyed by the requested ID, resolving exact stored legacy aliases. |
 
 Modern authenticated `/stats?key=…`, `&slsstats`, `&openirlstats`,
 `/stats/{publisher}?key=…`, `/api/v1/stats` and `/api/v1/stats/{publisher}` are
@@ -126,8 +126,8 @@ lines and metrics redact `/stats/{…}` credential paths to `/stats` and strip
 query strings. Legacy `/health`, `/api/stream-ids` and `/api/keys` write/admin
 APIs are not implemented; use `/healthz`/`/readyz`, `/api/v1/streams` and
 `/api/v1/api-keys`. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#compatibility),
-[`docs/API.md`](docs/API.md#opt-in-legacy-openirl-stats-routes),
-[`docs/STATISTICS.md`](docs/STATISTICS.md#opt-in-legacy-openirl-endpoints) and
+[`docs/API.md`](docs/API.md#opt-in-legacy-sls-stats-routes),
+[`docs/STATISTICS.md`](docs/STATISTICS.md#opt-in-legacy-sls-endpoints) and
 [`docs/MIGRATION.md`](docs/MIGRATION.md#opt-in-legacy-publisher-aliases).
 
 ## Deployment

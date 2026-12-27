@@ -61,19 +61,19 @@ pub struct CompatibilityConfig {
     pub legacy_stats_mode: LegacyStatsMode,
 }
 
-/// Which legacy OpenIRL/SLS statistics endpoint is served on `/stats/{id}`.
+/// Which legacy SLS statistics endpoint is served on `/stats/{id}`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LegacyStatsMode {
     /// Modern authenticated stats routes only.
     #[default]
     Disabled,
-    /// OpenIRL SLS 1.5.2: `/stats/{player_id}` and `?legacy=1`.
-    #[serde(rename = "openirl_1_5")]
-    Openirl15,
-    /// OpenIRL SLS 1.0.1: `/stats/{publisher_id}`.
-    #[serde(rename = "openirl_1_0")]
-    Openirl10,
+    /// SLS 1.5.2: `/stats/{player_id}` and `?legacy=1`.
+    #[serde(rename = "legacy_sls_1_5")]
+    LegacySls15,
+    /// SLS 1.0.1: `/stats/{publisher_id}`.
+    #[serde(rename = "legacy_sls_1_0")]
+    LegacySls10,
 }
 
 impl LegacyStatsMode {
@@ -82,8 +82,8 @@ impl LegacyStatsMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
-            Self::Openirl15 => "openirl_1_5",
-            Self::Openirl10 => "openirl_1_0",
+            Self::LegacySls15 => "legacy_sls_1_5",
+            Self::LegacySls10 => "legacy_sls_1_0",
         }
     }
 
@@ -737,8 +737,8 @@ mod tests {
         );
         for (text, mode) in [
             ("disabled", LegacyStatsMode::Disabled),
-            ("openirl_1_5", LegacyStatsMode::Openirl15),
-            ("openirl_1_0", LegacyStatsMode::Openirl10),
+            ("legacy_sls_1_5", LegacyStatsMode::LegacySls15),
+            ("legacy_sls_1_0", LegacyStatsMode::LegacySls10),
         ] {
             let parsed = toml::from_str::<Config>(&format!(
                 "[compatibility]\nlegacy_stats_mode = \"{text}\"\n"
@@ -749,10 +749,10 @@ mod tests {
             assert_eq!(roundtrip.compatibility.legacy_stats_mode, mode);
         }
         assert_eq!(LegacyStatsMode::default().as_str(), "disabled");
-        assert_eq!(LegacyStatsMode::Openirl15.as_str(), "openirl_1_5");
-        assert_eq!(LegacyStatsMode::Openirl10.as_str(), "openirl_1_0");
+        assert_eq!(LegacyStatsMode::LegacySls15.as_str(), "legacy_sls_1_5");
+        assert_eq!(LegacyStatsMode::LegacySls10.as_str(), "legacy_sls_1_0");
         assert!(!LegacyStatsMode::Disabled.is_enabled());
-        assert!(LegacyStatsMode::Openirl15.is_enabled());
+        assert!(LegacyStatsMode::LegacySls15.is_enabled());
         assert!(
             toml::from_str::<Config>("[compatibility]\nlegacy_stats_mode = \"unknown\"\n").is_err()
         );
@@ -761,13 +761,13 @@ mod tests {
     #[test]
     fn legacy_publisher_aliases_and_stats_modes_can_be_set_independently() {
         let config = toml::from_str::<Config>(
-            "[compatibility]\nlegacy_publisher_aliases = false\nlegacy_stats_mode = \"openirl_1_5\"\n",
+            "[compatibility]\nlegacy_publisher_aliases = false\nlegacy_stats_mode = \"legacy_sls_1_5\"\n",
         )
         .unwrap();
         assert!(!config.compatibility.legacy_publisher_aliases);
         assert_eq!(
             config.compatibility.legacy_stats_mode,
-            LegacyStatsMode::Openirl15
+            LegacyStatsMode::LegacySls15
         );
         let old =
             toml::from_str::<Config>("[compatibility]\nlegacy_publisher_aliases = true\n").unwrap();

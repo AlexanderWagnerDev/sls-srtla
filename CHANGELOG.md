@@ -30,13 +30,13 @@ workflow publishes exactly that section as the release notes.
   roll the import back. See `docs/API.md` and `docs/MIGRATION.md`.
 
 - `compatibility`: opt-in `compatibility.legacy_stats_mode` (restart-level,
-  default `"disabled"`, values `"openirl_1_5"` and `"openirl_1_0"`) serves the
-  legacy OpenIRL SLS stats paths without changing the modern authenticated
+  default `"disabled"`, values `"legacy_sls_1_5"` and `"legacy_sls_1_0"`) serves the
+  legacy SLS stats paths without changing the modern authenticated
   `/stats?key=…`, `&slsstats`, `&openirlstats`, `/stats/{publisher}?key=…`,
-  `/api/v1/stats` or `/api/v1/stats/{publisher}` routes. `"openirl_1_5"` serves
-  `GET /stats/{player_id}` (default OpenIRL 1.5.2 body with SRTLA peers/totals,
+  `/api/v1/stats` or `/api/v1/stats/{publisher}` routes. `"legacy_sls_1_5"` serves
+  `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals,
   or deprecated `publishers.live` camelCase body with `?legacy=1` plus
-  `Deprecation`/`Warning` headers); `"openirl_1_0"` serves
+  `Deprecation`/`Warning` headers); `"legacy_sls_1_0"` serves
   `GET /stats/{publisher_id}` keyed by the requested ID, resolving exact stored
   legacy aliases in O(1) independent of alias authentication. Responses preserve
   online/offline, invalid-ID HTTP codes, numeric types and units; `reset` is
@@ -52,8 +52,8 @@ workflow publishes exactly that section as the release notes.
   of one alias request per stream (N+1 fix); per-stream alias endpoints remain.
 - `panels`: all public and private panel branches feature-detect
   `capabilities.legacy_stats` from `/api/v1/server` and show mode-dependent
-  legacy stats URLs (`openirl_1_5`: player default plus `?legacy=1` URLs;
-  `openirl_1_0`: publisher URL) alongside the recommended modern authenticated
+  legacy stats URLs (`legacy_sls_1_5`: player default plus `?legacy=1` URLs;
+  `legacy_sls_1_0`: publisher URL) alongside the recommended modern authenticated
   URLs. Old or disabled backends hide legacy URLs; alias validation and messages
   drop `~` and `:`.
 

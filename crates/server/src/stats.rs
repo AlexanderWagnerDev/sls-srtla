@@ -265,24 +265,65 @@ pub fn to_openirl(stats: &StreamStats) -> OpenIrlStats {
 }
 
 // ---------------------------------------------------------------------------
-// Opt-in legacy OpenIRL/SLS endpoint adapters
+// Opt-in legacy SLS endpoint adapters
 // ---------------------------------------------------------------------------
 
-/// OpenIRL SLS 1.5.2 `GET /stats/{player_id}` response.
+/// Actual libsrt receive measurements cached with each closed bitrate window.
+///
+/// The historical SLS serializers expose libsrt's byte-loss, byte-drop,
+/// receive-rate and bandwidth-estimate fields instead of approximations. They
+/// are read from the existing [`SrtSample`] cache, never from a new libsrt call
+/// per HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LegacyMetrics {
+    pub bytes_rcv_loss: u64,
+    pub bytes_rcv_drop: u64,
+    pub mbps_recv_rate: f64,
+    pub mbps_bandwidth: f64,
+}
+
+impl LegacyMetrics {
+    /// Project the cached libsrt sample into the legacy measurement fields.
+    /// Missing or non-finite values stay zero, matching the historical
+    /// numeric-only JSON fields before the first closed window.
+    #[must_use]
+    pub fn from_sample(sample: Option<SrtSample>) -> Self {
+        match sample {
+            Some(sample) => Self {
+                bytes_rcv_loss: sample.bytes_loss,
+                bytes_rcv_drop: sample.bytes_drop,
+                mbps_recv_rate: sample.recv_rate_mbps,
+                mbps_bandwidth: sample.bandwidth_mbps,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+fn legacy_throughput_kbps(metrics: &LegacyMetrics) -> u64 {
+    let mbps = metrics.mbps_recv_rate;
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return 0;
+    }
+    // Reference: static_cast<uint32_t>(stats.mbpsRecvRate * 1000).
+    (mbps * 1000.0).min(f64::from(u32::MAX)) as u64
+}
+
+/// SLS 1.5.2 `GET /stats/{player_id}` response.
 ///
 /// Mirrors `CSLSManager::generate_json_for_publisher` in tag 1.5.2: a numeric
 /// `rtt` (older NOALBS builds require it), SRTLA total overrides and peers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OpenIrl15Stats {
+pub struct LegacySls15Stats {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<OpenIrl15Publisher>,
+    pub publisher: Option<LegacySls15Publisher>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OpenIrl15Publisher {
+pub struct LegacySls15Publisher {
     pub dropped_pkts: u64,
     pub rtt: f64,
     pub buffer: u32,
@@ -294,7 +335,7 @@ pub struct OpenIrl15Publisher {
     pub peers: Vec<OpenIrlPeer>,
 }
 
-impl OpenIrl15Stats {
+impl LegacySls15Stats {
     /// Offline body used for a known player whose publisher is not streaming.
     #[must_use]
     pub fn offline() -> Self {
@@ -306,15 +347,15 @@ impl OpenIrl15Stats {
     }
 }
 
-/// Build the OpenIRL SLS 1.5.2 default stats body.
+/// Build the SLS 1.5.2 default stats body.
 ///
-/// `append_srtla_peers` in OpenIRL 1.5.2 overrides publisher bitrate and
+/// `append_srtla_peers` in SLS 1.5.2 overrides publisher bitrate and
 /// throughput with the SRTLA totals and attaches the peer array when a bonded
 /// publisher has links. `links` is only `Some` for an SRTLA publisher.
 #[must_use]
-pub fn to_openirl_15(stats: &StreamStats) -> OpenIrl15Stats {
+pub fn to_legacy_sls_15(stats: &StreamStats, metrics: &LegacyMetrics) -> LegacySls15Stats {
     if !stats.publisher_connected {
-        return OpenIrl15Stats::offline();
+        return LegacySls15Stats::offline();
     }
     let peers: Vec<OpenIrlPeer> = stats
         .links
@@ -330,15 +371,15 @@ pub fn to_openirl_15(stats: &StreamStats) -> OpenIrl15Stats {
         })
         .collect();
     let mut bitrate = stats.bitrate_kbps.unwrap_or(0);
-    let mut throughput = stats.throughput_kbps.unwrap_or(0);
+    let mut throughput = legacy_throughput_kbps(metrics);
     if !peers.is_empty() {
         bitrate = peers.iter().map(|p| p.bitrate).sum();
         throughput = peers.iter().map(|p| p.throughput).sum();
     }
-    OpenIrl15Stats {
+    LegacySls15Stats {
         status: "ok".into(),
         message: None,
-        publisher: Some(OpenIrl15Publisher {
+        publisher: Some(LegacySls15Publisher {
             dropped_pkts: stats.pkt_rcv_drop_total,
             rtt: stats.rtt_ms.unwrap_or(0.0),
             buffer: stats.buffer_ms.unwrap_or(0),
@@ -351,7 +392,7 @@ pub fn to_openirl_15(stats: &StreamStats) -> OpenIrl15Stats {
     }
 }
 
-/// Publisher object inside OpenIRL SLS 1.5.2 `?legacy=1` and SLS 1.0.1.
+/// Publisher object inside SLS 1.5.2 `?legacy=1` and SLS 1.0.1.
 ///
 /// Field names are camelCase here because the reference C++ implementation
 /// emits `pktRcvLoss`, `mbpsRecvRate`, ... in `SLSManager.cpp` (the API.md
@@ -373,56 +414,59 @@ pub struct LegacySlsPublisher {
     pub latency: u16,
 }
 
-/// OpenIRL SLS 1.5.2 `?legacy=1` response (`publishers.live`).
+/// SLS 1.5.2 `?legacy=1` response (`publishers.live`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OpenIrl15LegacyStats {
+pub struct LegacySls15ClassicStats {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub publishers: std::collections::BTreeMap<String, LegacySlsPublisher>,
 }
 
-/// Build the deprecated OpenIRL SLS 1.5.2 `?legacy=1` / classic SLS body.
+/// Build the deprecated SLS 1.5.2 `?legacy=1` / classic SLS body.
 ///
 /// Uses the fixed `live` key NOALBS configures, omits `peers` and uses the
 /// reference camelCase fields. The existing `to_sls` modern flag is left
 /// untouched so its golden bytes do not change.
 #[must_use]
-pub fn to_openirl_15_legacy(stats: &StreamStats) -> OpenIrl15LegacyStats {
+pub fn to_legacy_sls_15_classic(
+    stats: &StreamStats,
+    metrics: &LegacyMetrics,
+) -> LegacySls15ClassicStats {
     let mut publishers = std::collections::BTreeMap::new();
     if !stats.publisher_connected {
-        return OpenIrl15LegacyStats {
+        return LegacySls15ClassicStats {
             status: "ok".into(),
             message: Some("Publisher is currently not streaming".into()),
             publishers,
         };
     }
-    publishers.insert("live".into(), legacy_sls_publisher(stats));
-    OpenIrl15LegacyStats {
+    publishers.insert("live".into(), legacy_sls_publisher(stats, metrics));
+    LegacySls15ClassicStats {
         status: "ok".into(),
         message: None,
         publishers,
     }
 }
 
-fn legacy_sls_publisher(stats: &StreamStats) -> LegacySlsPublisher {
+fn legacy_sls_publisher(stats: &StreamStats, metrics: &LegacyMetrics) -> LegacySlsPublisher {
     LegacySlsPublisher {
         pkt_rcv_loss: stats.pkt_loss_total,
         pkt_rcv_drop: stats.pkt_rcv_drop_total,
-        bytes_rcv_loss: 0,
-        bytes_rcv_drop: 0,
-        mbps_recv_rate: stats.bitrate_kbps.map_or(0.0, |v| v as f64 / 1000.0),
+        bytes_rcv_loss: metrics.bytes_rcv_loss,
+        bytes_rcv_drop: metrics.bytes_rcv_drop,
+        mbps_recv_rate: metrics.mbps_recv_rate,
         rtt: stats.rtt_ms.unwrap_or(0.0),
         ms_rcv_buf: stats.buffer_ms.unwrap_or(0),
-        mbps_bandwidth: stats.throughput_kbps.map_or(0.0, |v| v as f64 / 1000.0),
+        mbps_bandwidth: metrics.mbps_bandwidth,
         bitrate: stats.bitrate_kbps.unwrap_or(0),
-        throughput: stats.throughput_kbps.unwrap_or(0),
+        throughput: legacy_throughput_kbps(metrics),
         uptime: stats.uptime_s,
         latency: u16::try_from(stats.latency_ms).unwrap_or(u16::MAX),
     }
 }
 
-/// Publisher object of OpenIRL SLS 1.0.1 (`GET /stats/{publisher_id}`).
+/// Publisher object of SLS 1.0.1 (`GET /stats/{publisher_id}`).
 ///
 /// The 1.0.1 implementation has no throughput, latency or SRTLA peers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -440,14 +484,14 @@ pub struct LegacySls10Publisher {
     pub uptime: u64,
 }
 
-/// OpenIRL SLS 1.0.1 response, keyed by the requested publisher ID.
+/// SLS 1.0.1 response, keyed by the requested publisher ID.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OpenIrl10Stats {
+pub struct LegacySls10Stats {
     pub status: String,
     pub publishers: std::collections::BTreeMap<String, LegacySls10Publisher>,
 }
 
-impl OpenIrl10Stats {
+impl LegacySls10Stats {
     /// Unknown or offline publisher: the reference 1.0.1 server answers an
     /// empty `publishers` object with HTTP 200 and status ok.
     #[must_use]
@@ -459,13 +503,17 @@ impl OpenIrl10Stats {
     }
 }
 
-/// Build the OpenIRL SLS 1.0.1 body for the requested publisher ID.
+/// Build the SLS 1.0.1 body for the requested publisher ID.
 #[must_use]
-pub fn to_openirl_10(stats: &StreamStats, publisher_id: &str) -> OpenIrl10Stats {
+pub fn to_legacy_sls_10(
+    stats: &StreamStats,
+    metrics: &LegacyMetrics,
+    publisher_id: &str,
+) -> LegacySls10Stats {
     if !stats.publisher_connected {
-        return OpenIrl10Stats::empty();
+        return LegacySls10Stats::empty();
     }
-    let legacy = legacy_sls_publisher(stats);
+    let legacy = legacy_sls_publisher(stats, metrics);
     let mut publishers = std::collections::BTreeMap::new();
     publishers.insert(
         publisher_id.to_string(),
@@ -482,7 +530,7 @@ pub fn to_openirl_10(stats: &StreamStats, publisher_id: &str) -> OpenIrl10Stats 
             uptime: legacy.uptime,
         },
     );
-    OpenIrl10Stats {
+    LegacySls10Stats {
         status: "ok".into(),
         publishers,
     }
@@ -754,8 +802,27 @@ pub struct SrtSample {
     /// Packets dropped as too late in this window, same base; `None` like the
     /// loss rate.
     pub drop_rate_pct: Option<f64>,
+    /// Bytes libsrt counted as lost since the publisher connected
+    /// (`byteRcvLossTotal`), header bytes included like libsrt reports them.
+    pub bytes_loss: u64,
+    /// Bytes libsrt discarded as too late since the publisher connected
+    /// (`byteRcvDropTotal`), the estimate libsrt reports.
+    pub bytes_drop: u64,
+    /// libsrt's receive rate in Mbit/s (`mbpsRecvRate`) at this window close.
+    pub recv_rate_mbps: f64,
+    /// libsrt's estimated bandwidth in Mbit/s (`mbpsBandwidth`) at this
+    /// window close.
+    pub bandwidth_mbps: f64,
     /// The counters the next window starts from.
     pub totals: SrtTotals,
+}
+
+fn nonnegative_finite(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
 }
 
 impl SrtSample {
@@ -785,6 +852,10 @@ impl SrtSample {
             buffer_ms: u32::try_from(stats.ms_rcv_buf.max(0)).unwrap_or(u32::MAX),
             loss_rate_pct: pct(loss),
             drop_rate_pct: pct(drop),
+            bytes_loss: stats.byte_rcv_loss_total,
+            bytes_drop: stats.byte_rcv_drop_total,
+            recv_rate_mbps: nonnegative_finite(stats.mbps_recv_rate),
+            bandwidth_mbps: nonnegative_finite(stats.mbps_bandwidth),
             totals: now,
         }
     }
@@ -1185,6 +1256,10 @@ mod tests {
             pkt_recv_unique_total: unique,
             pkt_rcv_loss_total: loss,
             pkt_rcv_drop_total: drop,
+            byte_rcv_loss_total: 123_456,
+            byte_rcv_drop_total: 7_890,
+            mbps_recv_rate: 4.75,
+            mbps_bandwidth: 9.5,
             pkt_rcv_retrans: 7,
             pkt_reorder_distance: 3,
             pkt_reorder_tolerance: 12,
@@ -1229,7 +1304,17 @@ mod tests {
         assert_eq!(second.belated_total, 4);
         assert_eq!(second.belated_avg_ms, Some(35.5));
         assert_eq!(second.buffer_ms, 1980);
+        assert_eq!(second.bytes_loss, 123_456);
+        assert_eq!(second.bytes_drop, 7_890);
+        assert_eq!(second.recv_rate_mbps, 4.75);
+        assert_eq!(second.bandwidth_mbps, 9.5);
         assert_eq!(second.health(), Some(1.0));
+        let metrics = LegacyMetrics::from_sample(Some(second));
+        assert_eq!(metrics.bytes_rcv_loss, 123_456);
+        assert_eq!(metrics.bytes_rcv_drop, 7_890);
+        assert_eq!(metrics.mbps_recv_rate, 4.75);
+        assert_eq!(metrics.mbps_bandwidth, 9.5);
+        assert_eq!(LegacyMetrics::from_sample(None), LegacyMetrics::default());
         assert_eq!(rx.latest(), Some(second));
     }
 
@@ -1346,11 +1431,20 @@ mod tests {
         }
     }
 
+    fn legacy_metrics_fixture() -> LegacyMetrics {
+        LegacyMetrics {
+            bytes_rcv_loss: 12_345,
+            bytes_rcv_drop: 678,
+            mbps_recv_rate: 6.2,
+            mbps_bandwidth: 7.4,
+        }
+    }
+
     #[test]
-    fn openirl_1_5_adapter_matches_reference_fields_and_srtla_totals() {
+    fn legacy_sls_1_5_adapter_matches_reference_fields_and_srtla_totals() {
         let mut stats = legacy_fixture();
         stats.links = None;
-        let v = serde_json::to_value(to_openirl_15(&stats)).unwrap();
+        let v = serde_json::to_value(to_legacy_sls_15(&stats, &legacy_metrics_fixture())).unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v.as_object().unwrap().len(), 2);
         let p = &v["publisher"];
@@ -1365,7 +1459,7 @@ mod tests {
         assert!(p["rtt"].is_f64());
 
         stats.links = legacy_fixture().links;
-        let v = serde_json::to_value(to_openirl_15(&stats)).unwrap();
+        let v = serde_json::to_value(to_legacy_sls_15(&stats, &legacy_metrics_fixture())).unwrap();
         let p = &v["publisher"];
         // SRTLA overrides publisher totals with the sum of the peers.
         assert_eq!(p["bitrate"], 3000);
@@ -1378,8 +1472,12 @@ mod tests {
     }
 
     #[test]
-    fn openirl_1_5_legacy_adapter_matches_cpp_camel_case_shape() {
-        let v = serde_json::to_value(to_openirl_15_legacy(&legacy_fixture())).unwrap();
+    fn legacy_sls_1_5_legacy_adapter_matches_cpp_camel_case_shape() {
+        let v = serde_json::to_value(to_legacy_sls_15_classic(
+            &legacy_fixture(),
+            &legacy_metrics_fixture(),
+        ))
+        .unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v.as_object().unwrap().len(), 2);
         let p = &v["publishers"]["live"];
@@ -1409,10 +1507,12 @@ mod tests {
         );
         assert_eq!(p["pktRcvLoss"], 5);
         assert_eq!(p["pktRcvDrop"], 2);
+        assert_eq!(p["bytesRcvLoss"], 12_345);
+        assert_eq!(p["bytesRcvDrop"], 678);
         assert_eq!(p["bitrate"], 6000);
         assert_eq!(p["throughput"], 6200);
-        assert_eq!(p["mbpsRecvRate"], 6.0);
-        assert_eq!(p["mbpsBandwidth"], 6.2);
+        assert_eq!(p["mbpsRecvRate"], 6.2);
+        assert_eq!(p["mbpsBandwidth"], 7.4);
         assert_eq!(p["rtt"], 30.5);
         assert_eq!(p["msRcvBuf"], 120);
         assert_eq!(p["uptime"], 3600);
@@ -1424,7 +1524,11 @@ mod tests {
 
         let mut offline = legacy_fixture();
         offline.publisher_connected = false;
-        let v = serde_json::to_value(to_openirl_15_legacy(&offline)).unwrap();
+        let v = serde_json::to_value(to_legacy_sls_15_classic(
+            &offline,
+            &legacy_metrics_fixture(),
+        ))
+        .unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v["message"], "Publisher is currently not streaming");
         assert_eq!(v["publishers"], serde_json::json!({}));
@@ -1434,9 +1538,13 @@ mod tests {
     }
 
     #[test]
-    fn openirl_1_0_adapter_uses_requested_id_and_reference_field_set() {
-        let v = serde_json::to_value(to_openirl_10(&legacy_fixture(), "srt-handy/live_123456"))
-            .unwrap();
+    fn legacy_sls_1_0_adapter_uses_requested_id_and_reference_field_set() {
+        let v = serde_json::to_value(to_legacy_sls_10(
+            &legacy_fixture(),
+            &legacy_metrics_fixture(),
+            "srt-handy/live_123456",
+        ))
+        .unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v.as_object().unwrap().len(), 2);
         assert_eq!(
@@ -1468,11 +1576,20 @@ mod tests {
         assert_eq!(p["bitrate"], 6000);
         assert_eq!(p["rtt"], 30.5);
         assert_eq!(p["uptime"], 3600);
+        assert_eq!(p["bytesRcvLoss"], 12_345);
+        assert_eq!(p["bytesRcvDrop"], 678);
+        assert_eq!(p["mbpsRecvRate"], 6.2);
+        assert_eq!(p["mbpsBandwidth"], 7.4);
 
         let mut offline = legacy_fixture();
         offline.publisher_connected = false;
         assert_eq!(
-            serde_json::to_value(to_openirl_10(&offline, "srt-handy/live_123456")).unwrap(),
+            serde_json::to_value(to_legacy_sls_10(
+                &offline,
+                &legacy_metrics_fixture(),
+                "srt-handy/live_123456"
+            ))
+            .unwrap(),
             serde_json::json!({"status": "ok", "publishers": {}})
         );
     }

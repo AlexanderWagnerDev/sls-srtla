@@ -71,7 +71,7 @@ Both compatibility features default to off:
   authentications. Deleting an alias swaps the snapshot before answering, and a
   missing or replaced `streams.hashkey` fails closed.
 - `compatibility.legacy_stats_mode = "disabled"` by default. Only the explicit
-  `"openirl_1_5"` and `"openirl_1_0"` values enable the legacy routes; there is
+  `"legacy_sls_1_5"` and `"legacy_sls_1_0"` values enable the legacy routes; there is
   no implicit global unauthenticated stats mode. When enabled, those routes
   intentionally expose one stream's statistics to anyone who knows or guesses
   a player key, publisher key or stored alias, subject to strict path

@@ -364,7 +364,9 @@ fn polling_without_a_pause_leaves_srt_and_srtla_media_complete_and_in_order() {
 #[test]
 fn one_lost_packet_is_reported_as_exactly_one_drop() {
     const COUNT: u32 = 1500;
-    let h = harness();
+    let h = harness_with(|config| {
+        config.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls15;
+    });
     let (relay, publisher) = h.publish(0, false, Impairment::PermanentLoss);
     let player = h.play(0);
     let expected: Vec<u32> = (0..COUNT).filter(|id| *id != LOST_ID).collect();
@@ -384,8 +386,44 @@ fn one_lost_packet_is_reported_as_exactly_one_drop() {
         .as_ref()
         .map(|p| p.bytes_received.load(Ordering::Relaxed));
     assert_eq!(bytes, Some((expected.len() * PAYLOAD) as u64));
+
+    // The opt-in legacy SLS classic route reports the actual libsrt byte loss
+    // and byte drop counters plus its cached receive rate, not zero placeholders.
+    let mut client = h.client();
+    let deadline = Instant::now() + TIMEOUT;
+    let legacy = loop {
+        let body = client.json("/stats/play_0?legacy=1");
+        if body["publishers"]["live"]["pktRcvDrop"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+        {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "no legacy drop stats: {body}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let live = &legacy["publishers"]["live"];
+    assert!(live["pktRcvLoss"].as_u64().unwrap_or(0) >= 1, "{legacy}");
+    assert_eq!(live["pktRcvDrop"], 1, "{legacy}");
+    assert!(
+        live["bytesRcvLoss"].as_u64().unwrap_or(0) > 0,
+        "actual libsrt byteRcvLoss must be reported: {legacy}"
+    );
+    assert!(
+        live["bytesRcvDrop"].as_u64().unwrap_or(0) > 0,
+        "actual libsrt byteRcvDrop must be reported: {legacy}"
+    );
+    assert!(
+        live["mbpsRecvRate"].as_f64().unwrap_or(0.0) > 0.0,
+        "{legacy}"
+    );
+    assert!(
+        live["mbpsBandwidth"].as_f64().unwrap_or(0.0) >= 0.0,
+        "{legacy}"
+    );
     assert!(relay.finish().discarded > 0);
-    drop((publisher, player));
+    drop((publisher, player, client));
     h.shutdown();
 }
 
@@ -515,11 +553,11 @@ fn resident_kb() -> usize {
 /// 1.5.2 legacy routes while many readers poll concurrently. Legacy SRTLA
 /// totals come from peers, and access logs never store a credential path.
 #[test]
-fn legacy_openirl_stats_serve_real_srt_and_srtla_publishers_under_concurrent_load() {
+fn legacy_sls_stats_serve_real_srt_and_srtla_publishers_under_concurrent_load() {
     const COUNT: u32 = 1200;
     const READERS: usize = 16;
     let h = harness_with(|config| {
-        config.compatibility.legacy_stats_mode = LegacyStatsMode::Openirl15;
+        config.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls15;
     });
     let (srt_relay, srt) = h.publish(0, false, Impairment::None);
     let (srtla_relay, srtla) = h.publish(1, true, Impairment::None);

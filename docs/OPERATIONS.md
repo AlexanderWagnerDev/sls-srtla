@@ -262,15 +262,15 @@ UDP in the return direction looks exactly like this.
 With `compatibility.legacy_stats_mode = "disabled"` (the default), requests
 such as `/stats/play_feed1` or `/stats/srt-handy/live_123456` without a modern
 `key`/`slsstats`/`openirlstats` selector return `404 {"status":"error"}`. To use
-old OpenIRL/NOALBS path URLs, set `"openirl_1_5"` (player-key lookup and
-`?legacy=1` SLS shape) or `"openirl_1_0"` (publisher-key/alias lookup) in the
+old SLS/NOALBS path URLs, set `"legacy_sls_1_5"` (player-key lookup and
+`?legacy=1` SLS shape) or `"legacy_sls_1_0"` (publisher-key/alias lookup) in the
 `[compatibility]` table, restart, and keep the HTTP port firewalled or behind a
-trusted proxy. In `openirl_1_0`, SLS import only creates aliases when the mode
+trusted proxy. In `legacy_sls_1_0`, SLS import only creates aliases when the mode
 (or `legacy_publisher_aliases`) was enabled before the import; existing
 deployments can add aliases through `/api/v1/streams/{id}/publisher-aliases`.
 Legacy requests intentionally ignore `?reset=1`. See
-[`API.md`](API.md#opt-in-legacy-openirl-stats-routes) and
-[`STATISTICS.md`](STATISTICS.md#opt-in-legacy-openirl-endpoints).
+[`API.md`](API.md#opt-in-legacy-sls-stats-routes) and
+[`STATISTICS.md`](STATISTICS.md#opt-in-legacy-sls-endpoints).
 
 ### A legacy publisher alias is rejected
 
@@ -312,7 +312,7 @@ The database and its two secrets belong together:
 
 Losing `streams.hashkey` makes every API and stats key unusable and also makes
 stored legacy publisher aliases unmatchable (including the hash index used by
-the `openirl_1_0` legacy stats route); when streams, API keys or aliases exist
+the `legacy_sls_1_0` legacy stats route); when streams, API keys or aliases exist
 the server refuses to start (exit 78) rather than mint a new secret. Replacing
 it with a different secret likewise prevents stored hashes from matching, so
 aliases fail closed. Back up and restore the three files together. An

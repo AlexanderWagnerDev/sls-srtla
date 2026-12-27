@@ -105,9 +105,9 @@ bitrate_action = "warn"
 # canonical streams. Off by default; changing it requires a restart. Alias CRUD
 # through the API takes effect without one.
 legacy_publisher_aliases = false
-# Optional unauthenticated legacy stats paths for older OpenIRL/NOALBS clients:
-# "disabled" (default), "openirl_1_5" (GET /stats/{player_id}, ?legacy=1) or
-# "openirl_1_0" (GET /stats/{publisher_id} resolving stored aliases). Requires a
+# Optional unauthenticated legacy stats paths for older SLS/NOALBS clients:
+# "disabled" (default), "legacy_sls_1_5" (GET /stats/{player_id}, ?legacy=1) or
+# "legacy_sls_1_0" (GET /stats/{publisher_id} resolving stored aliases). Requires a
 # restart and exposes stats without a key; firewall the API or prefer modern
 # /stats?key=... endpoints.
 legacy_stats_mode = "disabled"

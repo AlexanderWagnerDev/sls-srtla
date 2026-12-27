@@ -677,13 +677,13 @@ fn every_stats_key_kind_reports_the_same_stream() {
     h.server.shutdown();
 }
 
-/// Real SRT publisher through the opt-in OpenIRL 1.5.2 legacy route: the
+/// Real SRT publisher through the opt-in SLS 1.5.2 legacy route: the
 /// default and `?legacy=1` bodies use live counters, and offline/unknown
 /// requests match the reference server's codes and bodies.
 #[test]
-fn legacy_openirl_1_5_serves_a_real_srt_publisher_and_offline_reference_responses() {
+fn legacy_sls_1_5_serves_a_real_srt_publisher_and_offline_reference_responses() {
     let h = harness_with(|c| {
-        c.compatibility.legacy_stats_mode = LegacyStatsMode::Openirl15;
+        c.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls15;
         c.limits.bitrate_window = Duration::from_millis(400);
         c.server.publisher_exit_delay = Duration::from_millis(100);
     });
@@ -711,7 +711,7 @@ fn legacy_openirl_1_5_serves_a_real_srt_publisher_and_offline_reference_response
     );
     assert!(session.uptime() >= Duration::from_millis(1100));
 
-    // Player-key lookup, default OpenIRL 1.5.2 shape.
+    // Player-key lookup, default SLS 1.5.2 shape.
     let (status, _headers, bytes) = api_request(&h, "/stats/play_e2e");
     assert_eq!(status, 200);
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -779,6 +779,10 @@ fn legacy_openirl_1_5_serves_a_real_srt_publisher_and_offline_reference_response
     assert!(live["rtt"].is_f64(), "{legacy}");
     assert!(live["pktRcvLoss"].is_u64(), "{legacy}");
     assert!(live["pktRcvDrop"].is_u64(), "{legacy}");
+    assert!(live["bytesRcvLoss"].is_u64(), "{legacy}");
+    assert!(live["bytesRcvDrop"].is_u64(), "{legacy}");
+    assert!(live["mbpsRecvRate"].as_f64().unwrap() > 0.0, "{legacy}");
+    assert!(live["mbpsBandwidth"].as_f64().unwrap() >= 0.0, "{legacy}");
     assert!(live["bitrate"].as_u64().unwrap() > 0, "{legacy}");
     assert!(live["throughput"].as_u64().unwrap() > 0, "{legacy}");
     assert!(live.get("peers").is_none(), "{legacy}");
@@ -830,6 +834,85 @@ fn legacy_openirl_1_5_serves_a_real_srt_publisher_and_offline_reference_response
     // A modern selector keeps the authenticated modern path even in a legacy
     // mode: a wrong explicit key never falls back to the public endpoint.
     let (status, body) = api_get(&h, "/stats/play_e2e?key=wrong");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body, serde_json::json!({"status": "error"}));
+    h.server.shutdown();
+}
+
+/// Real SRT publisher through the legacy SLS 1.0.1 route: the ten-field body
+/// uses the cached libsrt measurements and an offline stream is an empty
+/// `publishers` object with HTTP 200.
+#[test]
+fn legacy_sls_1_0_serves_real_srt_publisher_with_cached_libsrt_measurements() {
+    let h = harness_with(|c| {
+        c.compatibility.legacy_stats_mode = LegacyStatsMode::LegacySls10;
+        c.limits.bitrate_window = Duration::from_millis(400);
+        c.server.publisher_exit_delay = Duration::from_millis(100);
+    });
+    let (publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    assert!(wait_for(Duration::from_secs(5), || {
+        h.server.shared().registry.live_count() == 1
+    }));
+    let shared = h.server.shared();
+    let entry = shared.registry.all().into_iter().next().unwrap();
+    let session = entry.publisher.read().clone().unwrap();
+
+    let mut payload = vec![0u8; 1316];
+    payload[0] = 0x47;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5)
+        && (session.srt.latest().is_none() || session.uptime() < Duration::from_millis(1100))
+    {
+        let _ = publisher.send(&payload);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(session.srt.latest().is_some());
+
+    let (status, body) = api_get(&h, "/stats/live_e2e");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "ok", "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+    let fields = &body["publishers"]["live_e2e"];
+    for field in [
+        "pktRcvLoss",
+        "pktRcvDrop",
+        "bytesRcvLoss",
+        "bytesRcvDrop",
+        "mbpsRecvRate",
+        "rtt",
+        "msRcvBuf",
+        "mbpsBandwidth",
+        "bitrate",
+        "uptime",
+    ] {
+        assert!(fields.get(field).is_some(), "missing {field}: {body}");
+    }
+    assert_eq!(fields.as_object().unwrap().len(), 10, "{body}");
+    assert!(fields["pktRcvLoss"].is_u64(), "{body}");
+    assert!(fields["pktRcvDrop"].is_u64(), "{body}");
+    assert!(fields["bytesRcvLoss"].is_u64(), "{body}");
+    assert!(fields["bytesRcvDrop"].is_u64(), "{body}");
+    assert!(fields["mbpsRecvRate"].as_f64().unwrap() > 0.0, "{body}");
+    assert!(fields["mbpsBandwidth"].as_f64().unwrap() >= 0.0, "{body}");
+    assert!(fields["bitrate"].as_u64().unwrap() > 0, "{body}");
+    assert!(fields["uptime"].as_u64().unwrap() >= 1, "{body}");
+    assert!(fields.get("throughput").is_none(), "{body}");
+    assert!(fields.get("latency").is_none(), "{body}");
+    assert!(fields.get("peers").is_none(), "{body}");
+
+    publisher.close();
+    drop(publisher);
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            entry.publisher.read().is_none() && shared.registry.live_count() == 0
+        }),
+        "publisher session was not cleared"
+    );
+    let (status, body) = api_get(&h, "/stats/live_e2e");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, serde_json::json!({"status": "ok", "publishers": {}}));
+    let (status, body) = api_get(&h, "/stats/live_e2e?key=wrong");
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, serde_json::json!({"status": "error"}));
     h.server.shutdown();
