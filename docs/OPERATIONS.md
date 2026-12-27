@@ -265,7 +265,9 @@ such as `/stats/play_feed1` or `/stats/srt-handy/live_123456` without a modern
 old SLS/NOALBS path URLs, set `"legacy_sls_1_5"` (player-key lookup and
 `?legacy=1` SLS shape) or `"legacy_sls_1_0"` (publisher-key/alias lookup) in the
 `[compatibility]` table, restart, and keep the HTTP port firewalled or behind a
-trusted proxy. In `legacy_sls_1_0`, SLS import only creates aliases when the mode
+trusted proxy. Panels suppress a legacy URL for keys that would need URL
+encoding or client normalization (for example `.`, `..` or empty/dot path
+segments) while keeping the modern keyed URL. In `legacy_sls_1_0`, SLS import only creates aliases when the mode
 (or `legacy_publisher_aliases`) was enabled before the import; existing
 deployments can add aliases through `/api/v1/streams/{id}/publisher-aliases`.
 Legacy requests intentionally ignore `?reset=1`. See

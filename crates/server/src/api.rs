@@ -745,7 +745,7 @@ async fn sls_stats(
 }
 
 /// `GET /stats/{publisher}?key=<stats_key>` (modern), plus the opt-in legacy
-/// legacy SLS stats routes on the same wildcard path. A modern selector (`key`,
+/// SLS stats routes on the same wildcard path. A modern selector (`key`,
 /// `slsstats`, `openirlstats`) always takes the authenticated modern path,
 /// even if the key is empty or wrong; legacy mode is only considered when none
 /// of them is present.

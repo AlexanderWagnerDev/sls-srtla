@@ -155,7 +155,9 @@ counters; this is a documented limitation. No legacy write/admin API
 Panels detect `capabilities.legacy_stats` from `/api/v1/server` and show legacy
 stats URLs only when `supported` and `enabled` are true with a recognized
 `mode`, always next to the recommended modern URLs. An older server without the
-capability hides legacy URLs. All four panel branches fetch stored aliases in
+capability hides legacy URLs. A key that HTTP clients would encode or normalize
+(such as `.`, `..` or an empty/dot path segment) suppresses its legacy URL while
+the modern keyed URL stays visible. All four panel branches fetch stored aliases in
 one `GET /api/v1/publisher-aliases` request instead of one request per stream
 (N+1).
 

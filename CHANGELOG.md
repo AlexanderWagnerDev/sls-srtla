@@ -39,9 +39,12 @@ workflow publishes exactly that section as the release notes.
   `Deprecation`/`Warning` headers); `"legacy_sls_1_0"` serves
   `GET /stats/{publisher_id}` keyed by the requested ID, resolving exact stored
   legacy aliases in O(1) independent of alias authentication. Responses preserve
-  online/offline, invalid-ID HTTP codes, numeric types and units; `reset` is
-  accepted but ignored so public legacy requests cannot reset modern cumulative
-  counters. `/api/v1/server` advertises
+  online/offline, invalid-ID HTTP codes, numeric types and units; legacy
+  byte-loss, byte-drop, receive-rate and bandwidth fields come from the cached
+  libsrt `SrtSample` (`byteRcvLossTotal`, `byteRcvDropTotal`, `mbpsRecvRate`,
+  `mbpsBandwidth`), and `throughput` uses `mbpsRecvRate * 1000` (SRTLA peers
+  override it on 1.5.2). `reset` is accepted but ignored so public legacy
+  requests cannot reset modern cumulative counters. `/api/v1/server` advertises
   `capabilities.legacy_stats.{supported,enabled,mode}`. Legacy modes are opt-in
   unauthenticated compatibility endpoints with documented firewall/rate-limit
   requirements. See `docs/API.md`, `docs/STATISTICS.md`, `docs/CONFIGURATION.md`
@@ -54,8 +57,9 @@ workflow publishes exactly that section as the release notes.
   `capabilities.legacy_stats` from `/api/v1/server` and show mode-dependent
   legacy stats URLs (`legacy_sls_1_5`: player default plus `?legacy=1` URLs;
   `legacy_sls_1_0`: publisher URL) alongside the recommended modern authenticated
-  URLs. Old or disabled backends hide legacy URLs; alias validation and messages
-  drop `~` and `:`.
+  URLs. Old or disabled backends hide legacy URLs; IDs that HTTP clients would
+  encode or normalize (such as `.`, `..` or empty segments) suppress the legacy
+  URL while keeping the modern URL. Alias validation and messages drop `~` and `:`.
 
 ### Changed
 

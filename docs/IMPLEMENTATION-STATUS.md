@@ -97,23 +97,31 @@ projects.
 
 - Legacy publisher aliases and opt-in legacy stats compatibility (2026-12-27,
   feature branches): Rust 1.95 Linux container — `cargo test -p sls-srtla
-  --all-targets --locked` green (258 library tests plus 18 e2e, 19 access-control,
-  2 IPv6, 28 migration, 8 passphrase, 8 publisher-alias, 7 publisher-key, 7
+  --all-targets --locked` green (259 library tests plus 19 e2e, 19 access-control,
+  2 IPv6, 29 migration, 8 passphrase, 8 publisher-alias, 7 publisher-key, 7
   receive-buffer, 3 SRTLA e2e, 6 stats-load including real SRT/SRTLA legacy
   endpoints under concurrent polling, and 3 webhook tests), including new
-  real-SRT SLS 1.5.2 stats, bonded-SRTLA totals/peers, offline/404,
-  modern-selector precedence, concurrent legacy polling and access-log
-  redaction tests; `cargo clippy -p sls-srtla --all-targets --no-deps --locked
-  -- -D warnings`, `cargo fmt --all -- --check` and `scripts/docs-check.sh`
-  passed. Panel Django suites: 98 tests each on `slspanel-docker` main/beta/own
-  and 87 on `irl4-gwlxm-slspanel-docker` passed; `.po` catalogs checked for new
-  msgids and stale alias text. Workspace-wide `cargo test --workspace
-  --all-targets --locked` was rerun twice: the server library and all integration
-  binaries passed on the server-only run, while workspace runs hit pre-existing
-  intermittent libsrt setup failures in `e2e`/`publisher_keys` (the same
-  binaries passed in the server-only all-targets run; `publisher_keys` also
-  passed when rerun alone); no production database was touched and no release
-  was published.
+  real-SRT SLS 1.5.2 and 1.0.1 stats with actual libsrt byte-loss/drop/rate/
+  bandwidth values, loss-byte stats, bonded-SRTLA totals/peers, offline/404,
+  stats-only 1.0 alias import, modern-selector precedence, alias-not-stats-key
+  checks, concurrent legacy polling and access-log redaction tests; `cargo
+  clippy -p sls-srtla --all-targets --no-deps --locked -- -D warnings`, `cargo
+  fmt --all -- --check` and `scripts/docs-check.sh` passed. Panel Django suites:
+  101 tests each on `slspanel-docker` main/beta/own and 90 on
+  `irl4-gwlxm-slspanel-docker` passed, including real URL preparation checks
+  and suppression of unsafe legacy URLs; `.po` catalogs checked for new msgids
+  and stale alias text. Private-panel SonarCloud automatic analysis failed
+  whenever executable Django test lines changed, including after removing the
+  `streams/tests.py` exclusion as a probe; the documented exclusion was
+  restored and the final head passed SonarCloud while all 90 Django tests still
+  run locally. Workspace-wide `cargo test --workspace --all-targets --locked`
+  was rerun twice: the server library and all integration binaries passed on
+  the server-only run, while workspace runs hit pre-existing intermittent
+  libsrt setup failures in `e2e`/`publisher_keys` (the same binaries passed in
+  the server-only all-targets run; `publisher_keys` also passed when rerun
+  alone); no production database was touched, no legacy Docker config was
+  activated while `v0.1.5` is unpublished (Dockerfile remains pinned to
+  `v0.1.4`), and no release was published.
 - Legacy publisher aliases (branch `feat/legacy-publisher-aliases`, 2026-12-27):
   Rust 1.95 Linux container - `cargo test --workspace --all-targets -- --skip
   receive_buffer_regression` and `cargo test --workspace --doc` all green,
