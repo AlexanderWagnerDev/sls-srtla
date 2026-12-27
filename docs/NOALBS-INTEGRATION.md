@@ -23,7 +23,8 @@ Use native stats for the new integration. No separate NOALBS-only HTTP route
 or server process is required unless contract testing establishes a need.
 Older NOALBS/SLS clients that require the original path-based URLs can use
 the explicitly opt-in `compatibility.legacy_stats_mode` (`legacy_sls_1_5` serves
-`/stats/{player_id}` and `?legacy=1`; `legacy_sls_1_0` serves
+`/stats/{player_id}` and `?legacy=1`, also with the publisher key or stored
+alias while connected; `legacy_sls_1_0` serves
 `/stats/{publisher_id}` with stored aliases). Those routes are unauthenticated
 compatibility endpoints, default disabled, and are documented in
 [`API.md`](API.md) and [`STATISTICS.md`](STATISTICS.md).

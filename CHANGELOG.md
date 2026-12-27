@@ -36,7 +36,8 @@ workflow publishes exactly that section as the release notes.
   `/api/v1/stats` or `/api/v1/stats/{publisher}` routes. `"legacy_sls_1_5"` serves
   `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals,
   or deprecated `publishers.live` camelCase body with `?legacy=1` plus
-  `Deprecation`/`Warning` headers); `"legacy_sls_1_0"` serves
+  `Deprecation`/`Warning` headers); as in SLS 1.5.2, a connected publisher's key
+  or old id (stored alias) works on that path too; `"legacy_sls_1_0"` serves
   `GET /stats/{publisher_id}` keyed by the requested ID, resolving exact stored
   legacy aliases in O(1) independent of alias authentication. Responses preserve
   online/offline, invalid-ID HTTP codes, numeric types and units; legacy
@@ -76,10 +77,14 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: access logs, log lines and metrics redact `/stats/{credential}`
   paths to `/stats` in addition to stripping query strings, so legacy aliases,
-  player keys, publisher keys and stats keys never reach logs. Legacy stats
-  bodies never disclose a canonical publisher key or another stream's
-  credential; legacy modes require explicit opt-in and no unauthenticated
+  player keys, publisher keys and stats keys in those paths never reach logs.
+  Legacy stats
+  bodies never disclose a canonical publisher key the caller did not send or
+  another stream's credential (the 1.0.1 body repeats the requested ID); legacy modes require explicit opt-in and no unauthenticated
   stats route exists by default.
+- `auth`: a write that finishes late can no longer replace a newer auth snapshot,
+  which could bring a just revoked key or alias back, and a snapshot rebuild that
+  fails after a committed write is retried every second.
 
 ### Fixed
 

@@ -68,7 +68,8 @@ Both compatibility features default to off:
   `AuthSnapshot`, bounded per stream, validated separately from regular keys
   (ASCII letters, digits, `-._` per segment plus `/`), and never returned in
   plaintext or logged. Unknown aliases count as failed publisher
-  authentications. Deleting an alias swaps the snapshot before answering, and a
+  authentications. Deleting an alias swaps the snapshot before answering 204 (if
+  that swap fails, the request fails and the server retries every second), and a
   missing or replaced `streams.hashkey` fails closed.
 - `compatibility.legacy_stats_mode = "disabled"` by default. Only the explicit
   `"legacy_sls_1_5"` and `"legacy_sls_1_0"` values enable the legacy routes; there is
@@ -79,7 +80,7 @@ Both compatibility features default to off:
   the existing per-IP `api.rate_limit_stats` bucket, and the rule that any
   explicit modern selector (`key`, `slsstats`, `openirlstats`) never falls back
   to legacy authentication. Legacy bodies never disclose a canonical publisher
-  key; the 1.0.1 body key echoes only the caller-supplied requested ID. Legacy
+  key the caller did not send; the 1.0.1 body key echoes the requested ID. Legacy
   `/stats/...` paths are redacted to `/stats` in access logs and metric labels,
   and query strings are stripped. The `reset` parameter is ignored so public
   legacy requests cannot alter modern cumulative counters. Legacy write/admin

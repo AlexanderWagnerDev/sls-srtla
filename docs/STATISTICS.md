@@ -244,7 +244,8 @@ reset modern cumulative counters.
 ### SLS 1.5.2 (`legacy_stats_mode = "legacy_sls_1_5"`)
 
 `GET /stats/{player_id}` resolves an exact player key (even while the publisher
-is offline) or, while connected, a direct publisher key. The default body
+is offline) or, while connected, a publisher key or a stored alias (the old
+publisher id). The default body
 matches SLS 1.5.2 `create_json_stats_for_publisher`:
 
 | Field | From `stats.v1` | When unknown |
@@ -289,7 +290,7 @@ an unknown player, an offline direct publisher, or an unsafe path answers HTTP
 `GET /stats/{publisher_id}` resolves an exact stored legacy publisher alias for
 an active stream (in the in-memory digest index, independent of alias
 authentication) or a canonical publisher key. The single `publishers` entry is
-keyed by the requested ID, not the canonical key, and has exactly ten camelCase
+keyed by the requested ID (the canonical key only if that was requested), and has exactly ten camelCase
 fields matching SLS 1.0.1 `create_json_stats_for_publisher`:
 
 | Field | From `stats.v1` | When unknown |

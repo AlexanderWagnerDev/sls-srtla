@@ -232,7 +232,7 @@ These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
 `ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings,
 `compatibility.legacy_publisher_aliases`, `compatibility.legacy_stats_mode` and
-`server.worker_threads`. Alias creation and revocation remain immediate. The log
+`server.worker_threads`. Alias creation and revocation need no restart. The log
 names them:
 
 ```
@@ -309,8 +309,10 @@ for publisher authentication. When enabled, the regular publisher key is checked
 first; only after a miss is the exact, case-sensitive alias digest looked up in
 the in-memory `AuthSnapshot`. Changing either switch requires a restart (a
 `SIGHUP` reload reports it as restart-required). Alias creation and revocation
-through the API or SQLite take effect without a restart, including changes made
-by another process.
+need no restart: through the API they apply once the request succeeds, written
+to SQLite by another process within about a second. If the API answers with an
+error after the database change was stored, the old state can still apply; the
+server retries every second.
 
 Aliases are validated separately from regular stream keys. They must contain
 at least one `/`, be at most 256 bytes, and use one or more non-empty, non-dot
@@ -324,17 +326,19 @@ while leaving the modern `/stats?key=...`, `/stats/{publisher}?key=...`,
 `/api/v1/stats` and `/api/v1/stats/{publisher}` routes unchanged:
 
 - `"legacy_sls_1_5"` serves SLS 1.5.2 at `GET /stats/{player_id}` (and,
-  while a direct publisher is active, `GET /stats/{publisher_key}`): the
+  while that publisher is connected, `GET /stats/{publisher_id}` with its
+  current key or its old id, stored as an alias): the
   default SLS 1.5.2 body with SRTLA peers and totals, or the deprecated
   `publishers.live` camelCase body with `?legacy=1` plus `Deprecation` and
   `Warning` headers.
 - `"legacy_sls_1_0"` serves SLS 1.0.1 at `GET /stats/{publisher_id}`,
   resolving an exact stored legacy publisher alias (or a canonical publisher
-  key) and keying the ten-field response by the requested ID. Alias stats
-  lookup is independent of `legacy_publisher_aliases`, which still controls
-  alias authentication; the SLS import stores aliases when either setting
-  requests them.
+  key) and keying the ten-field response by the requested ID.
 - `"disabled"` (the default) returns the modern 404 error on legacy paths.
+
+Alias stats lookup is independent of `legacy_publisher_aliases`, which still
+controls alias authentication; the SLS import stores aliases when
+`legacy_publisher_aliases` or either legacy stats mode is enabled.
 
 Both legacy modes are opt-in and unauthenticated: anyone who knows or can guess
 player, publisher or alias IDs can read the corresponding stream statistics.

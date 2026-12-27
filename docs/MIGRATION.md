@@ -33,7 +33,7 @@ On first start, when `database.path` names an existing SLS database and
 |---|---|
 | 1 | `streams.db.bak-<unix seconds>` is written next to the database using SQLite's online backup API. |
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
-| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. With `compatibility.legacy_publisher_aliases = true` or `compatibility.legacy_stats_mode = "legacy_sls_1_0"`, each such reissued legacy id is also stored as an HMAC-SHA-256-hashed publisher alias for that canonical stream (the plaintext alias is not stored; only a masked hint). An unsupported legacy id or a credential conflict aborts the import transaction and rolls everything back with a redacted error. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
+| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. With `compatibility.legacy_publisher_aliases = true` or an enabled `compatibility.legacy_stats_mode`, each such reissued legacy id is also stored as an HMAC-SHA-256-hashed publisher alias for that canonical stream (the plaintext alias is not stored; only a masked hint). An unsupported legacy id or a credential conflict aborts the import transaction and rolls everything back with a redacted error. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
 | 4 | `api_keys` rows keep their SLS SHA-256 hash, marked as legacy, so **existing API keys keep working**. The first successful use of each key replaces that hash with this server's HMAC-SHA-256; a key never used stays on SHA-256 until it is. |
 | 5 | Each imported stream gets a new per-stream `stats_key` (`sts_…`), and each imported player gets its own `stats_key` too. Only hashes and hints are stored; the plaintext is discarded. |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
@@ -48,8 +48,8 @@ server reads and writes its own schema.
 - **Player keys.** The stream ids are the same strings, including imported path-based keys with `/` (percent-encoded as `%2F` in API paths and `%2F`-encoded in SRT player URLs).
 - **Existing path-based publisher stream ids** only when
   `compatibility.legacy_publisher_aliases = true` is enabled before the import:
-  they become aliases of the reissued canonical publisher key. With
-  `compatibility.legacy_stats_mode = "legacy_sls_1_0"` those aliases are stored for
+  they become aliases of the reissued canonical publisher key. With an enabled
+  `compatibility.legacy_stats_mode` those aliases are stored for
   the legacy stats lookup even when alias authentication stays off. This is not
   a general legacy API compatibility mode.
 - **Existing API keys and their permissions.**
@@ -128,7 +128,8 @@ legacy route.
   1.5.2 body (including SRTLA peers and summed peer totals) or, with
   `?legacy=1`, the deprecated `publishers.live` camelCase body plus
   `Deprecation`/`Warning` headers. A player key resolves even while offline; a
-  direct publisher key works only while active. Invalid or unsafe IDs answer 404
+  publisher key or an old publisher id stored as an alias works only while that
+  publisher is connected, as in SLS 1.5.2. Invalid or unsafe IDs answer 404
   `{"status":"error","message":"Invalid player key"}`. This is the compatibility
   mode for old NOALBS/SLS 1.5.2 SLS clients.
 - **`"legacy_sls_1_0"`** serves `GET /stats/{publisher_id}` with the SLS 1.0.1
@@ -176,14 +177,14 @@ rekeying every client:
    ```toml
    [compatibility]
    legacy_publisher_aliases = true
-   # Optional: also creates aliases for the SLS 1.0.1 stats route.
-   # legacy_stats_mode = "legacy_sls_1_0"
+   # Optional: either legacy stats mode also creates aliases for its route.
+   # legacy_stats_mode = "legacy_sls_1_5"
    ```
 
    Enabling or disabling either switch requires a restart. The default is
    `false` / `"disabled"`; in that mode the import behavior is unchanged and
-   aliases never authenticate or resolve in stats. `legacy_stats_mode =
-   "legacy_sls_1_0"` stores aliases for stats lookup without turning on alias
+   aliases never authenticate or resolve in stats. An enabled
+   `legacy_stats_mode` stores aliases for stats lookup without turning on alias
    authentication; `legacy_publisher_aliases = true` still enables publisher
    authentication separately.
 3. Start the server. During SLS import, each replaced legacy publisher id is
@@ -228,8 +229,9 @@ Supported aliases are exact, case-sensitive, `/`-separated path segments up to
 ambiguous forms are rejected, never normalized (see `docs/CONFIGURATION.md` and
 `docs/API.md`). Player keys are unchanged; imported player keys containing `/`
 remain valid and must be percent-encoded in API paths. There are no player
-aliases. When `legacy_stats_mode = "legacy_sls_1_0"`, stored aliases also resolve
-`GET /stats/{alias}` for stats without enabling alias authentication; that
+aliases. With an enabled `legacy_stats_mode`, stored aliases also resolve
+`GET /stats/{alias}` for stats without enabling alias authentication (in
+`legacy_sls_1_5` only while the publisher is connected); that
 route is unauthenticated compatibility mode and must be exposed intentionally.
 
 Security and performance notes: only HMAC-SHA-256 digests and masked hints are

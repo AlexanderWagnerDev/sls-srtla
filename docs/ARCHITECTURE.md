@@ -130,7 +130,7 @@ shutdown, so a reused port cannot authorise anything.
   key and an unknown stream both answer 404, so a probe learns nothing.
   Opt-in `compatibility.legacy_stats_mode` routes reuse the same
   `AuthSnapshot` indexes: player keys and canonical publisher keys are resolved
-  as O(1) digest lookups, and `legacy_sls_1_0` resolves stored legacy aliases from
+  as O(1) digest lookups, and both modes resolve stored legacy aliases from
   the same digest-indexed alias map (independent of alias authentication). They
   add no SQLite query per request and no database lookup on the media path;
   their path safety and modern-selector precedence are checked before lookup.

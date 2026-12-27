@@ -571,8 +571,9 @@ fn legacy_sls_stats_serve_real_srt_and_srtla_publishers_under_concurrent_load() 
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let _stop = Stop(&stop);
         thread::scope(|scope| {
+            // Inside the scope: it waits for the pollers before a panic leaves it.
+            let _stop = Stop(&stop);
             let pollers: Vec<_> = (0..READERS)
                 .map(|_| {
                     scope.spawn(|| {

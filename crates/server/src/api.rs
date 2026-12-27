@@ -673,20 +673,24 @@ fn legacy_sls_15(
     let shared = &state.shared;
     let snapshot = shared.auth.snapshot();
     // SLS 1.5.2 maps player keys to publishers, then falls back to a
-    // directly named active publisher. `player_stream` decides whether a valid
-    // mapping exists even while the publisher is offline.
+    // directly named active publisher, by its current key or by the old id
+    // stored as an alias. `player_stream` decides whether a valid mapping
+    // exists even while the publisher is offline.
     let player_stream = snapshot.stream_by_player_key_indexed(player_id);
     let stream = match player_stream {
         Some(stream) => stream,
-        None => match snapshot.stream_by_publisher_indexed(player_id) {
+        None => match snapshot
+            .stream_by_publisher_indexed(player_id)
+            .or_else(|| snapshot.stream_by_legacy_publisher_alias_for_stats(player_id))
+        {
             Some(stream) => stream,
             None => return legacy_15_invalid_player_response(query.wants_legacy_shape()),
         },
     };
     let (stats, legacy) = stream_snapshot(shared, stream);
     if !stats.publisher_connected && player_stream.is_none() {
-        // A direct publisher key only works while the reference server has the
-        // publisher in its active map; an offline direct key is an invalid id.
+        // A direct publisher id only works while the reference server has the
+        // publisher in its active map; an offline one is an invalid id.
         return legacy_15_invalid_player_response(query.wants_legacy_shape());
     }
     if query.wants_legacy_shape() {
@@ -4980,14 +4984,56 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body, r#"{"status":"error","message":"Invalid player key"}"#);
-        // The direct publisher fallback is only valid while it is active.
+        // The direct publisher fallback is only valid while it is active, by its
+        // current key and by its old id alike.
+        for id in [LEGACY_PUBLISHER, LEGACY_ALIAS] {
+            let (status, body) = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats/{id}"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+            assert_eq!(
+                body, r#"{"status":"error","message":"Invalid player key"}"#,
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sls_1_5_serves_the_old_publisher_id_while_live_without_alias_auth() {
+        let (app, shared, _admin, _dir) =
+            legacy_stats_app(LegacyStatsMode::LegacySls15, false, true, true, false);
+        assert!(matches!(
+            shared.auth.publisher(
+                LEGACY_ALIAS,
+                "198.51.100.1".parse().unwrap(),
+                Instant::now()
+            ),
+            crate::auth::PublisherAuth::UnknownKey
+        ));
+        for query in ["", "?legacy=1"] {
+            let by_player = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats/{LEGACY_PLAYER}{query}"))),
+            )
+            .await;
+            let by_alias = call(
+                &app,
+                with_conn(Request::builder().uri(format!("/stats/{LEGACY_ALIAS}{query}"))),
+            )
+            .await;
+            assert_eq!(by_alias.0, StatusCode::OK, "{}", by_alias.1);
+            assert_eq!(by_alias, by_player, "{query}");
+            assert!(!by_alias.1.contains(LEGACY_PUBLISHER), "{}", by_alias.1);
+        }
+        // Exact and case-sensitive, like the original map lookup.
         let (status, body) = call(
             &app,
-            with_conn(Request::builder().uri(format!("/stats/{LEGACY_PUBLISHER}"))),
+            with_conn(Request::builder().uri("/stats/SRT-HANDY/LIVE_123456")),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_eq!(body, r#"{"status":"error","message":"Invalid player key"}"#);
     }
 
     #[tokio::test]
@@ -5169,17 +5215,25 @@ mod tests {
                 assert_eq!(body, r#"{"status":"error"}"#, "{mode:?} {uri}");
             }
             // The historical SLS route is the only place an alias may resolve,
-            // and only in the legacy_sls_1_0 mode.
+            // and only in a legacy mode.
             let (status, body) = call(
                 &app,
                 with_conn(Request::builder().uri(format!("/stats/{LEGACY_ALIAS}"))),
             )
             .await;
-            if mode == LegacyStatsMode::LegacySls10 {
-                assert_eq!(status, StatusCode::OK, "{body}");
-                assert!(body.contains("\"publishers\""), "{body}");
-            } else {
-                assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?} {body}");
+            match mode {
+                LegacyStatsMode::LegacySls10 => {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert!(body.contains("\"publishers\""), "{body}");
+                }
+                LegacyStatsMode::LegacySls15 => {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert!(body.contains("\"publisher\""), "{body}");
+                    assert!(!body.contains(LEGACY_PUBLISHER), "{body}");
+                }
+                LegacyStatsMode::Disabled => {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+                }
             }
         }
     }

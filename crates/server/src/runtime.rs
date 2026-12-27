@@ -722,7 +722,8 @@ fn spawn_accept_egress(
         .map_err(|e| StartError::Io(e.to_string()))
 }
 
-/// Reload the auth snapshot when another connection wrote the database.
+/// Reload the auth snapshot when another connection wrote the database, or when
+/// an earlier reload failed after a committed write.
 ///
 /// `PRAGMA data_version` changes only for writes made by another connection (a
 /// panel sharing the SQLite file), never for this process's own, so this cannot
@@ -730,16 +731,21 @@ fn spawn_accept_egress(
 fn sync_external_changes(store: &Store, auth: &Auth) {
     match store.data_version() {
         Ok(version) => {
-            if version != auth.snapshot().data_version || store.webhooks_stale() {
+            if version != auth.snapshot().data_version
+                || store.webhooks_stale()
+                || store.auth_stale()
+            {
                 let reloaded = store.reload();
                 // Also after an error: the keys may have been read.
                 auth.reload(store.snapshot());
                 match reloaded {
                     Ok(()) => {
-                        tracing::info!("database changed by another process; auth reloaded");
+                        tracing::info!(
+                            "database changed or an earlier reload failed; auth reloaded"
+                        );
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "cannot reload after an external database change");
+                        tracing::warn!(error = %e, "cannot reload the auth snapshot; retrying");
                     }
                 }
             }

@@ -1070,20 +1070,18 @@ fn a_failed_sls_import_is_rolled_back_and_can_be_retried() {
 }
 
 #[test]
-fn legacy_sls_1_0_mode_imports_aliases_for_stats_without_enabling_alias_auth() {
+fn legacy_stats_modes_import_aliases_for_stats_without_enabling_alias_auth() {
+    for mode in [LegacyStatsMode::LegacySls15, LegacyStatsMode::LegacySls10] {
+        imports_aliases_for_stats_only(mode);
+    }
+}
+
+fn imports_aliases_for_stats_only(mode: LegacyStatsMode) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.db");
     sls_fixture(&path);
-    let (store, report) = Store::open_with_legacy_compatibility(
-        &path,
-        false,
-        true,
-        true,
-        None,
-        false,
-        LegacyStatsMode::LegacySls10,
-    )
-    .unwrap();
+    let (store, report) =
+        Store::open_with_legacy_compatibility(&path, false, true, true, None, false, mode).unwrap();
     assert!(report.imported_sls);
     assert_eq!(report.legacy_aliases_imported, 2);
     assert!(report.backup.as_ref().is_some_and(|p| p.exists()));
@@ -1092,7 +1090,7 @@ fn legacy_sls_1_0_mode_imports_aliases_for_stats_without_enabling_alias_auth() {
         snapshot
             .stream_by_legacy_publisher_alias_for_stats("publish/live/feed1")
             .is_some(),
-        "the 1.0.1 legacy stats route resolves the imported alias"
+        "the legacy stats route resolves the imported alias"
     );
     let auth = auth_for(Arc::clone(&snapshot));
     assert!(matches!(
@@ -1105,16 +1103,8 @@ fn legacy_sls_1_0_mode_imports_aliases_for_stats_without_enabling_alias_auth() {
     ));
     assert!(!stats_resolves(&auth, "publish/live/feed1", true));
     drop(store);
-    let (reopened, report2) = Store::open_with_legacy_compatibility(
-        &path,
-        false,
-        true,
-        true,
-        None,
-        false,
-        LegacyStatsMode::LegacySls10,
-    )
-    .unwrap();
+    let (reopened, report2) =
+        Store::open_with_legacy_compatibility(&path, false, true, true, None, false, mode).unwrap();
     assert!(!report2.imported_sls);
     assert_eq!(report2.legacy_aliases_imported, 0);
     assert_eq!(reopened.list_all_publisher_aliases().unwrap().len(), 2);

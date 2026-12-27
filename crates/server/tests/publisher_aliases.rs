@@ -354,3 +354,63 @@ fn srtla_internal_gate_accepts_an_alias_for_the_canonical_stream() {
     assert!(accepted.via_srtla);
     assert_eq!(accepted.peer_ip, "203.0.113.7".parse::<IpAddr>().unwrap());
 }
+
+#[test]
+fn a_late_older_snapshot_does_not_bring_a_revoked_alias_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("a.db"), true);
+    let (id, _) = store
+        .create_stream("live_race", None, None, None, None, 1, None, None)
+        .unwrap();
+    let alias = store.create_publisher_alias(id, "group/old").unwrap();
+    let auth = auth(&store);
+    // Another request took this snapshot and publishes it only after the delete.
+    let late = store.snapshot();
+    store.delete_publisher_alias(id, alias.id).unwrap();
+    auth.reload(store.snapshot());
+    auth.reload(late);
+    assert_eq!(
+        auth.publisher("group/old", ip(), Instant::now()),
+        PublisherAuth::UnknownKey
+    );
+}
+
+#[test]
+fn a_failed_rebuild_after_a_revocation_is_marked_for_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let store = open(&path, true);
+    let (id, _) = store
+        .create_stream("live_stale", None, None, None, None, 1, None, None)
+        .unwrap();
+    let (broken, _) = store
+        .create_stream("live_broken", None, None, None, None, 1, None, None)
+        .unwrap();
+    let alias = store.create_publisher_alias(id, "group/old").unwrap();
+    let auth = auth(&store);
+    assert!(!store.auth_stale());
+
+    // An unreadable row fails the rebuild after the delete is committed.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let set_name = |value: &str| {
+        other
+            .execute(
+                &format!("UPDATE streams SET name = {value} WHERE id = ?1"),
+                [broken],
+            )
+            .unwrap();
+    };
+    set_name("x'ff'");
+    assert!(store.delete_publisher_alias(id, alias.id).is_err());
+    assert!(store.list_publisher_aliases(id).unwrap().is_empty());
+    assert!(store.auth_stale());
+
+    set_name("NULL");
+    store.reload().unwrap();
+    assert!(!store.auth_stale());
+    auth.reload(store.snapshot());
+    assert_eq!(
+        auth.publisher("group/old", ip(), Instant::now()),
+        PublisherAuth::UnknownKey
+    );
+}

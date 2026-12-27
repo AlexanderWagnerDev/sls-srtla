@@ -217,8 +217,18 @@ impl Auth {
     }
 
     /// Replace the snapshot. Called after every write and on external changes.
+    ///
+    /// Callers take the snapshot from the store and publish it here in two
+    /// steps, so two of them can arrive in the wrong order. An older snapshot is
+    /// ignored: it could bring back a key or alias revoked in the meantime.
     pub fn reload(&self, snapshot: Arc<AuthSnapshot>) {
-        self.snapshot.store(snapshot);
+        self.snapshot.rcu(|current| {
+            if current.generation > snapshot.generation {
+                Arc::clone(current)
+            } else {
+                Arc::clone(&snapshot)
+            }
+        });
     }
 
     /// Current snapshot.

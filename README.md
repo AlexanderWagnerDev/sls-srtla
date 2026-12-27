@@ -106,7 +106,7 @@ legacy_stats_mode = "disabled"
 | Setting | Default | What it enables |
 |---|---|---|
 | `legacy_publisher_aliases` | `false` | Accept stored path-based legacy publisher IDs such as `srt-handy/live_123456` as additional credentials for an existing canonical stream. Regular publisher keys, players, stats, takeover, passphrases, limits and NOALBS behavior stay canonical. Manage aliases through `/api/v1/streams/{id}/publisher-aliases` or `publisher_aliases` on stream creation; SLS import preserves replaced legacy IDs when enabled before import. |
-| `legacy_stats_mode` | `"disabled"` | Serve the legacy SLS stats paths in addition to the unchanged modern routes: `"legacy_sls_1_5"` serves `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals, or deprecated `publishers.live` camelCase body with `?legacy=1` and `Deprecation`/`Warning` headers); `"legacy_sls_1_0"` serves `GET /stats/{publisher_id}` with the ten-field SLS 1.0.1 body keyed by the requested ID, resolving exact stored legacy aliases. |
+| `legacy_stats_mode` | `"disabled"` | Serve the legacy SLS stats paths in addition to the unchanged modern routes: `"legacy_sls_1_5"` serves `GET /stats/{player_id}` (default SLS 1.5.2 body with SRTLA peers/totals, or deprecated `publishers.live` camelCase body with `?legacy=1` and `Deprecation`/`Warning` headers); a connected publisher's key or old id (stored alias) works there too; `"legacy_sls_1_0"` serves `GET /stats/{publisher_id}` with the ten-field SLS 1.0.1 body keyed by the requested ID, resolving exact stored legacy aliases. |
 
 Modern authenticated `/stats?key=…`, `&slsstats`, `&openirlstats`,
 `/stats/{publisher}?key=…`, `/api/v1/stats` and `/api/v1/stats/{publisher}` are

@@ -512,8 +512,10 @@ cumulative counters (a limitation of safe compatibility).
 
 `GET /stats/{player_id}` requires no key. `{player_id}` resolves to a stream by
 an exact player key, including path-based player keys imported from SLS, even
-when that publisher is offline. If it is not a player key, an active publisher
-key is accepted as a direct fallback while the publisher is connected.
+when that publisher is offline. If it is not a player key, a publisher key or an
+exact stored legacy publisher alias (the old publisher id) is accepted as a
+direct fallback while that publisher is connected, as in SLS 1.5.2. The alias
+lookup is independent of alias authentication.
 
 Default body (HTTP 200, SLS 1.5.2 field names and types):
 
@@ -531,7 +533,7 @@ measurement. For an SRTLA publisher `bitrate` is the sum of peer bitrates,
 plain SRT publisher omits `peers`.
 A known player key whose publisher is not streaming answers HTTP 200
 `{"status":"ok","message":"Publisher is currently not streaming"}`. An unknown
-player key, an offline direct publisher key, an unsafe path or a mismatch
+player key, an offline direct publisher key or alias, an unsafe path or a mismatch
 returns HTTP 404 `{"status":"error","message":"Invalid player key"}`.
 
 `GET /stats/{player_id}?legacy=1` (only the exact value `1`) returns the
@@ -689,7 +691,8 @@ Every log line, error message and metric label passes the request path through
 `redacted_url()`, which strips the query string. In addition, every path under
 `/stats/` is reduced to `/stats`, so `/stats/{player_id}`, `/stats/{publisher_key}`,
 `/stats/srt-handy/live_123456` and `?legacy=1` all log as `GET /stats`. A stats
-key, player key, publisher key or legacy alias can never reach an access log row,
-log line or metric label. Access log rows and Prometheus labels still use only
-`/stats` or numeric stream ids; legacy routes add no per-request database
+key, player key, publisher key or legacy alias in a `/stats` URL can never reach
+an access log row, log line or metric label. Other paths are kept: access log
+rows for `/api/v1/stats/{publisher}` and the player routes contain the key from
+the path, so treat them as sensitive. Legacy routes add no per-request database
 queries.

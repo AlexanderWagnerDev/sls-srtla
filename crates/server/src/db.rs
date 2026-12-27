@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Schema version this binary understands.
@@ -174,7 +174,7 @@ pub struct AuthSnapshot {
     stats_index: StatsIndex,
     /// Whether legacy publisher aliases are consulted after regular keys miss.
     legacy_publisher_aliases_enabled: bool,
-    /// Whether `/stats/{id}` in SLS 1.0.1 mode may resolve stored aliases
+    /// Whether the legacy `/stats/{id}` routes may resolve stored aliases
     /// without enabling alias authentication.
     legacy_stats_publisher_aliases_enabled: bool,
     /// Exact, case-sensitive alias digests resolving to canonical streams.
@@ -183,6 +183,9 @@ pub struct AuthSnapshot {
     legacy_publisher_alias_rows: Vec<(i64, i64, String)>,
     /// `PRAGMA data_version` at the time of the snapshot.
     pub data_version: i64,
+    /// Position in the order the store built its snapshots, so that a late
+    /// publication cannot put an older one back (see `Auth::reload`).
+    pub(crate) generation: u64,
 }
 
 #[derive(Debug)]
@@ -250,6 +253,7 @@ impl Default for AuthSnapshot {
             legacy_publisher_aliases: HashMap::new(),
             legacy_publisher_alias_rows: Vec::new(),
             data_version: 0,
+            generation: 0,
         }
     }
 }
@@ -318,8 +322,8 @@ impl AuthSnapshot {
             .map(|target| (target.id, target.stream.as_ref()))
     }
 
-    /// Resolve a legacy publisher alias for the opt-in SLS 1.0.1 stats
-    /// route. This is gated by `legacy_stats_mode`, independent of whether
+    /// Resolve a legacy publisher alias for the opt-in legacy stats routes.
+    /// This is gated by `legacy_stats_mode`, independent of whether
     /// aliases are accepted as publisher credentials.
     #[must_use]
     pub fn stream_by_legacy_publisher_alias_for_stats(&self, key: &str) -> Option<&StreamDef> {
@@ -456,8 +460,8 @@ impl AuthSnapshot {
         self
     }
 
-    /// Enable alias resolution only for the SLS 1.0.1 stats mode. It does
-    /// not enable alias authentication.
+    /// Enable alias resolution only for the legacy stats modes. It does not
+    /// enable alias authentication.
     #[must_use]
     pub fn with_legacy_stats_publisher_aliases(mut self, rows: Vec<(i64, i64, String)>) -> Self {
         self.legacy_stats_publisher_aliases_enabled = true;
@@ -688,6 +692,11 @@ pub struct Store {
     webhooks: arc_swap::ArcSwap<Vec<Arc<WebhookRow>>>,
     /// The last read of the webhook rows failed, so `webhooks` may be outdated.
     webhooks_stale: AtomicBool,
+    /// The last rebuild of `snapshot` failed, so a committed change (a revoked
+    /// alias, say) may be missing from it.
+    auth_stale: AtomicBool,
+    /// Counts the snapshots built, see [`AuthSnapshot::generation`].
+    auth_generation: AtomicU64,
 }
 
 /// An active webhook as stored, its secret still encrypted.
@@ -880,11 +889,10 @@ impl Store {
             // (a corrupt row, a full disk) must leave the SLS database as it was,
             // so the next start retries instead of tripping over a half import.
             let tx = conn.unchecked_transaction()?;
-            // SLS 1.0.1 stats resolves the old publisher paths. Store those
-            // aliases for that mode too, while only the alias switch enables
+            // Both legacy stats modes resolve the old publisher paths. Store
+            // those aliases for them too, while only the alias switch enables
             // alias authentication.
-            let import_legacy_aliases =
-                legacy_publisher_aliases || legacy_stats_mode == LegacyStatsMode::LegacySls10;
+            let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
             let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, import_legacy_aliases)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
@@ -969,6 +977,8 @@ impl Store {
             legacy_stats_mode,
             webhooks: arc_swap::ArcSwap::default(),
             webhooks_stale: AtomicBool::new(false),
+            auth_stale: AtomicBool::new(false),
+            auth_generation: AtomicU64::new(0),
         });
         // The snapshot must be built *after* the admin key insert above, otherwise
         // the first start would hand out a key that the running process cannot
@@ -996,9 +1006,23 @@ impl Store {
         self.webhooks_stale.load(Ordering::Relaxed)
     }
 
-    /// Rebuild the snapshot of streams and keys; the previous one stays on error.
+    /// Whether the snapshot of streams and keys still has to be built again.
+    #[must_use]
+    pub fn auth_stale(&self) -> bool {
+        self.auth_stale.load(Ordering::Relaxed)
+    }
+
+    /// Rebuild the snapshot of streams and keys; the previous one stays on error
+    /// and is marked stale, so the maintenance tick tries again.
     fn reload_auth(&self) -> Result<(), DbError> {
+        // Held to the end: snapshots are built, numbered and marked in one order.
         let conn = self.conn.lock();
+        let built = self.build_auth(&conn);
+        self.auth_stale.store(built.is_err(), Ordering::Relaxed);
+        built
+    }
+
+    fn build_auth(&self, conn: &Connection) -> Result<(), DbError> {
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
 
         let mut streams: Vec<StreamDef> = Vec::new();
@@ -1086,8 +1110,7 @@ impl Store {
         let legacy_publisher_aliases_enabled = self
             .legacy_publisher_aliases_enabled
             .load(Ordering::Relaxed);
-        let legacy_stats_publisher_aliases_enabled =
-            self.legacy_stats_mode == LegacyStatsMode::LegacySls10;
+        let legacy_stats_publisher_aliases_enabled = self.legacy_stats_mode.is_enabled();
         let legacy_publisher_alias_rows: Vec<(i64, i64, String)> =
             if legacy_publisher_aliases_enabled || legacy_stats_publisher_aliases_enabled {
                 let mut stmt = conn.prepare(
@@ -1113,6 +1136,7 @@ impl Store {
             legacy_publisher_aliases: HashMap::new(),
             legacy_publisher_alias_rows,
             data_version,
+            generation: self.auth_generation.fetch_add(1, Ordering::Relaxed) + 1,
         };
         snapshot.rebuild_legacy_publisher_aliases();
         self.snapshot.store(Arc::new(snapshot));
