@@ -187,8 +187,11 @@ pub fn validate_legacy_publisher_alias(alias: &str) -> Result<(), String> {
         if segment.is_empty() {
             return Err("a legacy publisher alias must not contain an empty path segment".into());
         }
-        if matches!(segment, "." | "..") {
-            return Err("a legacy publisher alias must not contain dot path segments".into());
+        if segment.starts_with('.') || segment.ends_with('.') || segment.contains("..") {
+            return Err(
+                "a legacy publisher alias must not contain dot path segments or consecutive dots"
+                    .into(),
+            );
         }
         if !segment
             .bytes()
@@ -830,6 +833,9 @@ mod tests {
             "./feed",
             "live/.",
             "live/..",
+            "live/foo.",
+            "live/.hidden",
+            "live/a..b",
             "../feed",
             "back\\slash",
             "white space/feed",
