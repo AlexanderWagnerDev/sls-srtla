@@ -76,11 +76,13 @@ Both compatibility features default to off:
   no implicit global unauthenticated stats mode. When enabled, those routes
   intentionally expose one stream's statistics to anyone who knows or guesses
   a player key, publisher key or stored alias, subject to strict path
-  validation (raw == decoded path, no traversal/percent/backslash/whitespace),
+  validation (decoded once, no traversal/double encoding/backslash/whitespace),
   the existing per-IP `api.rate_limit_stats` bucket, and the rule that any
   explicit modern selector (`key`, `slsstats`, `openirlstats`) never falls back
   to legacy authentication. Legacy bodies never disclose a canonical publisher
-  key the caller did not send; the 1.0.1 body key echoes the requested ID. Legacy
+  key the caller did not send; the 1.0.1 body key echoes the requested ID. These routes also
+  send `Access-Control-Allow-Origin: *`, so any web page a visitor opens can read
+  them through that visitor's network; modern routes send no CORS headers. Legacy
   `/stats/...` paths are redacted to `/stats` in access logs and metric labels,
   and query strings are stripped. The `reset` parameter is ignored so public
   legacy requests cannot alter modern cumulative counters. Legacy write/admin

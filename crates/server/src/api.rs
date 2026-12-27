@@ -20,7 +20,7 @@ use crate::db::{Permissions, PlayerKey, StreamDef};
 use crate::registry::StreamState;
 use crate::runtime::Shared;
 use crate::stats::{self, SCHEMA};
-use axum::extract::{ConnectInfo, OriginalUri, Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -227,6 +227,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
             state.clone(),
             rate_limit,
         ))
+        // Outside the rate limit, so that a browser can read a 429 as well.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            legacy_stats_cors,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             record_access,
@@ -235,6 +240,43 @@ pub fn router(shared: Arc<Shared>) -> Router {
             state.shared.config.api.max_body_bytes,
         ))
         .with_state(state)
+}
+
+/// Let any web page read the opt-in legacy stats routes, as SLS did by default.
+///
+/// Browser overlays fetch those URLs from another origin. Only the legacy
+/// routes get the headers: a request with a modern selector, every other route
+/// and a server with `legacy_stats_mode = "disabled"` stay without them.
+async fn legacy_stats_cors(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mode = state.shared.config.compatibility.legacy_stats_mode;
+    let legacy = mode.is_enabled()
+        && request.uri().path().starts_with("/stats/")
+        && Query::<StatsQuery>::try_from_uri(request.uri())
+            .is_ok_and(|query| !query.has_modern_selector());
+    if !legacy {
+        return next.run(request).await;
+    }
+    let mut response = if request.method() == axum::http::Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, OPTIONS"),
+        (
+            "access-control-allow-headers",
+            "Content-Type, Authorization",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
 }
 
 /// Enforce `api.rate_limit` and `api.rate_limit_stats`.
@@ -641,33 +683,23 @@ fn legacy_15_response(body: impl Serialize, legacy: bool) -> Response {
     response
 }
 
-/// Reject raw path traversal, decoding tricks and unsafe segments before a
-/// legacy route resolves a credential-like path. The decoded form must equal
-/// the raw path, so `%2F`, `%2E`, `..` and empty segments never reach a lookup.
-fn legacy_path_is_safe(uri_path: &str, decoded: &str) -> bool {
-    let Some(raw) = uri_path.strip_prefix("/stats/") else {
-        return false;
-    };
-    if raw.is_empty()
-        || raw.len() > 256
-        || raw != decoded
-        || raw.contains('%')
-        || raw.contains('\\')
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    !raw.split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+/// Reject unsafe ids before a legacy route resolves a credential-like path.
+///
+/// `id` is the path after `/stats/`, percent-decoded exactly once by the router
+/// as in the original servers, so `%2F` and `/` name the same id. A `%` left
+/// over means double encoding. Traversal, empty segments, backslashes, control
+/// characters and whitespace never reach a lookup, however they were written.
+fn legacy_id_is_safe(id: &str) -> bool {
+    id.len() <= 256
+        && !id.contains(['%', '\\'])
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !id
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
 }
 
-fn legacy_sls_15(
-    state: &ApiState,
-    uri_path: &str,
-    player_id: &str,
-    query: &StatsQuery,
-) -> Response {
-    if !legacy_path_is_safe(uri_path, player_id) {
+fn legacy_sls_15(state: &ApiState, player_id: &str, query: &StatsQuery) -> Response {
+    if !legacy_id_is_safe(player_id) {
         return legacy_15_invalid_player_response(query.wants_legacy_shape());
     }
     let shared = &state.shared;
@@ -700,8 +732,8 @@ fn legacy_sls_15(
     }
 }
 
-fn legacy_sls_10(state: &ApiState, uri_path: &str, publisher_id: &str) -> Response {
-    if !legacy_path_is_safe(uri_path, publisher_id) {
+fn legacy_sls_10(state: &ApiState, publisher_id: &str) -> Response {
+    if !legacy_id_is_safe(publisher_id) {
         return stats_error_response();
     }
     let shared = &state.shared;
@@ -757,7 +789,6 @@ async fn sls_stats_for(
     State(state): State<ApiState>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    OriginalUri(original): OriginalUri,
     Path(publisher): Path<String>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
@@ -783,8 +814,8 @@ async fn sls_stats_for(
     }
     match state.shared.config.compatibility.legacy_stats_mode {
         LegacyStatsMode::Disabled => stats_error_response(),
-        LegacyStatsMode::LegacySls15 => legacy_sls_15(&state, original.path(), &publisher, &query),
-        LegacyStatsMode::LegacySls10 => legacy_sls_10(&state, original.path(), &publisher),
+        LegacyStatsMode::LegacySls15 => legacy_sls_15(&state, &publisher, &query),
+        LegacyStatsMode::LegacySls10 => legacy_sls_10(&state, &publisher),
     }
 }
 
@@ -4885,8 +4916,12 @@ mod tests {
         for uri in [
             "/stats/unknown_player".to_string(),
             "/stats/../play_legacy".to_string(),
-            "/stats/play%2Elegacy".to_string(),
-            "/stats/live%2Flegacy".to_string(),
+            "/stats/%2e%2e/play_legacy".to_string(),
+            "/stats/play%255Flegacy".to_string(),
+            "/stats/srt-handy%252Fplay_legacy".to_string(),
+            "/stats/srt-handy%2F%2Fplay_legacy".to_string(),
+            "/stats/play_legacy%20".to_string(),
+            "/stats/srt-handy%5Cplay_legacy".to_string(),
         ] {
             let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
@@ -4997,6 +5032,82 @@ mod tests {
                 body, r#"{"status":"error","message":"Invalid player key"}"#,
                 "{id}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_ids_are_percent_decoded_exactly_once() {
+        for mode in [LegacyStatsMode::LegacySls15, LegacyStatsMode::LegacySls10] {
+            let (app, _shared, _admin, _dir) = legacy_stats_app(mode, false, true, true, true);
+            let ids: &[(&str, &str)] = match mode {
+                LegacyStatsMode::LegacySls10 => &[
+                    (LEGACY_ALIAS, "srt-handy%2Flive_123456"),
+                    (LEGACY_ALIAS, "srt-handy%2flive%5F123456"),
+                ],
+                _ => &[
+                    (LEGACY_PLAYER, "play%5Flegacy"),
+                    (LEGACY_SLASH_PLAYER, "srt-handy%2Fplay_legacy"),
+                    (LEGACY_ALIAS, "srt-handy%2flive_123456"),
+                ],
+            };
+            for (plain, encoded) in ids {
+                let get = |id: &str| {
+                    let request = Request::builder().uri(format!("/stats/{id}"));
+                    call(&app, with_conn(request))
+                };
+                let expected = get(plain).await;
+                assert_eq!(expected.0, StatusCode::OK, "{plain}: {}", expected.1);
+                assert!(expected.1.contains("\"bitrate\""), "{}", expected.1);
+                assert_eq!(get(encoded).await, expected, "{mode:?} {encoded}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_legacy_stats_routes_send_cors_headers() {
+        use tower::ServiceExt;
+        for mode in [
+            LegacyStatsMode::Disabled,
+            LegacyStatsMode::LegacySls15,
+            LegacyStatsMode::LegacySls10,
+        ] {
+            let (app, _shared, _admin, _dir) = legacy_stats_app(mode, true, true, false, false);
+            let send = |method: &str, uri: String| {
+                let app = app.clone();
+                let request = with_conn(Request::builder().method(method).uri(uri));
+                async move {
+                    let response = app.oneshot(request).await.unwrap();
+                    let origin = response.headers().get("access-control-allow-origin");
+                    (response.status(), origin.cloned())
+                }
+            };
+            let any = mode.is_enabled().then(|| HeaderValue::from_static("*"));
+            for id in [LEGACY_PUBLISHER, "../unsafe"] {
+                assert_eq!(send("GET", format!("/stats/{id}")).await.1, any, "{mode:?}");
+            }
+            let (status, origin) = send("OPTIONS", format!("/stats/{LEGACY_PUBLISHER}")).await;
+            assert_eq!(status == StatusCode::NO_CONTENT, mode.is_enabled());
+            assert_eq!(origin, any, "{mode:?}");
+            for uri in [
+                format!("/stats?key={LEGACY_STATS_KEY}"),
+                format!("/stats/{LEGACY_PUBLISHER}?key={LEGACY_STATS_KEY}"),
+                format!("/stats/{LEGACY_PUBLISHER}?slsstats"),
+                "/api/v1/stats".to_string(),
+                "/healthz".to_string(),
+            ] {
+                assert_eq!(send("GET", uri.clone()).await.1, None, "{mode:?} {uri}");
+                assert_eq!(send("OPTIONS", uri.clone()).await.1, None, "{mode:?} {uri}");
+            }
+            // The default limit is 300 a minute; the refusal is readable too.
+            let mut limited = None;
+            for _ in 0..400 {
+                let answer = send("GET", format!("/stats/{LEGACY_PUBLISHER}")).await;
+                if answer.0 == StatusCode::TOO_MANY_REQUESTS {
+                    limited = Some(answer.1);
+                    break;
+                }
+            }
+            assert_eq!(limited, Some(any), "{mode:?}");
         }
     }
 
@@ -5120,7 +5231,7 @@ mod tests {
         }
         for uri in [
             "/stats/../publisher".to_string(),
-            "/stats/srt-handy%2Flive_123456".to_string(),
+            "/stats/srt-handy%252Flive_123456".to_string(),
             "/stats/srt-handy/%2e%2e/live".to_string(),
         ] {
             let (status, body) = call(&app, with_conn(Request::builder().uri(&uri))).await;

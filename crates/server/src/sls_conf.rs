@@ -181,7 +181,8 @@ pub fn apply(text: &str, config: &mut Config) -> Result<ImportReport, String> {
                 report.ignored.push(Ignored {
                     key,
                     value,
-                    why: "no CORS layer is mounted; put the panel behind a proxy".into(),
+                    why: "only the opt-in legacy stats routes send CORS headers, for any origin"
+                        .into(),
                 });
             }
             "rate_limit_config" => {

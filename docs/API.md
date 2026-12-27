@@ -501,9 +501,18 @@ the modern stats routes), and prefer the modern keyed URLs for new setups.
 Access logs and metrics never contain the credential path or query string (see
 [Reading logs safely](#reading-logs-safely)).
 
-Common path rules: the raw and percent-decoded path must match, the path after
-`/stats/` must be 1..256 bytes, and must not contain `%`, a backslash, a control
-character or whitespace, or an empty, `.` or `..` segment. Modern selectors win
+Common path rules: the path after `/stats/` is percent-decoded exactly once, as
+in the original servers, so `srt-handy%2Flive_123456` and
+`srt-handy/live_123456` are the same ID. The decoded ID must be 1..256 bytes and
+must not contain `%` (double encoding), a backslash, a control character or
+whitespace, or an empty, `.` or `..` segment.
+
+As in the original servers, any web page may read these routes: every answer,
+including 404 and 429, carries `Access-Control-Allow-Origin: *`, and an `OPTIONS`
+preflight answers 204. Requests with a modern selector and all other routes send
+no CORS headers.
+
+Modern selectors win
 as described above. The old `?reset` parameter is accepted but **deliberately
 ignored** on legacy requests: public legacy callers cannot reset modern
 cumulative counters (a limitation of safe compatibility).

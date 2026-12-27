@@ -67,7 +67,9 @@ workflow publishes exactly that section as the release notes.
 - `compatibility`: legacy publisher aliases now accept only ASCII letters,
   digits and `-._` per non-empty non-dot path segment plus `/`; `~` and `:` are
   rejected. The regular `validate_stream_key()` rules are unchanged.
-- `api`: legacy stats path validation rejects percent encoding, backslashes,
+- `api`: legacy stats paths are percent-decoded once and answer with
+  `Access-Control-Allow-Origin: *`, both as in the original SLS servers; modern
+  routes send no CORS headers. Path validation rejects double encoding, backslashes,
   control characters, whitespace and empty/dot segments; lookup uses the
   precomputed O(1) `AuthSnapshot` indexes, so no SQLite query is added per
   request or media packet. Tests cover real SRT/SRTLA publishers, concurrent

@@ -343,7 +343,9 @@ controls alias authentication; the SLS import stores aliases when
 Both legacy modes are opt-in and unauthenticated: anyone who knows or can guess
 player, publisher or alias IDs can read the corresponding stream statistics.
 Restrict port `8080` with a firewall or reverse proxy, rely on
-`api.rate_limit_stats`, and prefer the authenticated modern endpoints. Legacy
+`api.rate_limit_stats`, and prefer the authenticated modern endpoints. As in the
+original servers, they allow any web page to read them
+(`Access-Control-Allow-Origin: *`); the modern routes do not. Legacy
 requests accept the old `reset` parameter but deliberately ignore it so a public
 request cannot reset modern cumulative counters. Access logs redact every
 `/stats/{...}` credential path to `/stats`. See `docs/API.md` for exact bodies,
