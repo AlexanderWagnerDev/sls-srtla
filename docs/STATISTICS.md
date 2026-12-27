@@ -235,7 +235,12 @@ legacy routes serve the exact reference field sets below. They are
 **unauthenticated opt-in compatibility endpoints**: anyone who knows or guesses
 a player key, publisher key or stored alias can read that stream's stats.
 Restrict the API port or proxy, keep `api.rate_limit_stats` enabled, and prefer
-the authenticated modern routes. The modern `&slsstats` and `&openirlstats`
+the authenticated modern routes. As in the original SLS servers, the path after
+`/stats/` is percent-decoded exactly once (so `%2F` and `/` name the same ID;
+double encoding, traversal, backslashes, whitespace and empty/dot segments are
+rejected), and every legacy answer including 404 and 429 carries
+`Access-Control-Allow-Origin: *`; an `OPTIONS` preflight answers 204. Modern
+selectors and all other routes send no CORS headers. The modern `&slsstats` and `&openirlstats`
 flags above stay byte-for-byte unchanged; for example `&openirlstats` omits an
 unknown `rtt` and does not apply SRTLA totals, while the legacy SLS 1.5.2 route
 does both. The legacy `reset` parameter is ignored so a public request cannot

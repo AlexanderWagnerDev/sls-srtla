@@ -120,7 +120,11 @@ Legacy stats modes are opt-in **unauthenticated compatibility endpoints**:
 anyone who knows or guesses a player ID, publisher key or stored alias can read
 that stream's stats. Do not expose them to the public internet; firewall or
 reverse-proxy the API port, keep `api.rate_limit_stats` enabled, and prefer the
-modern keyed URLs. The legacy `reset` query parameter is accepted but ignored
+modern keyed URLs. As in the original SLS servers, legacy paths are percent-decoded
+once (so `%2F` and `/` name the same ID; double encoding, traversal and other
+unsafe IDs are rejected) and every legacy answer, including 404 and 429, carries
+`Access-Control-Allow-Origin: *` so any web page can read it; modern routes send
+no CORS headers. The legacy `reset` query parameter is accepted but ignored
 so a public request cannot reset modern cumulative counters. Access logs, log
 lines and metrics redact `/stats/{…}` credential paths to `/stats` and strip
 query strings. Legacy `/health`, `/api/stream-ids` and `/api/keys` write/admin

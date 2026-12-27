@@ -109,6 +109,7 @@ legacy_publisher_aliases = false
 # "disabled" (default), "legacy_sls_1_5" (GET /stats/{player_id}, ?legacy=1;
 # also the publisher key or stored alias while it is connected) or
 # "legacy_sls_1_0" (GET /stats/{publisher_id} resolving stored aliases). Requires a
-# restart and exposes stats without a key; firewall the API or prefer modern
+# restart and exposes stats without a key; legacy routes also allow any web
+# origin (CORS *) and decode paths once. Firewall the API or prefer modern
 # /stats?key=... endpoints.
 legacy_stats_mode = "disabled"

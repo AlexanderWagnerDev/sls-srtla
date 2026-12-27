@@ -146,9 +146,13 @@ compatibility endpoints: anyone who knows or guesses player, publisher or alias
 IDs can read that stream's stats. Keep port `8080` firewalled or behind a
 trusted reverse proxy, keep `api.rate_limit_stats` enabled (legacy requests use
 the same per-IP `Stats` bucket), and prefer modern keyed URLs for new setups.
-Responses never disclose a canonical publisher key or another stream's
-credential; access logs and metrics redact `/stats/{…}` paths to `/stats` and
-strip query strings. The old `?reset` parameter is accepted but deliberately
+As in the original SLS servers, legacy paths are percent-decoded once (`%2F`
+and `/` name the same ID; double encoding, traversal and other unsafe IDs are
+rejected) and legacy answers carry `Access-Control-Allow-Origin: *` (including
+404 and 429; `OPTIONS` preflight returns 204) so any web page can read them;
+modern routes send no CORS headers. Responses never disclose a canonical
+publisher key or another stream's credential; access logs and metrics redact
+`/stats/{…}` paths to `/stats` and strip query strings. The old `?reset` parameter is accepted but deliberately
 ignored on legacy routes so a public request cannot reset modern cumulative
 counters; this is a documented limitation. No legacy write/admin API
 (`/api/stream-ids`, `/api/keys`) is added.

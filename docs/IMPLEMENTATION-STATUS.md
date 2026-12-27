@@ -97,18 +97,22 @@ projects.
 
 - Legacy publisher aliases and opt-in legacy stats compatibility (2026-12-27,
   feature branches): Rust 1.95 Linux container — `cargo test -p sls-srtla
-  --all-targets --locked` green (262 library tests plus 19 e2e, 19 access-control,
+  --all-targets --locked` passes 262 library tests plus 19 e2e, 19 access-control,
   2 IPv6, 29 migration, 8 passphrase, 10 publisher-alias, 7 publisher-key, 7
   receive-buffer, 3 SRTLA e2e, 6 stats-load including real SRT/SRTLA legacy
-  endpoints under concurrent polling, and 3 webhook tests), including new
+  endpoints under concurrent polling, and 3 webhook tests. Repeated full local
+  runs occasionally hit the pre-existing intermittent libsrt setup error
+  (`SrtError(1002 Setup)` in one `e2e` or `publisher_keys` test); both binaries
+  passed standalone reruns. Coverage includes new
   real-SRT SLS 1.5.2 and 1.0.1 stats with actual libsrt byte-loss/drop/rate/
   bandwidth values, loss-byte stats, bonded-SRTLA totals/peers, offline/404,
   stats-only alias import for both legacy modes, 1.5 publisher-alias lookup
-  while connected, stale auth snapshot guards, modern-selector precedence,
+  while connected, stale auth snapshot guards, percent-decoded legacy IDs,
+  legacy-only CORS including 404/429 and preflight, modern-selector precedence,
   alias-not-stats-key checks, concurrent legacy polling and access-log
-  redaction tests; `cargo
-  clippy -p sls-srtla --all-targets --no-deps --locked -- -D warnings`, `cargo
-  fmt --all -- --check` and `scripts/docs-check.sh` passed. Panel Django suites:
+  redaction tests; `cargo clippy -p sls-srtla --all-targets --no-deps --locked
+  -- -D warnings`, `cargo fmt --all -- --check` and `scripts/docs-check.sh`
+  passed. Panel Django suites:
   103 tests each on `slspanel-docker` main/beta/own and 92 on
   `irl4-gwlxm-slspanel-docker` passed, including real URL preparation checks,
   suppression of unsafe legacy URLs, preserving the alias field after a failed
