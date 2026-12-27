@@ -28,6 +28,16 @@ Ten failed authentications from one address within a minute block that address f
 a minute. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
+## Legacy compatibility (off by default)
+
+Two restart-level settings under `[compatibility]` are opt-in and disabled by
+default: `legacy_publisher_aliases = false` keeps stored path-based publisher
+aliases from authenticating, and `legacy_stats_mode = "disabled"` keeps the
+legacy OpenIRL 1.5.2/1.0.1 stats paths returning 404. An empty or missing
+`[compatibility]` table is valid. See
+[`CONFIGURATION.md`](CONFIGURATION.md#compatibility), [`API.md`](API.md), and
+[`STATISTICS.md`](STATISTICS.md) for endpoints, shapes and security notes.
+
 ## Errors
 
 RFC 9457 `application/problem+json`:

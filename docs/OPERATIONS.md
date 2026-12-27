@@ -257,6 +257,33 @@ This is the `lossmaxttl` symptom. Raise the sender's `lossmaxttl` and its
 `latency`. Also confirm the receiver's ACKs reach the sender: a middlebox dropping
 UDP in the return direction looks exactly like this.
 
+### Legacy stats routes return 404
+
+With `compatibility.legacy_stats_mode = "disabled"` (the default), requests
+such as `/stats/play_feed1` or `/stats/srt-handy/live_123456` without a modern
+`key`/`slsstats`/`openirlstats` selector return `404 {"status":"error"}`. To use
+old OpenIRL/NOALBS path URLs, set `"openirl_1_5"` (player-key lookup and
+`?legacy=1` SLS shape) or `"openirl_1_0"` (publisher-key/alias lookup) in the
+`[compatibility]` table, restart, and keep the HTTP port firewalled or behind a
+trusted proxy. In `openirl_1_0`, SLS import only creates aliases when the mode
+(or `legacy_publisher_aliases`) was enabled before the import; existing
+deployments can add aliases through `/api/v1/streams/{id}/publisher-aliases`.
+Legacy requests intentionally ignore `?reset=1`. See
+[`API.md`](API.md#opt-in-legacy-openirl-stats-routes) and
+[`STATISTICS.md`](STATISTICS.md#opt-in-legacy-openirl-endpoints).
+
+### A legacy publisher alias is rejected
+
+Check `/api/v1/server` first: `capabilities.legacy_publisher_aliases` must
+report `supported: true, enabled: true` (the default is `false`; changing it
+requires a restart). Then confirm the exact, case-sensitive alias exists as a
+masked hint in `GET /api/v1/streams/{id}/publisher-aliases` or
+`GET /api/v1/publisher-aliases`. Aliases require at least one `/`, are limited
+to 256 bytes, and allow only ASCII letters, digits and `-._` per non-empty
+non-dot segment (`~`, `:`, percent encoding, wildcards and whitespace are
+rejected). A rejected alias counts as a failed publisher authentication and is
+subject to the normal brute-force ban.
+
 ### "publisher closed before the worker took it" in the log
 
 A sender disconnected between the handshake and the worker taking the socket. It is

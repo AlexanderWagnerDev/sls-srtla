@@ -128,6 +128,15 @@ shutdown, so a reused port cannot authorise anything.
   (`api.player_key_as_stats_key`). Generated publisher keys are
   `live_…`, generated player keys `play_…`. A wrong
   key and an unknown stream both answer 404, so a probe learns nothing.
+  Opt-in `compatibility.legacy_stats_mode` routes reuse the same
+  `AuthSnapshot` indexes: player keys and canonical publisher keys are resolved
+  as O(1) digest lookups, and `openirl_1_0` resolves stored legacy aliases from
+  the same digest-indexed alias map (independent of alias authentication). They
+  add no SQLite query per request and no database lookup on the media path;
+  their path safety and modern-selector precedence are checked before lookup.
+  Access-log rows for all `/stats/...` paths record `/stats` only, and the
+  precomputed response adapters (`stats.rs`) keep the modern serializers
+  untouched.
 
 ### What a statistics request touches
 

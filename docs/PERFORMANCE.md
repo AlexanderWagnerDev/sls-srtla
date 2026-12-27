@@ -224,6 +224,13 @@ What each change is worth, measured by switching one off:
 | the cached webhook subscriptions | an event on a media thread waits up to 13 ms (p99 8.9 ms, now 0.05 ms) while HTTP is busy |
 | the topology check in the SRTLA thread | its CPU rises from 6.2 to 7.4 % of a core with five bonded streams |
 
+The opt-in legacy stats routes (`compatibility.legacy_stats_mode`) use the same
+precomputed O(1) snapshot indexes and serializers, so they add no SQLite query
+per request and no linear scan over streams; they are rate-limited by the same
+per-IP `Stats` bucket as modern stats. The test suite exercises them with real
+plain-SRT and bonded-SRTLA publishers while 16 readers poll concurrently, and
+checks access-log redaction.
+
 The rest of a request is HTTP itself: of about 8 µs in the server's own code,
 1.4 µs are JSON. Two threads serve HTTP (`server.control_threads`); at the maximum
 they are the limit.

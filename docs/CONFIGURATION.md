@@ -291,6 +291,14 @@ API (see `docs/API.md`): never, from the same source address, or always.
 
 ## `[compatibility]`
 
+Both options are off by default. Omitting the table is equivalent to:
+
+```toml
+[compatibility]
+legacy_publisher_aliases = false
+legacy_stats_mode = "disabled"
+```
+
 | Key | Default | Meaning |
 |---|---|---|
 | `legacy_publisher_aliases` | `false` | Also accept stored path-based legacy publisher aliases as alternate credentials for their canonical stream. |
