@@ -494,8 +494,10 @@ or the same `404 {"status":"error"}` when the mode is disabled.
 These routes are served only when `compatibility.legacy_stats_mode` is enabled
 at startup (restart required). **They are unauthenticated compatibility
 endpoints.** Anyone who knows or guesses a player ID, publisher key or stored
-alias can read that stream's stats; the bodies never include the canonical
-publisher key or another stream's credential. Restrict the API port with a
+alias can read that stream's stats; the bodies never include a canonical
+publisher key the caller did not send or another stream's credential. The SLS
+1.0.1 body repeats the requested ID, so a saved response can contain a publisher
+key or alias. Restrict the API port with a
 firewall or reverse proxy, use `api.rate_limit_stats` (the same per-IP bucket as
 the modern stats routes), and prefer the modern keyed URLs for new setups.
 Access logs and metrics never contain the credential path or query string (see

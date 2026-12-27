@@ -33,7 +33,7 @@ On first start, when `database.path` names an existing SLS database and
 |---|---|
 | 1 | `streams.db.bak-<unix seconds>` is written next to the database using SQLite's online backup API. |
 | 2 | The schema is detected: a `stream_ids` table and `user_version = 0` mean SLS. |
-| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. With `compatibility.legacy_publisher_aliases = true` or an enabled `compatibility.legacy_stats_mode`, each such reissued legacy id is also stored as an HMAC-SHA-256-hashed publisher alias for that canonical stream (the plaintext alias is not stored; only a masked hint). An unsupported legacy id or a credential conflict aborts the import transaction and rolls everything back with a redacted error. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
+| 3 | `stream_ids` rows are grouped by publisher. Each publisher becomes one `streams` row. The old id is kept as the publisher key when it is already a valid token, so existing senders need no reconfiguration; a path or an id with reserved characters is reissued as a `live_…` token. With `compatibility.legacy_publisher_aliases = true` or an enabled `compatibility.legacy_stats_mode`, each such reissued legacy id is also stored as an HMAC-SHA-256-hashed publisher alias for that canonical stream (the alias table holds only the hash and a masked hint; the plaintext id remains in the stream `name`, which API keys with `read` can list, and in the untouched SLS tables, so treat both as credentials). An unsupported legacy id or a credential conflict aborts the import transaction and rolls everything back with a redacted error. The old string is stored as the stream `name` either way, and its players become `player_keys` rows, carried over unchanged. |
 | 4 | `api_keys` rows keep their SLS SHA-256 hash, marked as legacy, so **existing API keys keep working**. The first successful use of each key replaces that hash with this server's HMAC-SHA-256; a key never used stays on SHA-256 until it is. |
 | 5 | Each imported stream gets a new per-stream `stats_key` (`sts_…`), and each imported player gets its own `stats_key` too. Only hashes and hints are stored; the plaintext is discarded. |
 | 6 | An import marker is written to `schema_meta`, so a restart never imports again. |
@@ -150,8 +150,10 @@ As in the original SLS servers, legacy paths are percent-decoded once (`%2F`
 and `/` name the same ID; double encoding, traversal and other unsafe IDs are
 rejected) and legacy answers carry `Access-Control-Allow-Origin: *` (including
 404 and 429; `OPTIONS` preflight returns 204) so any web page can read them;
-modern routes send no CORS headers. Responses never disclose a canonical
-publisher key or another stream's credential; access logs and metrics redact
+modern routes send no CORS headers. Responses never disclose a
+canonical publisher key the caller did not send or another stream's credential.
+The SLS 1.0.1 body repeats the requested ID, so a saved response can contain a
+publisher key or alias. Access logs and metrics redact
 `/stats/{…}` paths to `/stats` and strip query strings. The old `?reset` parameter is accepted but deliberately
 ignored on legacy routes so a public request cannot reset modern cumulative
 counters; this is a documented limitation. No legacy write/admin API
@@ -254,6 +256,11 @@ delete the aliases through the API or set
 rollback, stop the server and restore the pre-import backup (and its matching
 hash/encryption key files), accepting that API changes made after import are
 lost.
+
+Versions before 0.1.5 can open the same database but do not know aliases. If you
+run one of them for a while, a stream deleted and recreated there under the same
+publisher key gets its old aliases back after the next upgrade. Delete the
+aliases before such a downgrade, or check them afterwards.
 
 ## NOALBS
 Until native NOALBS support is implemented and verified (see the

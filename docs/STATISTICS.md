@@ -174,7 +174,7 @@ entry uses the fixed key `live`, which is what NOALBS is configured with.
 | `rtt` | `rtt_ms` | `null` |
 | `msRcvBuf` | `buffer_ms` | `0` |
 | `mbpsBandwidth` | `throughput_kbps` / 1000 | `null` |
-| `throughput` | libsrt `mbpsRecvRate` × 1000 (kbit/s, truncated like the historical `uint32_t` cast) | `0` |
+| `throughput` | `throughput_kbps` | `0` |
 | `uptime` | `uptime_s` | |
 | `latency` | `latency_ms` | |
 | `status` | always `"ok"` | |
@@ -206,7 +206,7 @@ OpenIRL's default body, the one NOALBS' `OpenIRL` adapter reads.
 | `rtt` | `rtt_ms` | field omitted |
 | `buffer` | `buffer_ms` | `0` |
 | `bitrate` | `bitrate_kbps` | `0` |
-| `throughput` | libsrt `mbpsRecvRate` × 1000 (kbit/s, truncated like the historical `uint32_t` cast) | `0` |
+| `throughput` | `throughput_kbps` | `0` |
 | `uptime` | `uptime_s` | |
 | `latency` | `latency_ms`, capped at 65535 | |
 | `peers[].connection_id` | `links[].link_id` | |
