@@ -314,8 +314,18 @@ fn enabled_compatibility_imports_legacy_publisher_ids_as_aliases_once() {
     );
 }
 
+/// Every object of a database with its definition.
+fn schema(path: &std::path::Path) -> Vec<(String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+        .unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
 #[test]
-fn unsupported_legacy_id_rolls_back_the_alias_import() {
+fn unsupported_legacy_id_leaves_the_database_to_the_old_server() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.db");
     sls_fixture(&path);
@@ -327,6 +337,7 @@ fn unsupported_legacy_id_rolls_back_the_alias_import() {
     )
     .unwrap();
     drop(conn);
+    let before = schema(&path);
     let err = Store::open_with_compatibility(&path, false, true, true, None, true).unwrap_err();
     assert!(matches!(err, DbError::Invalid(_)), "{err}");
     assert!(
@@ -335,23 +346,17 @@ fn unsupported_legacy_id_rolls_back_the_alias_import() {
         "{err}"
     );
     assert!(!err.to_string().contains("unsupported,id"), "{err}");
-    let conn = Connection::open(&path).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT COUNT(*) FROM streams", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        conn.query_row(
-            "SELECT COUNT(*) FROM schema_meta WHERE key = 'sls_import'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
+    // The old server could go on with this file: no table was added or renamed.
+    assert_eq!(schema(&path), before);
+    let backups = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".bak-")
+        })
+        .count();
+    assert_eq!(backups, 0);
     // Disabled compatibility preserves the original migration behavior.
-    drop(conn);
     let (_store, report) = Store::open(&path, false, true, false, None).unwrap();
     assert!(report.imported_sls);
 }

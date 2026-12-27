@@ -886,6 +886,15 @@ impl Store {
         };
 
         if import_sls && has_sls && !already_imported && user_version == 0 {
+            // Both legacy stats modes resolve the old publisher paths. Store
+            // those aliases for them too, while only the alias switch enables
+            // alias authentication.
+            let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
+            // Before anything is written: a refused database stays usable by
+            // the old server, down to its own `access_logs` table.
+            if import_legacy_aliases {
+                ensure_sls_aliases_importable(&conn)?;
+            }
             if backup_before_import && existed {
                 report.backup = Some(backup_database(path)?);
             }
@@ -894,10 +903,6 @@ impl Store {
             // (a corrupt row, a full disk) must leave the SLS database as it was,
             // so the next start retries instead of tripping over a half import.
             let tx = conn.unchecked_transaction()?;
-            // Both legacy stats modes resolve the old publisher paths. Store
-            // those aliases for them too, while only the alias switch enables
-            // alias authentication.
-            let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
             let (streams, keys, aliases) = import_sls_rows(&tx, &hasher, import_legacy_aliases)?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
@@ -2601,9 +2606,6 @@ fn import_sls_rows(
     legacy_aliases_enabled: bool,
 ) -> Result<(usize, usize, usize), DbError> {
     let has_stream_ids = table_exists(conn, "stream_ids")?;
-    if has_stream_ids && legacy_aliases_enabled {
-        ensure_sls_aliases_importable(conn)?;
-    }
     let mut streams = 0usize;
     let mut pending_aliases: Vec<(i64, String)> = Vec::new();
     if has_stream_ids {

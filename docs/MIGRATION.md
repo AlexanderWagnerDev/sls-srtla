@@ -271,7 +271,9 @@ lost.
 Versions before 0.1.5 can open the same database but do not know aliases. If you
 run one of them for a while, a stream deleted and recreated there under the same
 publisher key gets its old aliases back after the next upgrade. Delete the
-aliases before such a downgrade, or check them afterwards.
+aliases before such a downgrade. Otherwise start the upgraded server with
+`legacy_publisher_aliases = false`, delete the aliases that no longer belong to
+their stream, and only then turn the option on.
 
 ## NOALBS
 Until native NOALBS support is implemented and verified (see the

@@ -97,7 +97,9 @@ workflow publishes exactly that section as the release notes.
 - `database`: an SLS publisher path that is also a player id stopped the import
   with aliases on by an error about a stats key that named no stream. The start
   now lists every id it cannot keep as an alias, by its `stream_ids` row, and
-  `--check` reports the same list before the migration instead of passing.
+  `--check` reports the same list before the migration instead of passing. A
+  refused start leaves the file as it was; it used to rename the old
+  `access_logs` table and add empty ones.
 - `database`: the import log counts the SLS API keys it carried over; it always
   said `api_keys=0`.
 - `docs`: `--check` only reads. The migration guide still described it as
