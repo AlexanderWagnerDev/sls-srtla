@@ -88,6 +88,11 @@ workflow publishes exactly that section as the release notes.
 
 ### Fixed
 
+- `panels`: legacy SLS stats URLs are suppressed for IDs that HTTP clients
+  would normalize or require encoding for (such as `.`), while the modern
+  authenticated URL remains shown. A failed stream creation keeps the legacy
+  publisher alias field, and player management API error logs redact player
+  keys from the path and exception text.
 - `release`: pushing a `v*` tag skipped every job after the tag and version
   check, so the run reported success without building or publishing a release.
   The tag-ensure job now runs on tag pushes too, and a tag still has to match

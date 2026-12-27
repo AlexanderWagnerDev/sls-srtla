@@ -103,18 +103,21 @@ projects.
   endpoints under concurrent polling, and 3 webhook tests), including new
   real-SRT SLS 1.5.2 and 1.0.1 stats with actual libsrt byte-loss/drop/rate/
   bandwidth values, loss-byte stats, bonded-SRTLA totals/peers, offline/404,
-  stats-only 1.0 alias import, modern-selector precedence, alias-not-stats-key
-  checks, concurrent legacy polling and access-log redaction tests; `cargo
+  stats-only alias import for both legacy modes, 1.5 publisher-alias lookup
+  while connected, stale auth snapshot guards, modern-selector precedence,
+  alias-not-stats-key checks, concurrent legacy polling and access-log
+  redaction tests; `cargo
   clippy -p sls-srtla --all-targets --no-deps --locked -- -D warnings`, `cargo
   fmt --all -- --check` and `scripts/docs-check.sh` passed. Panel Django suites:
-  101 tests each on `slspanel-docker` main/beta/own and 90 on
-  `irl4-gwlxm-slspanel-docker` passed, including real URL preparation checks
-  and suppression of unsafe legacy URLs; `.po` catalogs checked for new msgids
-  and stale alias text. Private-panel SonarCloud automatic analysis failed
-  whenever executable Django test lines changed, including after removing the
-  `streams/tests.py` exclusion as a probe; the documented exclusion was
-  restored and the final head passed SonarCloud while all 90 Django tests still
-  run locally. Workspace-wide `cargo test --workspace --all-targets --locked`
+  103 tests each on `slspanel-docker` main/beta/own and 92 on
+  `irl4-gwlxm-slspanel-docker` passed, including real URL preparation checks,
+  suppression of unsafe legacy URLs, preserving the alias field after a failed
+  create and redacting player keys from API error logs; `.po` catalogs checked
+  for new msgids and stale alias text. Private-panel SonarCloud automatic
+  analysis failed whenever executable Django test lines changed, including
+  after removing the `streams/tests.py` exclusion as a probe; the documented
+  exclusion was restored and the final head passed SonarCloud while all 92
+  Django tests still run locally. Workspace-wide `cargo test --workspace --all-targets --locked`
   was rerun twice: the server library and all integration binaries passed on
   the server-only run, while workspace runs hit pre-existing intermittent
   libsrt setup failures in `e2e`/`publisher_keys` (the same binaries passed in
