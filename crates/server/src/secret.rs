@@ -49,7 +49,7 @@ pub struct GeneratedKey {
 pub fn generate_key(hasher: &KeyHasher, prefix: &str) -> Result<GeneratedKey, SecretError> {
     let mut raw = [0u8; KEY_BYTES];
     getrandom::fill(&mut raw).map_err(|_| SecretError::NoEntropy)?;
-    let encoded = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw);
+    let encoded = base32::RFC4648_NOPAD.encode(&raw);
     let plaintext = format!("{prefix}{encoded}");
     Ok(GeneratedKey {
         hash_hex: hasher.hash(&plaintext),
@@ -71,7 +71,7 @@ pub fn generate_stream_key(kind: StreamKeyKind) -> Result<String, SecretError> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| SecretError::NoEntropy)?;
     // Lowercase base32, no padding, no separator: 26 characters for 128 bits.
-    let encoded = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw).to_lowercase();
+    let encoded = base32::RFC4648_LOWER_NOPAD.encode(&raw);
     Ok(format!("{}{encoded}", kind.prefix()))
 }
 
