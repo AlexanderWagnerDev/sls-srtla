@@ -186,14 +186,14 @@ matching caller and rejects a wrong one and an unencrypted one.
 | `max_groups` | `1024` | Group table limit, pending and established together (`SEC-04`). |
 | `link_timeout` | `"10s"` | A link without traffic for this long is removed. At least 4 s is required (`TMO-01`), at least 10 s recommended (`TMO-05`); shorter values are rejected at startup. |
 | `group_timeout` | `"10s"` | Same for a group created by REG1 but never joined (`TMO-04`, `TMO-06`). Also at least 4 s. |
-| `reg_burst` | `16` | Registration burst per source IP (`SEC-06` is a MUST, so 0 is rejected). |
-| `reg_per_sec` | `8` | Refill rate for the burst. |
+| `reg_burst` | `16` | REG1 packets one source IP may send at once (`SEC-06` is a MUST, so 0 is rejected). REG2 has its own budget, eight times as large. |
+| `reg_per_sec` | `8` | Refill rate for the burst, also eight times as large for REG2. |
 | `max_rate_sources` | `1024` | Tracked sources in the rate limiter. |
 | `ack_throttle` | `true` | Throttle SRTLA ACKs on links that reorder or duplicate more than their peers. It uses only local arrival order; sender-reported RTT, bitrate or window never steer it. `false` restores a fixed ACK every ten packets. See [`SRTLA.md`](SRTLA.md#ack-throttle). |
 
-Removed in the move to the independent receiver: `max_pending_per_ip` (one
-pending group per source is kept, bounded by `max_groups`), `max_datagram` (the
-driver's buffer is bounded), `ack_batch` (the protocol fixes it at 10) and
+Removed in the move to the independent receiver: `max_pending_per_ip` (pending
+groups are bounded by the registration rate and `max_groups`), `max_datagram`
+(the driver's buffer is bounded), `ack_batch` (the protocol fixes it at 10) and
 `track_duplicates` (statistics only). A configuration that still sets them fails
 to parse, so nothing is silently ignored.
 
