@@ -1469,7 +1469,7 @@ impl Receiver {
             && let Some(index) = attempts.iter().position(|key| {
                 self.groups
                     .get(key)
-                    .is_some_and(|group| group.sender_id == *sender_id)
+                    .is_some_and(|group| constant_time_eq(&group.sender_id, sender_id))
             })
             && let Some(group) = self.groups.get_mut(&attempts[index])
         {
