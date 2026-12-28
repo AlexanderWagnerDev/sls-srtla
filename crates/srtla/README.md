@@ -120,7 +120,7 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | TMO-01 | Link removed after the timeout | `reg_tmo_01_link_is_removed_after_timeout` |
 | TMO-01 | KEEPALIVE and SRT datagrams count as activity | `reg_tmo_01_keepalive_counts_as_activity`, `reg_tmo_01_srt_datagram_counts_as_activity` |
 | TMO-03 | Last link gone removes the group | `reg_tmo_03_group_is_removed_when_last_link_is_gone` |
-| TMO-04 | Pending group expires in the 4..10 s range | `reg_tmo_04_pending_group_expires`, `reg_tmo_04_pending_group_survives_just_under_timeout`, `reg_tmo_04_repeated_reg1_repeats_the_same_reg2`, `reg_tmo_04_reg1_with_another_sender_id_keeps_the_first_group`, `reg_tmo_06_default_pending_timeout_is_within_spec` |
+| TMO-04 | Pending group expires in the 4..10 s range | `reg_tmo_04_pending_group_expires`, `reg_tmo_04_pending_group_survives_just_under_timeout`, `reg_tmo_04_repeated_reg1_repeats_the_same_reg2`, `reg_tmo_04_repeated_reg1_finds_an_earlier_attempt`, `reg_tmo_04_reg1_with_another_sender_id_keeps_the_first_group`, `reg_tmo_06_default_pending_timeout_is_within_spec` |
 | KA-02 | KEEPALIVE answered on the same link | `reg_ka_02_keepalive_is_answered_on_the_same_link`, `reg_ka_02_keepalive_of_any_length_is_echoed_and_counts_as_activity`, `reg_ka_02_keepalive_of_unknown_length_is_accepted_but_opaque` |
 | KA-03 | KEEPALIVE echoed byte for byte | `reg_ka_03_keepalive_echo_is_byte_identical` |
 | KA (OBS) | Unregistered KEEPALIVE gets no answer | `reg_ka_unregistered_keepalive_is_not_answered` |

@@ -909,7 +909,8 @@ pub struct Receiver {
     groups: HashMap<GroupKey, Group>,
     by_receiver_id: HashMap<ReceiverId, GroupKey>,
     registered: HashMap<SocketAddr, GroupKey>,
-    pending_sources: HashMap<SocketAddr, GroupKey>,
+    /// Pending groups by the address of their REG1, the latest attempt last.
+    pending_sources: HashMap<SocketAddr, Vec<GroupKey>>,
     /// REG1 budget per source IP.
     reg1_rate: RateLimiter,
     /// REG2 budget per source IP.
@@ -1360,7 +1361,7 @@ impl Receiver {
         now: Instant,
         actions: &mut Actions,
     ) -> Option<GroupKey> {
-        let key = self.pending_sources.get(&from).copied()?;
+        let key = *self.pending_sources.get(&from)?.last()?;
         let group = self.groups.get_mut(&key)?;
         if !matches!(group.state, GroupState::Pending { .. }) {
             return None;
@@ -1372,7 +1373,7 @@ impl Receiver {
         self.topology += 1;
         group.link_order.push(from);
         group.state = GroupState::Established;
-        self.pending_sources.remove(&from);
+        self.forget_pending(from, key);
         self.registered.insert(from, key);
         actions.push(Action::OpenGroup { group: key });
         Some(key)
@@ -1464,12 +1465,17 @@ impl Receiver {
         // REG2 keeps both copies valid. Another sender ID is a new attempt and
         // gets its own group; the earlier one stays until its deadline, because
         // its REG2 may still be under way.
-        if let Some(key) = self.pending_sources.get(&from)
-            && let Some(group) = self.groups.get_mut(key)
-            && matches!(group.state, GroupState::Pending { .. })
-            && group.sender_id == *sender_id
+        if let Some(attempts) = self.pending_sources.get_mut(&from)
+            && let Some(index) = attempts.iter().position(|key| {
+                self.groups
+                    .get(key)
+                    .is_some_and(|group| group.sender_id == *sender_id)
+            })
+            && let Some(group) = self.groups.get_mut(&attempts[index])
         {
             group.state = GroupState::Pending { deadline, from };
+            // It is the latest attempt again.
+            attempts[index..].rotate_left(1);
             actions.push(Action::Send {
                 to: from,
                 datagram: packet::reg2(sender_id, &group.receiver_id.0).to_vec(),
@@ -1512,7 +1518,7 @@ impl Receiver {
                 share_start: now,
             },
         );
-        self.pending_sources.insert(from, key);
+        self.pending_sources.entry(from).or_default().push(key);
         self.counters.groups_created += 1;
         self.topology += 1;
         actions.push(Action::Send {
@@ -1589,10 +1595,8 @@ impl Receiver {
             GroupState::Established => None,
         };
         group.state = GroupState::Established;
-        if let Some(pending_from) = pending_from
-            && self.pending_sources.get(&pending_from) == Some(&key)
-        {
-            self.pending_sources.remove(&pending_from);
+        if let Some(pending_from) = pending_from {
+            self.forget_pending(pending_from, key);
         }
         self.registered.insert(from, key);
         if pending_from.is_some() {
@@ -1614,12 +1618,20 @@ impl Receiver {
         for address in group.links.keys() {
             self.registered.remove(address);
         }
-        if let GroupState::Pending { from, .. } = group.state
-            && self.pending_sources.get(&from) == Some(&key)
-        {
-            self.pending_sources.remove(&from);
+        if let GroupState::Pending { from, .. } = group.state {
+            self.forget_pending(from, key);
         }
         actions.push(Action::CloseGroup { group: key });
+    }
+
+    /// Drop one group from the pending attempts of its REG1 address.
+    fn forget_pending(&mut self, from: SocketAddr, key: GroupKey) {
+        if let Some(attempts) = self.pending_sources.get_mut(&from) {
+            attempts.retain(|attempt| *attempt != key);
+            if attempts.is_empty() {
+                self.pending_sources.remove(&from);
+            }
+        }
     }
 }
 
@@ -2555,6 +2567,28 @@ mod tests {
         let _ = tick(&mut receiver, at);
         assert_eq!(receiver.groups.len(), 1);
         assert_eq!(receiver.link_count(only_group(&receiver)), 1);
+        assert!(receiver.pending_sources.is_empty());
+    }
+
+    #[test]
+    fn reg_tmo_04_repeated_reg1_finds_an_earlier_attempt() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let first = register_link(&mut receiver, from, now);
+        let other = packet::reg1(&[0x22; ID_LEN], &[0u8; ID_LEN]);
+        let _ = handle(&mut receiver, from, &other, now + Duration::from_secs(1));
+        let repeat = now + Duration::from_secs(9);
+        assert_eq!(register_link(&mut receiver, from, repeat), first);
+        assert_eq!(receiver.groups.len(), 2, "no third group");
+        // Past the first deadline, the repeated attempt is still there, and it
+        // is the one that SRT data completes.
+        let later = now + Duration::from_secs(12);
+        let _ = tick(&mut receiver, later);
+        assert_eq!(receiver.groups.len(), 1);
+        let actions = handle(&mut receiver, from, &data_packet(1), later);
+        assert_eq!(forwards(&actions).len(), 1);
+        let actions = join_link(&mut receiver, from, &first, later);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
         assert!(receiver.pending_sources.is_empty());
     }
 
