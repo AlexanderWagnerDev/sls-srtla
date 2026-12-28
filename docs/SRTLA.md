@@ -45,7 +45,7 @@ Rules enforced in `crates/srtla/src/receiver.rs`:
 |---|---|
 | `R-2` | The receiver's half comes from `getrandom`, never a counter. |
 | `R-4` | A REG2 with a known id adds a link. |
-| `R-5` | REG2 with an unknown id gets REG_NGP. |
+| `R-5` | REG2 with an unknown id gets REG_NGP, also from an address whose own group is still pending. |
 | `R-6` | An address that belongs to a group cannot join another one, and cannot start a second group. |
 | `R-7` | A repeated REG2 from a registered link is idempotent and answers REG3. |
 | `R-8` | Packets from unregistered addresses are dropped with no answer, keepalives included. |
@@ -117,9 +117,10 @@ come in over SRTLA; a plain SRT publisher talks to libsrt directly.
 ## Keepalive
 
 Every KEEPALIVE on a registered link is echoed back **on that link, byte for byte**.
-Lengths 2, 10, 32 and 38 are all valid and all echoed. The extended form's RTT
-field is read into link statistics and never used for control: a value the peer
-reports must not steer the receiver.
+Any length from 2 bytes is echoed and counts as activity. A timestamp is read only
+from the forms of 10, 32 and 38 bytes; any other payload is opaque. The extended
+form's RTT field is read into link statistics and never used for control: a value
+the peer reports must not steer the receiver.
 
 ## Timeouts and limits
 
@@ -127,8 +128,9 @@ reports must not steer the receiver.
 |---|---|---|
 | Links per group | 32 | A REG2 beyond it gets REG_ERR. |
 | Groups | 1024 | A REG1 beyond it replaces a group that is still pending; when every group is established, it is dropped without an answer. |
-| Pending groups per IP | 1 | A new REG1 replaces the pending group of that source. |
-| Registrations per IP per second | 8, burst 16 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). |
+| Pending groups per address | no separate limit | A repeated REG1 with the same sender ID gets the same REG2 again and a new deadline. Another sender ID gets its own group; the first one stays until its deadline. Bounded by the REG1 rate and the group limit. |
+| REG1 per IP per second | 8, burst 16 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). REG1 that would get REG_ERR counts too. |
+| REG2 per IP per second | 64, burst 128 | Always eight times the REG1 values: one REG2 per link plus probes, and several senders can share an address. Repeated and refused REG2 count too. |
 | Link timeout | 10 s | Minimum 4 s; a lower value is rejected at startup. |
 | Group timeout | 10 s | Same. |
 
@@ -169,8 +171,8 @@ delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (115 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
-| `crates/srtla/tests/udp_loopback.rs` (9 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
+| `crates/srtla/src` (126 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/tests/udp_loopback.rs` (10 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |
 

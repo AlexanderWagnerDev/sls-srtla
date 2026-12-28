@@ -21,7 +21,7 @@ projects.
 | Component | State | Evidence |
 |---|---|---|
 | `srt-sys` and `srt` | done | vendored libsrt 1.5.7, generated C ABI check against `srt.h`, RAII wrapper |
-| `srtla` receiver | done | 124 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
+| `srtla` receiver | done | 136 tests: unit, proptest, UDP loopback (IPv4 and IPv6); ACK throttle from locally measured reordering and duplicate ratios |
 | SRTLA in the server | done | interop with `irlserver` and BELABOX `srtla_send`, 2 links, media to a player |
 | SRT ingest and egress | done | end-to-end tests through libsrt |
 | Publisher gates | done | rule-by-rule tests |
@@ -92,6 +92,7 @@ projects.
 | `SIGHUP` startup-only reporting | fixed | reload now reports every consumed setting (including latency fields, `api.max_body_bytes`, limits, receiver and database options) and applies the registry timers; runtime test |
 | API, auth and persistence fixes | fixed | player path keys with `/` work on `PUT /players/{player}`; rotating a key to itself answers 200; missing PATCH/DELETE resources answer 404; `streams.key` is created only when a passphrase is first stored and a stored passphrase applies without restart; API/metrics reflect `srtla.enabled`; API and stats rate-limit buckets are independent; an active brute-force ban cannot be pruned; cross-role key collisions are refused; webhook URLs require a valid HTTP(S) host; access logs record the API key id and real client IP; API-key listings read current `last_used`; equal ingest/egress listen addresses fail validation; `--sls-config` reports the actual `http_port` bind; `secret::redact` never exposes a whole short key; API/auth/config/db/runtime/secret tests |
 | Script and CI hardening (audit run 2) | fixed | `deny.toml` scopes the LGPL exception to `r-efi` and wildcard bans to external crates; license workflow runs advisories and does not cancel manual release gates; release branch ancestry is checked before tag push; Moblin Mac download pins the selected tag; staging picks the real version and retries transient plain-name failures; conformance probe asserts ACK wrap/repeats/fanout and unknown-id REG_NGP; loss test kills/cleans per level and has a default byte floor; docs-check parses the example TOML and scopes keys/routes; production example marks non-defaults; Moblin patches are idempotent; interop cleans generated source and reserves distinct ports; Android driver checks descriptions and quotes shell text; smoke/NOALBS scripts survive missing admin keys and SIGPIPE; yaml-check covers scripts and Dependabot; verify-all includes advisories, REUSE, conformance and self-tests |
+| SRTLA2 rule gaps | fixed | checked against the SRTLA2 draft of 2026-12-05: every REG1 and REG2 is rate limited (`SEC-06`), a KEEPALIVE of any length is echoed (`KA-02`, `TMO-01`), an unknown group gets REG_NGP from a pending address too (`REG-05`), a repeated REG1 keeps the pending group (`TMO-04`); unit tests. Known deviations that stay: the ACK throttle (`ACK-02`, `ACK-05`) and the filler for header-only control packets (`DATA-02`) |
 
 ## Verified by running
 

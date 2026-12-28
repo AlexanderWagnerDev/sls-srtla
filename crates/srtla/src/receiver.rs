@@ -40,6 +40,12 @@ pub const DEFAULT_REGISTRATION_BURST: u32 = 16;
 /// Default sustained registration rate per source IP, per second.
 pub const DEFAULT_REGISTRATION_PER_SECOND: u32 = 8;
 
+/// REG2 budget of a source IP, as a multiple of its REG1 budget.
+///
+/// One group takes a single REG1 but a REG2 for every link, plus the probes
+/// before it, and the specification wants room for 8 links behind one address.
+const REG2_PER_REG1: u32 = 8;
+
 /// Default size of the direct-mapped rate limit table.
 pub const DEFAULT_RATE_LIMIT_SLOTS: usize = 1024;
 
@@ -54,11 +60,12 @@ pub struct Config {
     pub max_groups: usize,
     /// Hard bound on links per group.
     pub max_links_per_group: usize,
-    /// Registration tokens a new source IP may spend at once.
+    /// REG1 packets a new source IP may send at once. REG2 has its own budget,
+    /// eight times as large.
     pub registration_burst: u32,
-    /// Registration tokens a source IP regains per second.
+    /// REG1 packets a source IP regains per second; eight times that for REG2.
     pub registration_per_second: u32,
-    /// Slots in the direct-mapped registration rate table.
+    /// Slots in each of the direct-mapped registration rate tables.
     pub rate_limit_slots: usize,
     /// Throttle SRTLA ACKs on links that reorder or duplicate more than their
     /// peers. Local measurements only; sender-reported values never steer it.
@@ -902,8 +909,12 @@ pub struct Receiver {
     groups: HashMap<GroupKey, Group>,
     by_receiver_id: HashMap<ReceiverId, GroupKey>,
     registered: HashMap<SocketAddr, GroupKey>,
-    pending_sources: HashMap<SocketAddr, GroupKey>,
-    rate: RateLimiter,
+    /// Pending groups by the address of their REG1, the latest attempt last.
+    pending_sources: HashMap<SocketAddr, Vec<GroupKey>>,
+    /// REG1 budget per source IP.
+    reg1_rate: RateLimiter,
+    /// REG2 budget per source IP.
+    reg2_rate: RateLimiter,
     next_key: u64,
     counters: Counters,
     /// Bumped with every change of the groups or their links.
@@ -917,10 +928,15 @@ pub struct Receiver {
 impl Receiver {
     /// Create a receiver with the given settings.
     pub fn new(config: Config) -> Self {
-        let rate = RateLimiter::new(
+        let reg1_rate = RateLimiter::new(
             config.rate_limit_slots,
             config.registration_per_second,
             config.registration_burst,
+        );
+        let reg2_rate = RateLimiter::new(
+            config.rate_limit_slots,
+            config.registration_per_second.saturating_mul(REG2_PER_REG1),
+            config.registration_burst.saturating_mul(REG2_PER_REG1),
         );
         let now = Instant::now();
         Self {
@@ -929,7 +945,8 @@ impl Receiver {
             by_receiver_id: HashMap::new(),
             registered: HashMap::new(),
             pending_sources: HashMap::new(),
-            rate,
+            reg1_rate,
+            reg2_rate,
             next_key: 0,
             counters: Counters::default(),
             topology: 0,
@@ -1344,7 +1361,7 @@ impl Receiver {
         now: Instant,
         actions: &mut Actions,
     ) -> Option<GroupKey> {
-        let key = self.pending_sources.get(&from).copied()?;
+        let key = *self.pending_sources.get(&from)?.last()?;
         let group = self.groups.get_mut(&key)?;
         if !matches!(group.state, GroupState::Pending { .. }) {
             return None;
@@ -1356,7 +1373,7 @@ impl Receiver {
         self.topology += 1;
         group.link_order.push(from);
         group.state = GroupState::Established;
-        self.pending_sources.remove(&from);
+        self.forget_pending(from, key);
         self.registered.insert(from, key);
         actions.push(Action::OpenGroup { group: key });
         Some(key)
@@ -1429,6 +1446,11 @@ impl Receiver {
         now: Instant,
         actions: &mut Actions,
     ) {
+        // First of all: a refusal is an answer too and must stay limited.
+        if !self.reg1_rate.allow(from.ip(), now) {
+            self.counters.rate_limited += 1;
+            return;
+        }
         if self.registered.contains_key(&from) {
             actions.push(Action::Send {
                 to: from,
@@ -1436,20 +1458,29 @@ impl Receiver {
             });
             return;
         }
-        if !self.rate.allow(from.ip(), now) {
-            self.counters.rate_limited += 1;
+        let deadline = now
+            .checked_add(self.config.pending_group_timeout)
+            .unwrap_or(now);
+        // A repeated REG1 means the REG2 was lost or is late. Repeating that
+        // REG2 keeps both copies valid. Another sender ID is a new attempt and
+        // gets its own group; the earlier one stays until its deadline, because
+        // its REG2 may still be under way.
+        if let Some(attempts) = self.pending_sources.get_mut(&from)
+            && let Some(index) = attempts.iter().position(|key| {
+                self.groups
+                    .get(key)
+                    .is_some_and(|group| constant_time_eq(&group.sender_id, sender_id))
+            })
+            && let Some(group) = self.groups.get_mut(&attempts[index])
+        {
+            group.state = GroupState::Pending { deadline, from };
+            // It is the latest attempt again.
+            attempts[index..].rotate_left(1);
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::reg2(sender_id, &group.receiver_id.0).to_vec(),
+            });
             return;
-        }
-        if let Some(previous) = self.pending_sources.get(&from).copied() {
-            let still_pending = self
-                .groups
-                .get(&previous)
-                .is_some_and(|group| matches!(group.state, GroupState::Pending { .. }));
-            if still_pending {
-                self.remove_group(previous, actions);
-            } else {
-                self.pending_sources.remove(&from);
-            }
         }
         if self.groups.len() >= self.config.max_groups {
             let victim = self
@@ -1475,9 +1506,6 @@ impl Receiver {
                 slot.insert(key);
             }
         }
-        let deadline = now
-            .checked_add(self.config.pending_group_timeout)
-            .unwrap_or(now);
         self.groups.insert(
             key,
             Group {
@@ -1490,7 +1518,7 @@ impl Receiver {
                 share_start: now,
             },
         );
-        self.pending_sources.insert(from, key);
+        self.pending_sources.entry(from).or_default().push(key);
         self.counters.groups_created += 1;
         self.topology += 1;
         actions.push(Action::Send {
@@ -1507,6 +1535,10 @@ impl Receiver {
         now: Instant,
         actions: &mut Actions,
     ) {
+        if !self.reg2_rate.allow(from.ip(), now) {
+            self.counters.rate_limited += 1;
+            return;
+        }
         let id = ReceiverId(*receiver_id);
         // The group id is both halves. A REG2 that knows only the receiver half
         // (it is sent in the clear to the sender) must not join.
@@ -1516,17 +1548,11 @@ impl Receiver {
             .and_then(|key| self.groups.get(key))
             .is_some_and(|group| constant_time_eq(&group.sender_id, sender_id));
         if !sender_matches {
-            // Same answers as a group that does not exist: REG_ERR while the
-            // address is only pending (it is told its request is wrong), REG_NGP
-            // otherwise (it is not told that the group exists).
-            let answer = if self.pending_sources.contains_key(&from) {
-                packet::REG_ERR
-            } else {
-                packet::REG_NGP
-            };
+            // The same answer whether the group does not exist or only half of
+            // the id is right: the sender is not told which.
             actions.push(Action::Send {
                 to: from,
-                datagram: answer.to_vec(),
+                datagram: packet::REG_NGP.to_vec(),
             });
             return;
         }
@@ -1569,10 +1595,8 @@ impl Receiver {
             GroupState::Established => None,
         };
         group.state = GroupState::Established;
-        if let Some(pending_from) = pending_from
-            && self.pending_sources.get(&pending_from) == Some(&key)
-        {
-            self.pending_sources.remove(&pending_from);
+        if let Some(pending_from) = pending_from {
+            self.forget_pending(pending_from, key);
         }
         self.registered.insert(from, key);
         if pending_from.is_some() {
@@ -1594,12 +1618,20 @@ impl Receiver {
         for address in group.links.keys() {
             self.registered.remove(address);
         }
-        if let GroupState::Pending { from, .. } = group.state
-            && self.pending_sources.get(&from) == Some(&key)
-        {
-            self.pending_sources.remove(&from);
+        if let GroupState::Pending { from, .. } = group.state {
+            self.forget_pending(from, key);
         }
         actions.push(Action::CloseGroup { group: key });
+    }
+
+    /// Drop one group from the pending attempts of its REG1 address.
+    fn forget_pending(&mut self, from: SocketAddr, key: GroupKey) {
+        if let Some(attempts) = self.pending_sources.get_mut(&from) {
+            attempts.retain(|attempt| *attempt != key);
+            if attempts.is_empty() {
+                self.pending_sources.remove(&from);
+            }
+        }
     }
 }
 
@@ -2271,7 +2303,7 @@ mod tests {
     }
 
     #[test]
-    fn reg_reg2_with_the_wrong_sender_half_from_a_pending_group_gets_reg_err() {
+    fn reg_reg2_with_the_wrong_sender_half_from_a_pending_address_gets_reg_ngp() {
         let (mut receiver, now) = harness();
         let from = addr(1);
         let id = register_link(&mut receiver, from, now);
@@ -2279,7 +2311,7 @@ mod tests {
         let actions = handle(&mut receiver, from, &forged, now);
         let answers = sends(&actions);
         assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].1, packet::REG_ERR.to_vec());
+        assert_eq!(answers[0].1, packet::REG_NGP.to_vec());
     }
 
     fn control_packet() -> Vec<u8> {
@@ -2397,6 +2429,18 @@ mod tests {
     }
 
     #[test]
+    fn reg_05_unknown_id_from_a_pending_address_gets_reg_ngp() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let id = register_link(&mut receiver, from, now);
+        let actions = join_link(&mut receiver, from, &[0x99; ID_LEN], now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG_NGP.to_vec())]);
+        // The probe did not cost the address its own pending group.
+        let actions = join_link(&mut receiver, from, &id, now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+    }
+
+    #[test]
     fn reg_07_reg2_with_known_id_adds_link_and_answers_reg3() {
         let (mut receiver, now) = harness();
         let from = addr(1);
@@ -2479,19 +2523,93 @@ mod tests {
     }
 
     #[test]
-    fn reg_sec_04_pending_group_per_source_is_replaced() {
+    fn reg_tmo_04_repeated_reg1_repeats_the_same_reg2() {
         let (mut receiver, now) = harness();
         let from = addr(1);
         let first = register_link(&mut receiver, from, now);
-        let second = register_link(&mut receiver, from, now);
-        assert_eq!(receiver.groups.len(), 1, "one pending group per source");
-        let actions = join_link(&mut receiver, from, &first, now);
-        // The first pending group was replaced, so its id no longer matches while
-        // this address is pending: REG_ERR, as BELABOX answers a mismatched REG2
-        // from a pending address.
-        assert_eq!(sends(&actions), vec![(from, packet::REG_ERR.to_vec())]);
-        let actions = join_link(&mut receiver, from, &second, now);
+        let later = now + Duration::from_secs(1);
+        let second = register_link(&mut receiver, from, later);
+        assert_eq!(first, second, "a late first REG2 must stay valid");
+        assert_eq!(receiver.groups.len(), 1, "a repeat creates no state");
+        assert_eq!(receiver.counters().groups_created, 1);
+        // The repeat is a fresh request: it gets the whole pending time again.
+        let almost = later + DEFAULT_PENDING_GROUP_TIMEOUT - Duration::from_millis(1);
+        let _ = tick(&mut receiver, almost);
+        let actions = join_link(&mut receiver, from, &first, almost);
         assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+    }
+
+    #[test]
+    fn reg_tmo_04_reg1_with_another_sender_id_keeps_the_first_group() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let first = register_link(&mut receiver, from, now);
+        let actions = handle(
+            &mut receiver,
+            from,
+            &packet::reg1(&[0x22; ID_LEN], &[0u8; ID_LEN]),
+            now,
+        );
+        let answer = sends(&actions).remove(0).1;
+        assert_eq!(answer[2..2 + ID_LEN], [0x22; ID_LEN], "REG-16");
+        assert_eq!(receiver.groups.len(), 2);
+        assert!(!has_close(&actions), "the first group is not removed");
+        let actions = join_link(&mut receiver, from, &first, now);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+        // The unused group goes at its own deadline and leaves the link alone.
+        let at = now + DEFAULT_PENDING_GROUP_TIMEOUT;
+        let _ = handle(
+            &mut receiver,
+            from,
+            &packet::keepalive_bare(),
+            at - Duration::from_secs(1),
+        );
+        let _ = tick(&mut receiver, at);
+        assert_eq!(receiver.groups.len(), 1);
+        assert_eq!(receiver.link_count(only_group(&receiver)), 1);
+        assert!(receiver.pending_sources.is_empty());
+    }
+
+    #[test]
+    fn reg_tmo_04_repeated_reg1_finds_an_earlier_attempt() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        let first = register_link(&mut receiver, from, now);
+        let other = packet::reg1(&[0x22; ID_LEN], &[0u8; ID_LEN]);
+        let _ = handle(&mut receiver, from, &other, now + Duration::from_secs(1));
+        let repeat = now + Duration::from_secs(9);
+        assert_eq!(register_link(&mut receiver, from, repeat), first);
+        assert_eq!(receiver.groups.len(), 2, "no third group");
+        // Past the first deadline, the repeated attempt is still there, and it
+        // is the one that SRT data completes.
+        let later = now + Duration::from_secs(12);
+        let _ = tick(&mut receiver, later);
+        assert_eq!(receiver.groups.len(), 1);
+        let actions = handle(&mut receiver, from, &data_packet(1), later);
+        assert_eq!(forwards(&actions).len(), 1);
+        let actions = join_link(&mut receiver, from, &first, later);
+        assert_eq!(sends(&actions), vec![(from, packet::REG3.to_vec())]);
+        assert!(receiver.pending_sources.is_empty());
+    }
+
+    #[test]
+    fn reg_sec_04_pending_groups_of_one_source_are_bounded() {
+        let config = Config {
+            max_groups: 3,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        for id in 0..10u8 {
+            let request = packet::reg1(&[id; ID_LEN], &[0u8; ID_LEN]);
+            assert_eq!(
+                sends(&handle(&mut receiver, addr(1), &request, now)).len(),
+                1
+            );
+            assert!(receiver.groups.len() <= 3);
+        }
+        let _ = tick(&mut receiver, now + DEFAULT_PENDING_GROUP_TIMEOUT);
+        assert!(receiver.groups.is_empty());
+        assert!(receiver.pending_sources.is_empty());
     }
 
     #[test]
@@ -2543,6 +2661,22 @@ mod tests {
             now + DEFAULT_LINK_TIMEOUT,
         );
         assert!(actions.is_empty(), "a timed-out link is not answered");
+    }
+
+    #[test]
+    fn reg_ka_02_keepalive_of_any_length_is_echoed_and_counts_as_activity() {
+        for len in [2usize, 3, 9, 10, 11, 16, 31, 32, 33, 38, 39, 100, 1472] {
+            let (mut receiver, now) = harness();
+            let from = addr(1);
+            one_link(&mut receiver, from, now);
+            let mut keepalive = vec![0xA5; len];
+            keepalive[..2].copy_from_slice(&packet::TYPE_KEEPALIVE.to_be_bytes());
+            let at = now + DEFAULT_LINK_TIMEOUT - Duration::from_millis(1);
+            let actions = handle(&mut receiver, from, &keepalive, at);
+            assert_eq!(sends(&actions), vec![(from, keepalive)], "{len} bytes");
+            let actions = tick(&mut receiver, now + DEFAULT_LINK_TIMEOUT);
+            assert!(!has_close(&actions), "{len} bytes must keep the link");
+        }
     }
 
     #[test]
@@ -2991,6 +3125,55 @@ mod tests {
         // Another IP has its own bucket.
         let other = SocketAddr::from(([10, 0, 0, 1], 1));
         let _ = register_link(&mut receiver, other, now);
+    }
+
+    #[test]
+    fn reg_sec_06_reg2_is_limited_per_source_ip() {
+        let (mut receiver, now) = harness();
+        let answered = (0..2000)
+            .filter(|_| {
+                let actions = join_link(&mut receiver, addr(1), &[0x99; ID_LEN], now);
+                !sends(&actions).is_empty()
+            })
+            .count();
+        let budget = DEFAULT_REGISTRATION_BURST * REG2_PER_REG1;
+        assert_eq!(answered, budget as usize);
+        assert_eq!(receiver.counters().rate_limited, 2000 - u64::from(budget));
+        // Another IP has its own budget, and this one's REG1 budget is untouched.
+        let other = SocketAddr::from(([10, 0, 0, 1], 1));
+        let actions = join_link(&mut receiver, other, &[0x99; ID_LEN], now);
+        assert_eq!(sends(&actions), vec![(other, packet::REG_NGP.to_vec())]);
+        let _ = register_link(&mut receiver, addr(1), now);
+    }
+
+    #[test]
+    fn reg_sec_06_refused_reg1_counts_towards_the_limit() {
+        let (mut receiver, now) = harness();
+        let from = addr(1);
+        one_link(&mut receiver, from, now);
+        let request = packet::reg1(&SENDER_ID, &[0u8; ID_LEN]);
+        let answered = (0..2000)
+            .filter(|_| !sends(&handle(&mut receiver, from, &request, now)).is_empty())
+            .count();
+        // One token went to the REG1 that created the group.
+        assert_eq!(answered, DEFAULT_REGISTRATION_BURST as usize - 1);
+    }
+
+    #[test]
+    fn reg_sec_06_leaves_room_for_several_eight_link_senders_behind_one_nat() {
+        let (mut receiver, now) = harness();
+        for sender in 0..4u16 {
+            let links: Vec<_> = (0..8).map(|link| addr(100 * (sender + 1) + link)).collect();
+            for link in &links {
+                let probe = join_link(&mut receiver, *link, &[0x99; ID_LEN], now);
+                assert_eq!(sends(&probe), vec![(*link, packet::REG_NGP.to_vec())]);
+            }
+            let id = register_link(&mut receiver, links[0], now);
+            for link in &links {
+                let join = join_link(&mut receiver, *link, &id, now);
+                assert_eq!(sends(&join), vec![(*link, packet::REG3.to_vec())]);
+            }
+        }
     }
 
     #[test]

@@ -111,6 +111,7 @@ def main():
     for name, ka in [
         ("ka-bare", KEEPALIVE.to_bytes(2, "big")),
         ("ka-ts", KEEPALIVE.to_bytes(2, "big") + (123456789).to_bytes(8, "big")),
+        ("ka-odd", KEEPALIVE.to_bytes(2, "big") + bytes(range(1, 15))),
         (
             "ka-ext",
             KEEPALIVE.to_bytes(2, "big")

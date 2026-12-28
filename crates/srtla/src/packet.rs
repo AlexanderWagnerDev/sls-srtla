@@ -28,8 +28,8 @@ pub const ACK_MAX_LEN: usize = ACK_HEADER_LEN + 4 * ACK_MAX_SEQS;
 /// Length of the timestamped KEEPALIVE.
 pub const KEEPALIVE_TIMESTAMP_LEN: usize = 10;
 
-/// Length of the 32-byte KEEPALIVE form: echoed like the others, but it
-/// carries no statistics that this receiver reads.
+/// Length of a KEEPALIVE padded to 32 bytes: it has a timestamp, but no
+/// statistics that this receiver reads.
 pub const KEEPALIVE_32_LEN: usize = 32;
 
 /// Length of the extended KEEPALIVE.
@@ -281,15 +281,14 @@ pub struct Keepalive<'a> {
 
 impl<'a> Keepalive<'a> {
     fn parse(datagram: &'a [u8]) -> Result<Self, ParseError> {
-        match datagram.len() {
-            2 | KEEPALIVE_TIMESTAMP_LEN | KEEPALIVE_32_LEN | KEEPALIVE_EXTENDED_LEN => {
-                Ok(Self { raw: datagram })
-            }
-            len => Err(ParseError::BadLength {
-                ty: TYPE_KEEPALIVE,
-                len,
-            }),
+        // The payload belongs to the sender and may have any length.
+        if datagram.len() < 2 {
+            return Err(ParseError::Truncated {
+                needed: 2,
+                len: datagram.len(),
+            });
         }
+        Ok(Self { raw: datagram })
     }
 
     /// The bytes as received. An answer is this slice repeated byte for byte.
@@ -299,7 +298,16 @@ impl<'a> Keepalive<'a> {
 
     /// The sender's millisecond timestamp, if this form carries one. It is
     /// private to the sender and must not be compared with a local clock.
+    ///
+    /// Only the known lengths have one: the payload of any other KEEPALIVE is
+    /// opaque, so its bytes are never read as a time.
     pub fn timestamp(self) -> Option<u64> {
+        if !matches!(
+            self.raw.len(),
+            KEEPALIVE_TIMESTAMP_LEN | KEEPALIVE_32_LEN | KEEPALIVE_EXTENDED_LEN
+        ) {
+            return None;
+        }
         let bytes = self.raw.get(2..KEEPALIVE_TIMESTAMP_LEN)?;
         let array: [u8; 8] = bytes.try_into().ok()?;
         Some(u64::from_be_bytes(array))
@@ -634,22 +642,27 @@ mod tests {
     }
 
     #[test]
-    fn reg_fmt_03_keepalive_wrong_length_is_rejected() {
-        for len in [0, 1, 3, 4, 9, 11, 31, 33, 37, 39, 100] {
-            let mut datagram = vec![0u8; len];
-            if len >= 2 {
-                datagram[0..2].copy_from_slice(&TYPE_KEEPALIVE.to_be_bytes());
+    fn reg_ka_02_keepalive_of_unknown_length_is_accepted_but_opaque() {
+        for len in [3, 4, 9, 11, 31, 33, 37, 39, 100] {
+            let mut datagram = vec![0xA5u8; len];
+            datagram[0..2].copy_from_slice(&TYPE_KEEPALIVE.to_be_bytes());
+            match SrtlaPacket::parse(&datagram) {
+                Ok(SrtlaPacket::Keepalive(keepalive)) => {
+                    assert_eq!(keepalive.raw(), &datagram[..]);
+                    assert_eq!(keepalive.timestamp(), None, "{len} bytes");
+                    assert_eq!(keepalive.stats(), None, "{len} bytes");
+                }
+                other => panic!("KEEPALIVE of {len} bytes must parse, got {other:?}"),
             }
-            assert!(
-                SrtlaPacket::parse(&datagram).is_err(),
-                "KEEPALIVE of {len} bytes must not parse"
-            );
+        }
+        for datagram in [&[][..], &[0x90][..]] {
+            assert!(SrtlaPacket::parse(datagram).is_err());
         }
     }
 
     #[test]
     fn reg_fmt_03_keepalive_32_is_echoed_like_the_other_forms() {
-        // `docs/SRTLA.md` lists 2, 10, 32 and 38 bytes as valid KEEPALIVEs.
+        // A receiver may pad a KEEPALIVE to 32 bytes; the timestamp stays.
         let mut datagram = [0u8; 32];
         datagram[0..2].copy_from_slice(&TYPE_KEEPALIVE.to_be_bytes());
         datagram[2..10].copy_from_slice(&7u64.to_be_bytes());

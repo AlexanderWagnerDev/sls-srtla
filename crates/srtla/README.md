@@ -104,13 +104,13 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | ERR-02 | Datagram < 16 bytes is dropped | `reg_02_short_datagrams_are_dropped`, `reg_data_02_short_srt_data_is_not_forwarded` |
 | FMT-01 | REG1 of another length creates no group | `reg_fmt_01_reg1_with_wrong_length_creates_no_group`, `reg_fmt_01_reg1_roundtrip`, `reg_fmt_01_reg1_wrong_length_is_rejected` |
 | FMT-02/08 | REG2 of another length: no link, no REG3 | `reg_fmt_02_reg2_with_wrong_length_is_ignored`, `reg_fmt_02_reg2_roundtrip`, `reg_fmt_02_reg2_wrong_length_is_rejected` |
-| FMT-03 | KEEPALIVE echoed, never normalised | `reg_fmt_03_keepalive_forms_roundtrip`, `reg_fmt_03_keepalive_wrong_length_is_rejected`, `reg_ka_03_keepalive_echo_is_byte_identical` |
+| FMT-03 | KEEPALIVE echoed, never normalised | `reg_fmt_03_keepalive_forms_roundtrip`, `reg_ka_03_keepalive_echo_is_byte_identical` |
 | FMT-04 | A receiver never sends REG_NAK | `reg_fmt_04_reg_nak_is_never_sent`, `reg_fmt_04_reg_nak_is_recognised` |
 | FMT-05 | ACK reserved is `0x0000` | `reg_fmt_05_ack_reserved_field_is_zero` |
 | FMT-06 | ACK is exactly `4 + 4·N`, N = 1..10 | `reg_fmt_06_ack_length_is_4_plus_4n`, `reg_fmt_06_ack_with_misaligned_length_is_rejected`, `reg_fmt_06_ack_with_zero_or_eleven_sequences_is_rejected` |
 | FMT-07 | KEEPALIVE timestamp never changes behaviour | `reg_fmt_07_keepalive_timestamp_does_not_change_behaviour`, `reg_fmt_07_keepalive_timestamp_is_opaque` |
 | EXT-01 | Extended stats only after length/magic/version | `reg_ext_01_stats_require_magic_and_version` |
-| REG-05 | Unknown receiver ID gets REG_NGP | `reg_05_reg2_before_reg1_gets_reg_ngp`, `reg_05_unknown_id_from_registered_address_gets_reg_ngp` |
+| REG-05 | Unknown receiver ID gets REG_NGP | `reg_05_reg2_before_reg1_gets_reg_ngp`, `reg_05_unknown_id_from_a_pending_address_gets_reg_ngp`, `reg_05_unknown_id_from_registered_address_gets_reg_ngp` |
 | REG-07 | Known ID from unknown address: add link, REG3 | `reg_07_reg2_with_known_id_adds_link_and_answers_reg3` |
 | REG-08 | Already in group: REG3 again, no duplicate | `reg_08_repeated_reg2_answers_reg3_without_duplicate_link` |
 | REG-09 | REG1 from registered address gets REG_ERR | `reg_09_reg1_from_registered_address_gets_reg_err` |
@@ -120,8 +120,8 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | TMO-01 | Link removed after the timeout | `reg_tmo_01_link_is_removed_after_timeout` |
 | TMO-01 | KEEPALIVE and SRT datagrams count as activity | `reg_tmo_01_keepalive_counts_as_activity`, `reg_tmo_01_srt_datagram_counts_as_activity` |
 | TMO-03 | Last link gone removes the group | `reg_tmo_03_group_is_removed_when_last_link_is_gone` |
-| TMO-04 | Pending group expires in the 4..10 s range | `reg_tmo_04_pending_group_expires`, `reg_tmo_04_pending_group_survives_just_under_timeout`, `reg_tmo_06_default_pending_timeout_is_within_spec` |
-| KA-02 | KEEPALIVE answered on the same link | `reg_ka_02_keepalive_is_answered_on_the_same_link` |
+| TMO-04 | Pending group expires in the 4..10 s range | `reg_tmo_04_pending_group_expires`, `reg_tmo_04_pending_group_survives_just_under_timeout`, `reg_tmo_04_repeated_reg1_repeats_the_same_reg2`, `reg_tmo_04_repeated_reg1_finds_an_earlier_attempt`, `reg_tmo_04_reg1_with_another_sender_id_keeps_the_first_group`, `reg_tmo_06_default_pending_timeout_is_within_spec` |
+| KA-02 | KEEPALIVE answered on the same link | `reg_ka_02_keepalive_is_answered_on_the_same_link`, `reg_ka_02_keepalive_of_any_length_is_echoed_and_counts_as_activity`, `reg_ka_02_keepalive_of_unknown_length_is_accepted_but_opaque` |
 | KA-03 | KEEPALIVE echoed byte for byte | `reg_ka_03_keepalive_echo_is_byte_identical` |
 | KA (OBS) | Unregistered KEEPALIVE gets no answer | `reg_ka_unregistered_keepalive_is_not_answered` |
 | DATA-02 | SRT data forwarded byte for byte | `reg_data_02_srt_data_is_forwarded_unchanged`, `reg_data_02_srt_control_from_sender_is_forwarded` |
@@ -137,9 +137,9 @@ live next to the code; `udp_*` tests are in `tests/udp_loopback.rs`.
 | ACK (SRT) | Sequence is bytes 0..3 with the top bit masked | `reg_ack_sequence_masks_top_bit` |
 | SEC-01 | Group ID never logged in readable form | `reg_sec_01_group_id_is_redacted_in_debug_output` |
 | SEC-02 | ID comparison constant-time | `reg_sec_02_id_comparison_is_constant_time_over_all_bytes` |
-| SEC-04 | Pending groups per source bounded | `reg_sec_04_pending_group_per_source_is_replaced`, `reg_groups_are_bounded` |
+| SEC-04 | Pending groups bounded | `reg_sec_04_pending_groups_of_one_source_are_bounded`, `reg_groups_are_bounded` |
 | SEC-05 | Links per group limited, at least 8 accepted | `reg_sec_05_at_least_eight_links_are_accepted`, `reg_sec_05_links_per_group_are_limited`, `udp_links_per_group_are_limited` |
-| SEC-06 | Registration rate limited per source IP | `reg_sec_06_registration_rate_is_limited_per_source_ip`, `reg_sec_06_registration_rate_refills`, `udp_registration_is_rate_limited_per_source_ip` |
+| SEC-06 | Registration rate limited per source IP | `reg_sec_06_registration_rate_is_limited_per_source_ip`, `reg_sec_06_registration_rate_refills`, `reg_sec_06_reg2_is_limited_per_source_ip`, `reg_sec_06_refused_reg1_counts_towards_the_limit`, `reg_sec_06_leaves_room_for_several_eight_link_senders_behind_one_nat`, `udp_registration_is_rate_limited_per_source_ip` |
 | SEC-07 | Answer never longer than the request | `reg_sec_07_answers_are_not_longer_than_requests` |
 | §8 | Groups bounded | `reg_groups_are_bounded`, `reg_groups_are_bounded_when_established` |
 | §10 | IPv4 and IPv6 links in one group | `reg_v4_and_v6_links_can_join_one_group` |
@@ -225,25 +225,29 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
 
 - **Link timeout default.** 10 s: TMO-01 requires at least 4 s and TMO-05
   recommends at least 10 s. It is configurable.
-- **One pending group per source address.** A second REG1 from the same address
-  replaces the earlier pending group (still bounded by `max_groups`).
+- **Second REG1 from a pending address.** With the same sender ID it gets the
+  same REG2 again and the group a new deadline, so a late first REG2 stays
+  valid. With another sender ID it gets a second group; the first one stays
+  until its deadline (TMO-04). Both are bounded by the REG1 rate and
+  `max_groups`.
 - **Pending group completed by SRT data.** The [INF] rule "pending until an SRT
   data packet or a REG2 arrives" is implemented as: SRT data from the REG1
   source registers that address and establishes the group
   (`reg_pending_group_is_completed_by_srt_data`). Only data packets do this,
   not SRT control.
-- **KEEPALIVE lengths.** Only the documented 2, 10 and 38-byte forms are
-  accepted. Any other length is dropped and does not count as activity.
+- **KEEPALIVE lengths.** Any length from 2 bytes is echoed and counts as
+  activity (KA-02, TMO-01). A timestamp is read only from 10, 32 and 38 bytes.
 - **REG_NAK received.** Dropped; it is reserved and has no semantics.
 - **Upstream SRT data.** Only SRT control packets from the endpoint are fanned
   out (`reg_data_upstream_srt_data_is_not_fanned_out`). Reverse-direction SRT
   data is not described by the specification.
-- **REG2 sender ID.** Not validated against the group; the 128-bit receiver ID
-  is the group secret.
+- **REG2 sender ID.** Both halves of the group ID must match. A wrong half gets
+  REG_NGP, like an unknown group.
 - **Link activity.** Any forwarded SRT datagram of at least 16 bytes (data or
   control) or a KEEPALIVE refreshes a link. REG1/REG2 do not.
-- **Rate limiting** applies to REG1 (group creation). Link additions are bounded
-  by `max_links_per_group` instead.
+- **Rate limiting** applies to every REG1 and REG2, whatever the answer would
+  be. REG2 has its own budget, eight times the configured REG1 one, so an
+  8-link sender with probes and several senders behind one NAT fit.
 - **Randomness failure.** If `getrandom` fails, the REG1 is not answered rather
   than creating a group with a weak ID.
 - **Constant-time comparison.** `ReceiverId::eq` folds over all 128 bytes with

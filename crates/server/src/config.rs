@@ -276,11 +276,11 @@ pub struct SrtlaReceiverConfig {
     /// A group created by REG1 is dropped after this long without REG2 or data.
     #[serde(with = "crate::duration")]
     pub group_timeout: Duration,
-    /// Registration tokens one source IP may spend at once.
+    /// REG1 packets one source IP may send at once; eight times that for REG2.
     pub reg_burst: u32,
-    /// Registration tokens one source IP regains per second.
+    /// REG1 packets one source IP regains per second; eight times that for REG2.
     pub reg_per_sec: u32,
-    /// Slots in the registration rate table.
+    /// Slots in each registration rate table.
     pub max_rate_sources: usize,
     /// Throttle SRTLA ACKs on links that reorder or duplicate more than their
     /// peers, from local measurements only.
