@@ -28,6 +28,9 @@ pub enum PublisherAuth {
         takeover: i32,
         /// Passphrase to set on the accepted socket, if the stream requires one.
         passphrase: Option<String>,
+        /// The stream definition from the snapshot this handshake authenticated
+        /// against, including the passphrase revision it used.
+        stream: StreamDef,
     },
     /// Unknown key. Reject with 403; do not reveal whether the stream exists.
     UnknownKey,
@@ -303,6 +306,7 @@ impl Auth {
             publisher_alias_id,
             takeover: stream.takeover,
             passphrase,
+            stream: stream.clone(),
         }
     }
 

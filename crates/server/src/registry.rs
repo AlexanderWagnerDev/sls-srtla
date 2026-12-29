@@ -765,6 +765,27 @@ impl Registry {
         true
     }
 
+    /// Kick the live publisher of a stream when it authenticated with a
+    /// passphrase revision other than `current_enc`.
+    pub fn kick_publisher_stale_passphrase(
+        &self,
+        stream_id: i64,
+        current_enc: Option<&[u8]>,
+    ) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        if p.passphrase_enc.as_deref() == current_enc {
+            return false;
+        }
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Kick the live publisher of a stream only if it authenticated with
     /// `passphrase_enc`, the encrypted revision that was revoked.
     pub fn kick_publisher_passphrase(&self, stream_id: i64, passphrase_enc: Option<&[u8]>) -> bool {
@@ -1270,6 +1291,13 @@ mod tests {
             !replacement.kick.load(Ordering::Relaxed),
             "a replacement authenticated with the new passphrase must stay"
         );
+        assert!(
+            !r.kick_publisher_stale_passphrase(1, Some(&new_enc)),
+            "a publisher already on the current revision is stale only against another one"
+        );
+        r.set_publisher(&e, Arc::clone(&old));
+        assert!(r.kick_publisher_stale_passphrase(1, Some(&new_enc)));
+        assert!(old.kick.load(Ordering::Relaxed));
     }
 
     #[test]

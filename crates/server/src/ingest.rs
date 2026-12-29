@@ -154,8 +154,7 @@ impl PublisherGate {
 
         match self.auth.publisher(resource, peer_ip, Instant::now()) {
             PublisherAuth::Accepted {
-                stream_id,
-                publisher_key,
+                stream,
                 publisher_alias_id,
                 takeover,
                 passphrase,
@@ -163,7 +162,7 @@ impl PublisherGate {
             } => {
                 // Re-check against the registry: the snapshot may be older than the
                 // registry state, and a conflict must not be resolved by luck.
-                let entry = self.registry.entry(stream_id, &publisher_key);
+                let entry = self.registry.entry(stream.id, &stream.publisher_key);
                 // The handshake holds an `ingest.max_streams` slot from here
                 // until its publisher is registered or its connection closed.
                 let takeover = match self.registry.claim_publisher_slot(
@@ -178,28 +177,19 @@ impl PublisherGate {
                     SlotClaim::Full => return Err(RejectReason::TooManyRequests),
                     SlotClaim::Granted(t) => t == Takeover::Replace,
                 };
-                let snapshot = self.auth.snapshot();
-                let Some(stream) = snapshot
-                    .stream_by_publisher_indexed(&publisher_key)
-                    .filter(|s| s.active)
-                    .cloned()
-                else {
-                    self.registry.release_publisher_slot(info.socket);
-                    return Err(RejectReason::NotFound);
-                };
                 // Bind the group's port to the stream only after the handshake
                 // is accepted below, so a refused key exchange or latency check
                 // cannot leave stale link statistics behind.
                 Ok(AcceptedPublisher {
+                    display_key: if via_srtla {
+                        format!("srtla:{}", stream.publisher_key)
+                    } else {
+                        stream.publisher_key.clone()
+                    },
                     stream,
                     peer_ip,
                     takeover,
                     passphrase,
-                    display_key: if via_srtla {
-                        format!("srtla:{publisher_key}")
-                    } else {
-                        publisher_key
-                    },
                     publisher_alias_id,
                     via_srtla,
                     loopback_port,

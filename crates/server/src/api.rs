@@ -1497,29 +1497,27 @@ async fn patch_stream(
     } else {
         None
     };
-    state
-        .shared
-        .store
-        .update_stream(
-            id,
-            body.name.as_ref().map(|v| v.as_deref()),
-            body.description.as_ref().map(|v| v.as_deref()),
-            body.max_bitrate_kbps,
-            body.max_players,
-            body.takeover,
-            passphrase_update,
-            secrets.as_ref(),
-        )
-        .map_err(store_problem)?;
+    let update_result = state.shared.store.update_stream(
+        id,
+        body.name.as_ref().map(|v| v.as_deref()),
+        body.description.as_ref().map(|v| v.as_deref()),
+        body.max_bitrate_kbps,
+        body.max_players,
+        body.takeover,
+        passphrase_update,
+        secrets.as_ref(),
+    );
     state.shared.auth.reload(state.shared.store.snapshot());
-    // A changed passphrase revokes only publishers that authenticated with the
-    // previous encrypted revision; a replacement using the new one stays up.
-    if passphrase_changed {
+    // Reconcile the live publisher with the committed revision even when the
+    // store reload failed or an identical PATCH retried after a failed reload.
+    let snapshot = state.shared.auth.snapshot();
+    if let Some(current) = snapshot.streams().iter().find(|s| s.id == id) {
         state
             .shared
             .registry
-            .kick_publisher_passphrase(id, old_passphrase_enc.as_deref());
+            .kick_publisher_stale_passphrase(id, current.passphrase_enc.as_deref());
     }
+    update_result.map_err(store_problem)?;
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
         .streams()
@@ -3562,6 +3560,21 @@ mod tests {
         assert!(
             !publisher.kick.load(std::sync::atomic::Ordering::Relaxed),
             "re-sending the same passphrase must not disconnect the publisher"
+        );
+        let stale = test_publisher_session(id, "live_pass_same", None, Some(vec![9, 9, 9]));
+        shared.registry.set_publisher(&entry, Arc::clone(&stale));
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            r#"{"passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            stale.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "a publisher on a revoked revision is kicked even when the retry changes nothing"
         );
     }
 
