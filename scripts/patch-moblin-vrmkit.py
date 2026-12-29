@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Patch the VRMKit checkout Moblin resolves so it builds with a newer Swift.
 
-Two upstream problems, both in VRMKit at the revision Moblin pins:
+Three upstream problems, all in VRMKit at the revision Moblin pins:
 
 1. ``Optional.map`` is ambiguous with SwiftUI's ``Gesture.map`` in
    ``GLTFSceneBuilder.swift``.
 2. ``GLTFEntityLoader.defaultShaders`` is main-actor isolated, but it is used as
    a default argument in nonisolated contexts. The test build uses no shaders.
+3. The compound SIMD expression in ``GLTFAssetReader.restBounds`` exceeds the
+   Swift type checker's time budget. Rewrite it as an explicit loop with
+   intermediate values.
 
 Moblin and VRMKit are pinned, so the exact lines are stable. The script fails
 when the ``Optional.map`` line is gone instead of patching blind.
@@ -28,6 +31,44 @@ SKELETON_NEW = """let skeleton: MeshResource.Skeleton?
 
 SHADERS_OLD = "[any GLTFMaterialShader] = GLTFEntityLoader.defaultShaders"
 SHADERS_NEW = "[any GLTFMaterialShader] = []"
+
+READER = "Sources/VRMKitRuntime/GLTFAssetReader.swift"
+
+REST_BOUNDS_OLD = """        return GLTFBounds(enclosing: positions.indices.lazy.map { index in
+            let weights = influences.weights[index]
+            // The deformation leaves a vertex no joint drives where it was authored.
+            guard weights.sum() > 0 else { return positions[index] }
+            let joints = influences.joints[index]
+            let position = SIMD4(positions[index], 1)
+            let rested = jointMatrices[Int(joints.x)] * position * weights.x
+                + jointMatrices[Int(joints.y)] * position * weights.y
+                + jointMatrices[Int(joints.z)] * position * weights.z
+                + jointMatrices[Int(joints.w)] * position * weights.w
+            return SIMD3(rested.x, rested.y, rested.z)
+        })"""
+
+REST_BOUNDS_NEW = """        var bounds: [SIMD3<Float>] = []
+        bounds.reserveCapacity(positions.count)
+        for index in positions.indices {
+            let weights = influences.weights[index]
+            // The deformation leaves a vertex no joint drives where it was authored.
+            guard weights.sum() > 0 else {
+                bounds.append(positions[index])
+                continue
+            }
+            let joints = influences.joints[index]
+            let position: SIMD4<Float> = SIMD4(positions[index], 1)
+            let wx = weights.x
+            let wy = weights.y
+            let wz = weights.z
+            let ww = weights.w
+            var rested = jointMatrices[Int(joints.x)] * position * wx
+            rested += jointMatrices[Int(joints.y)] * position * wy
+            rested += jointMatrices[Int(joints.z)] * position * wz
+            rested += jointMatrices[Int(joints.w)] * position * ww
+            bounds.append(SIMD3<Float>(rested.x, rested.y, rested.z))
+        }
+        return GLTFBounds(enclosing: bounds)"""
 
 
 def replace(path, pairs):
@@ -69,6 +110,29 @@ def main(root: str, skip_missing: bool = False) -> int:
                     os.path.join(dirpath, name), [(SHADERS_OLD, SHADERS_NEW)]
                 )
     print(f"{shaders} file(s): default shaders replaced for the test build")
+
+    reader = os.path.join(root, READER)
+    if not os.path.exists(reader):
+        if not skip_missing:
+            print(f"{reader}: not found", file=sys.stderr)
+            return 1
+        print(f"{reader}: not found, rest bounds patch skipped")
+    else:
+        with open(reader, encoding="utf-8") as f:
+            text = f.read()
+        if REST_BOUNDS_NEW in text:
+            print(f"{reader}: rest bounds already simplified, skipped")
+        elif REST_BOUNDS_OLD in text:
+            replace(reader, [(REST_BOUNDS_OLD, REST_BOUNDS_NEW)])
+            print(f"{reader}: rest bounds expression simplified for the type checker")
+        elif skip_missing:
+            print(f"{reader}: rest bounds patch no longer applies, skipped")
+        else:
+            print(
+                f"{reader}: the expected rest bounds expression is gone; update the patch",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
