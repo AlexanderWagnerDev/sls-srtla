@@ -149,6 +149,15 @@ impl PlayerGate {
         if entry.state() != StreamState::Live {
             return None;
         }
+        // The hook may have authenticated an older snapshot; a key revoked before
+        // this point must not open a session.
+        let snapshot = self.auth.snapshot();
+        if snapshot
+            .stream_by_player_key_indexed(&accepted.player_key)
+            .is_none_or(|stream| stream.id != accepted.stream.id)
+        {
+            return None;
+        }
         self.registry.add_player(
             &entry,
             &accepted.player_key,
@@ -323,5 +332,79 @@ mod tests {
         assert_eq!(requested.clamp(bounds.0, bounds.1), 8000);
         let requested = parse_latency("x?latency=1").unwrap();
         assert_eq!(requested.clamp(bounds.0, bounds.1), 120);
+    }
+
+    #[test]
+    fn a_player_key_revoked_after_the_hook_is_not_admitted() {
+        use crate::auth::BruteForce;
+        use crate::registry::PublisherSession;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) =
+            crate::db::Store::open(&dir.path().join("egress.db"), true, false, false, None)
+                .unwrap();
+        let (id, _) = store
+            .create_stream("live_egress", None, None, None, None, 1, None, None)
+            .unwrap();
+        let (player, _) = crate::db::PlayerKey::generated(store.hasher(), "play_egress").unwrap();
+        store.set_player_keys(id, &[player]).unwrap();
+        let bf = || BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60));
+        let auth = Arc::new(Auth::new(store.snapshot(), None, bf(), bf(), bf()));
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(id, "live_egress");
+        registry.set_publisher(
+            &entry,
+            Arc::new(PublisherSession {
+                stream_id: id,
+                publisher_key: "live_egress".into(),
+                peer_ip: "127.0.0.1".parse().unwrap(),
+                started: Instant::now(),
+                worker: 0,
+                via_srtla: false,
+                bytes_received: AtomicU64::new(0),
+                packets_received: AtomicU64::new(0),
+                rtt_ms: AtomicU64::new(0),
+                latency_ms: None,
+                kick: AtomicBool::new(false),
+                bitrate: crate::stats::BitrateWindow::default(),
+                srt: crate::stats::SrtReceive::default(),
+            }),
+        );
+        let gate = PlayerGate::new(
+            Arc::clone(&auth),
+            Arc::clone(&registry),
+            10,
+            1000,
+            100,
+            8000,
+            10,
+        );
+        let stream = Arc::new(
+            store
+                .snapshot()
+                .stream_by_publisher_indexed("live_egress")
+                .unwrap()
+                .clone(),
+        );
+        let accepted = AcceptedPlayer {
+            stream,
+            player_key: "play_egress".into(),
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            latency_ms: 1000,
+        };
+        let first = gate.admit(&accepted, 0).expect("the live key is admitted");
+        registry.remove_player(&entry, &first);
+        store.delete_player(id, "play_egress").unwrap();
+        auth.reload(store.snapshot());
+        assert!(
+            gate.admit(&accepted, 0).is_none(),
+            "a player key revoked after the hook must not open a session"
+        );
     }
 }

@@ -33,6 +33,8 @@ pub struct AcceptedPublisher {
     pub takeover: bool,
     pub passphrase: Option<String>,
     pub display_key: String,
+    /// Row id of the legacy publisher alias used to authenticate, if any.
+    pub publisher_alias_id: Option<i64>,
     /// True when the publisher arrived through the internal SRTLA listener;
     /// its socket uses the bonded reorder hold floor.
     pub via_srtla: bool,
@@ -146,6 +148,7 @@ impl PublisherGate {
             PublisherAuth::Accepted {
                 stream_id,
                 publisher_key,
+                publisher_alias_id,
                 takeover,
                 passphrase,
                 ..
@@ -168,7 +171,11 @@ impl PublisherGate {
                     SlotClaim::Granted(t) => t == Takeover::Replace,
                 };
                 let snapshot = self.auth.snapshot();
-                let Some(stream) = snapshot.stream_by_publisher(&publisher_key).cloned() else {
+                let Some(stream) = snapshot
+                    .stream_by_publisher_indexed(&publisher_key)
+                    .filter(|s| s.active)
+                    .cloned()
+                else {
                     self.registry.release_publisher_slot(info.socket);
                     return Err(RejectReason::NotFound);
                 };
@@ -185,6 +192,7 @@ impl PublisherGate {
                     } else {
                         publisher_key
                     },
+                    publisher_alias_id,
                     via_srtla,
                     loopback_port,
                     negotiated_latency_ms: None,
@@ -342,6 +350,16 @@ impl Ingest {
                     );
                 }
             }
+            if !publisher_still_current(&self.gate.auth.snapshot(), &accepted) {
+                tracing::info!(
+                    peer = %accepted.peer_ip,
+                    stream = accepted.stream.id,
+                    "publisher credential changed before accept; closing the connection"
+                );
+                self.gate.release_slot(socket.as_raw());
+                let _ = socket.close();
+                continue;
+            }
             if let Some(port) = accepted.loopback_port {
                 self.gate.bind_stream(port, accepted.stream.id);
             }
@@ -354,6 +372,19 @@ impl Ingest {
     pub fn gate(&self) -> &Arc<PublisherGate> {
         &self.gate
     }
+}
+
+/// Whether the stream and the alias used by a hook result are still current.
+fn publisher_still_current(
+    snapshot: &crate::db::AuthSnapshot,
+    accepted: &AcceptedPublisher,
+) -> bool {
+    snapshot
+        .stream_by_publisher_indexed(&accepted.stream.publisher_key)
+        .is_some_and(|s| s.id == accepted.stream.id && s.active)
+        && accepted.publisher_alias_id.is_none_or(|alias_id| {
+            snapshot.has_legacy_publisher_alias(accepted.stream.id, alias_id)
+        })
 }
 
 /// Build the publisher session record a worker needs.
@@ -449,5 +480,47 @@ mod tests {
             seen.insert(worker_of(&format!("live_test_{i}"), 8));
         }
         assert!(seen.len() > 4, "FNV distributes poorly: {seen:?}");
+    }
+
+    #[test]
+    fn a_publisher_handshake_is_rechecked_against_the_current_snapshot() {
+        let stream = StreamDef {
+            id: 1,
+            publisher_key: "live_test".into(),
+            name: None,
+            description: None,
+            stats_key_hash: "0".repeat(64),
+            stats_key_hint: "sts_".into(),
+            passphrase_enc: None,
+            max_bitrate_kbps: None,
+            max_players: None,
+            takeover: 1,
+            active: true,
+            player_keys: Vec::new(),
+        };
+        let accepted = AcceptedPublisher {
+            stream: stream.clone(),
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            takeover: false,
+            passphrase: None,
+            display_key: "live_test".into(),
+            publisher_alias_id: Some(7),
+            via_srtla: false,
+            loopback_port: None,
+            negotiated_latency_ms: None,
+        };
+        let alias = "a".repeat(64);
+        let current = crate::db::AuthSnapshot::default()
+            .with_streams(vec![stream.clone()])
+            .with_legacy_publisher_aliases(true, vec![(1, 7, alias.clone())]);
+        assert!(publisher_still_current(&current, &accepted));
+        let alias_revoked = crate::db::AuthSnapshot::default()
+            .with_streams(vec![stream.clone()])
+            .with_legacy_publisher_aliases(true, Vec::new());
+        assert!(!publisher_still_current(&alias_revoked, &accepted));
+        let stream_revoked = crate::db::AuthSnapshot::default()
+            .with_streams(Vec::new())
+            .with_legacy_publisher_aliases(true, vec![(1, 7, alias)]);
+        assert!(!publisher_still_current(&stream_revoked, &accepted));
     }
 }

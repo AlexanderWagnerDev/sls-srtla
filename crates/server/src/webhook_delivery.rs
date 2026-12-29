@@ -12,9 +12,10 @@
 //! would add a large dependency tree for a diagnostic channel, and the deployment
 //! guide says to point webhooks at a local relay when TLS is required. A webhook
 //! URL must therefore be `http://` unless the build enables the `tls` feature,
-//! which is not implemented — the API rejects `https://` with a clear message
+//! which is not implemented â€” the API rejects `https://` with a clear message
 //! rather than silently never delivering.
 
+use crate::db::Store;
 use crate::webhooks::{self, Delivery, Event};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use http_body_util::Full;
@@ -80,8 +81,9 @@ impl WebhookHandle {
                 return;
             }
         };
-        for (url, secret) in subscriptions {
+        for (subscription_id, url, secret) in subscriptions {
             let delivery = Delivery {
+                subscription_id,
                 event: event.clone(),
                 body: body.clone(),
                 url,
@@ -122,7 +124,7 @@ impl WebhookHandle {
 ///
 /// # Errors
 /// Fails when the thread cannot be created.
-pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> {
+pub fn spawn(queue: usize, store: Arc<Store>, timeout: Duration) -> std::io::Result<WebhookHandle> {
     let (tx, rx) = crossbeam_channel::bounded(queue.max(16));
     let counters = Arc::new(WebhookCounters::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -130,7 +132,7 @@ pub fn spawn(queue: usize, timeout: Duration) -> std::io::Result<WebhookHandle> 
     let worker_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("webhooks".into())
-        .spawn(move || run(rx, worker_counters, worker_stop, timeout))?;
+        .spawn(move || run(rx, store, worker_counters, worker_stop, timeout))?;
     Ok(WebhookHandle {
         tx,
         counters,
@@ -175,6 +177,7 @@ impl Drain {
 
 fn run(
     rx: Receiver<Delivery>,
+    store: Arc<Store>,
     counters: Arc<WebhookCounters>,
     stop: Arc<AtomicBool>,
     timeout: Duration,
@@ -231,6 +234,10 @@ fn run(
             if drain.expired() {
                 // Left for `drained` to count; no request starts after the deadline.
                 pending.push((now, delivery));
+                continue;
+            }
+            if !store.webhook_active(delivery.subscription_id) {
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let result = rt.block_on(send_within(&client, &delivery, timeout, &drain));
@@ -372,7 +379,7 @@ mod tests {
     #[test]
     fn an_event_without_subscribers_queues_nothing() {
         let (_dir, store) = store();
-        let handle = spawn(16, Duration::from_secs(1)).unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_secs(1)).unwrap();
         handle.publish(
             &store,
             Event::new(webhooks::EventKind::StreamLive, Some("x".into()), Some(1)),
@@ -407,7 +414,7 @@ mod tests {
                 Some("topsecret"),
             )
             .unwrap();
-        let handle = spawn(16, Duration::from_secs(5)).unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_secs(5)).unwrap();
         handle.publish(
             &store,
             Event::new(
@@ -463,7 +470,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let handle = Arc::new(spawn(16, Duration::from_secs(5)).unwrap());
+        let handle = Arc::new(spawn(16, Arc::clone(&store), Duration::from_secs(5)).unwrap());
         let other_owner = Arc::clone(&handle);
         handle.publish(
             &store,
@@ -488,6 +495,7 @@ mod tests {
         };
         let event = Event::new(webhooks::EventKind::ServerShutdown, None, None);
         let delivery = Delivery {
+            subscription_id: 1,
             body: Vec::new(),
             event,
             url: "http://127.0.0.1:1/hook".into(),
@@ -523,7 +531,7 @@ mod tests {
         store
             .create_webhook(&format!("http://{addr}/hook"), &["*".to_string()], None)
             .unwrap();
-        let handle = spawn(16, Duration::from_secs(60)).unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_secs(60)).unwrap();
         for _ in 0..3 {
             handle.publish(
                 &store,
@@ -550,7 +558,7 @@ mod tests {
         store
             .create_webhook("http://127.0.0.1:1/hook", &["*".to_string()], None)
             .unwrap();
-        let handle = spawn(16, Duration::from_millis(200)).unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_millis(200)).unwrap();
         handle.publish(
             &store,
             Event::new(webhooks::EventKind::StreamOffline, None, None),
@@ -574,7 +582,7 @@ mod tests {
         store
             .create_webhook("http://127.0.0.1:1/hook", &["*".to_string()], None)
             .unwrap();
-        let handle = spawn(16, Duration::from_millis(50)).unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_millis(50)).unwrap();
         for _ in 0..10_000 {
             handle.publish(
                 &store,
@@ -585,5 +593,72 @@ mod tests {
         assert_eq!(queued, 10_000);
         assert!(dropped > 0, "a full queue must drop and count");
         handle.shutdown();
+    }
+
+    #[test]
+    fn a_deleted_subscription_receives_no_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&requests);
+        let running = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !running.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+                        );
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let (_dir, store) = store();
+        let id = store
+            .create_webhook(
+                &format!("http://{addr}/hook"),
+                &["stream.live".to_string()],
+                None,
+            )
+            .unwrap();
+        let handle = spawn(16, Arc::clone(&store), Duration::from_millis(200)).unwrap();
+        handle.publish(
+            &store,
+            Event::new(webhooks::EventKind::StreamLive, None, None),
+        );
+        // Wait for the first attempt, which answers 500 and would retry in 2 s.
+        for _ in 0..100 {
+            if requests.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        store.delete_webhook(id).unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            1,
+            "a deleted webhook must not receive a retry"
+        );
+        let (queued, delivered, failed, dropped) = handle.counters().snapshot();
+        assert_eq!(queued, 1);
+        assert_eq!(delivered, 0);
+        assert_eq!(failed, 0);
+        assert_eq!(dropped, 1);
+        handle.shutdown();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 }

@@ -11,6 +11,18 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Shutdown keeps `/healthz` and `/readyz` reporting `draining` during the grace
+  period; refused SLS imports and cross-role SLS credentials leave the database
+  clean; new databases and pre-import backups are owner-only on Unix; player
+  revocation and exit-delay cleanup, publisher handshakes, SRTLA group quotas
+  and link source validation, audit-log limits, deleted webhook deliveries,
+  media key lookups, pinned CI tool installs and Android staging names are
+  hardened. Configuration adds `srtla.receiver.max_groups_per_source` (default
+  64) and rejects cross-role SLS import conflicts even without compatibility
+  aliases.
+
 ## [0.1.5] - 2026-12-27
 
 ### Added

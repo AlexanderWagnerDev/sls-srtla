@@ -71,7 +71,8 @@ check_struct_keys EgressConfig listen backlog latency_ms min_latency_ms \
   max_latency_ms max_players_per_stream max_players_total \
   slow_player_drop_ratio slow_player_window
 check_struct_keys SrtlaConfig enabled listen receiver internal_port log_links
-check_struct_keys SrtlaReceiverConfig max_links_per_group max_groups link_timeout \
+check_struct_keys SrtlaReceiverConfig max_links_per_group max_groups \
+  max_groups_per_source link_timeout \
   group_timeout reg_burst reg_per_sec max_rate_sources ack_throttle
 check_struct_keys ApiConfig listen rate_limit rate_limit_stats \
   trust_forwarded_for player_key_as_stats_key max_body_bytes

@@ -261,7 +261,7 @@ jobs:
 
       # DEPENDENCY-POLICY §4: an SBOM ships next to the licenses.
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx --locked
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
 
       - name: SBOM
         run: |

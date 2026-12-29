@@ -184,6 +184,7 @@ matching caller and rejects a wrong one and an unencrypted one.
 |---|---|---|
 | `max_links_per_group` | `32` | Mandatory limit (`SEC-05`). The registry wants at least 8 accepted (`REG-17`). |
 | `max_groups` | `1024` | Group table limit, pending and established together (`SEC-04`). |
+| `max_groups_per_source` | `64` | Groups one source IP may own, pending and established together. A source above its quota cannot create a group or evict another sender's pending one. |
 | `link_timeout` | `"10s"` | A link without traffic for this long is removed. At least 4 s is required (`TMO-01`), at least 10 s recommended (`TMO-05`); shorter values are rejected at startup. |
 | `group_timeout` | `"10s"` | Same for a group created by REG1 but never joined (`TMO-04`, `TMO-06`). Also at least 4 s. |
 | `reg_burst` | `16` | Registration burst per source IP (`SEC-06` is a MUST, so 0 is rejected). |
@@ -369,4 +370,5 @@ Startup fails when any of these is violated. They are not warnings:
 - `shutdown_grace` must not exceed 120 s.
 - `database.path` must not be empty.
 - `[srtla.receiver]`: `link_timeout` and `group_timeout` at least 4 s,
-  `max_links_per_group`, `max_groups`, `reg_burst` and `reg_per_sec` above zero.
+  `max_links_per_group`, `max_groups`, `max_groups_per_source`, `reg_burst` and
+  `reg_per_sec` above zero.

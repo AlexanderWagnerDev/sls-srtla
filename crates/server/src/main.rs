@@ -280,12 +280,13 @@ fn main() -> std::process::ExitCode {
     }
 
     tracing::info!("shutting down");
+    // The HTTP task stays alive while the server drains, so /healthz and
+    // /readyz can report draining during shutdown_grace.
+    srv.shutdown();
+    let _ = maintenance.join();
     rt.block_on(async {
         api_handle.abort();
     });
-    srv.request_stop();
-    srv.shutdown();
-    let _ = maintenance.join();
     rt.shutdown_timeout(Duration::from_secs(2));
     // Requests were still answered while the server drained.
     if !store.audit().flush() {

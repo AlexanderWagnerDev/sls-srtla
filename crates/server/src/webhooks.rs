@@ -114,6 +114,7 @@ impl Event {
 /// One delivery attempt's state.
 #[derive(Debug, Clone)]
 pub struct Delivery {
+    pub subscription_id: i64,
     pub event: Event,
     /// Serialised body, computed once so retries send identical bytes.
     pub body: Vec<u8>,
@@ -251,6 +252,7 @@ mod tests {
     #[test]
     fn backoff_grows_and_is_capped() {
         let make = |attempts| Delivery {
+            subscription_id: 1,
             event: Event::new(EventKind::StreamLive, None, None),
             body: Vec::new(),
             url: String::new(),

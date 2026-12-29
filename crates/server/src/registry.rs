@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Stream state.
@@ -114,6 +114,8 @@ pub struct StreamEntry {
     pub publisher: RwLock<Option<Arc<PublisherSession>>>,
     pub players: RwLock<HashMap<u64, Arc<PlayerSession>>>,
     pub last_change: RwLock<Instant>,
+    /// Set when the stream was deleted; no late handshake may publish it.
+    retired: AtomicBool,
     /// Monotonic id for player sessions.
     next_player: AtomicU64,
 }
@@ -243,6 +245,7 @@ impl Registry {
             publisher: RwLock::new(None),
             players: RwLock::new(HashMap::new()),
             last_change: RwLock::new(Instant::now()),
+            retired: AtomicBool::new(false),
             next_player: AtomicU64::new(1),
         });
         streams.insert(stream_id, Arc::clone(&entry));
@@ -300,6 +303,12 @@ impl Registry {
         let now = Instant::now();
         let mut slots = self.slots.lock();
         slots.retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+        // Accepted-but-unfinished handshakes wait at most `ttl`; bound the map
+        // anyway so a valid key cannot grow it without limit while it runs.
+        let slot_limit = max_streams.saturating_mul(2).max(64);
+        if !slots.contains_key(&socket) && slots.len() >= slot_limit {
+            return SlotClaim::Full;
+        }
         let takeover = self.takeover(entry, peer_ip, policy);
         match takeover {
             Takeover::Conflict => return SlotClaim::Conflict,
@@ -414,6 +423,9 @@ impl Registry {
         }
         let (previous, was_empty) = {
             let mut publisher = entry.publisher.write();
+            if entry.retired.load(Ordering::Acquire) {
+                return false;
+            }
             if let Some(current) = publisher.as_ref()
                 && !current.kick.load(Ordering::Relaxed)
             {
@@ -542,6 +554,11 @@ impl Registry {
             kick: std::sync::atomic::AtomicBool::new(false),
         });
         entry.players.write().insert(id, Arc::clone(&session));
+        // A tick that turned the stream Gone before this insert could not kick
+        // the new session; close that race here.
+        if entry.state() == StreamState::Gone {
+            session.kick.store(true, Ordering::Relaxed);
+        }
         drop(streams);
         self.notify(
             entry.stream_id,
@@ -629,6 +646,12 @@ impl Registry {
                 if *current == StreamState::Draining {
                     *current = StreamState::Gone;
                 }
+                drop(current);
+                if entry.state() == StreamState::Gone {
+                    for player in entry.players.read().values() {
+                        player.kick.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             let state_now = entry.state();
             let since_now = now.saturating_duration_since(*entry.last_change.read());
@@ -681,6 +704,29 @@ impl Registry {
             player.kick.store(true, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Permanently refuse new publishers for a deleted stream and kick what is
+    /// connected now. The flag stays until the stream row is reactivated.
+    pub fn retire_stream(&self, stream_id: i64) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        entry.retired.store(true, Ordering::Release);
+        if let Some(p) = entry.publisher.read().as_ref() {
+            p.kick.store(true, Ordering::Relaxed);
+        }
+        for player in entry.players.read().values() {
+            player.kick.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Clear the deletion flag after the stream row is created/reactivated.
+    pub fn reactivate_stream(&self, stream_id: i64) {
+        if let Some(entry) = self.get(stream_id) {
+            entry.retired.store(false, Ordering::Release);
+        }
     }
 
     /// No socket is left connected: every player was closed by the server.
@@ -960,11 +1006,75 @@ mod tests {
             srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
+        let player = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
         r.clear_publisher(&e);
         assert_eq!(e.state(), StreamState::Draining);
+        assert!(!player.kick.load(Ordering::Relaxed));
         std::thread::sleep(Duration::from_millis(40));
         r.tick();
         assert_eq!(e.state(), StreamState::Gone);
+        assert!(
+            player.kick.load(Ordering::Relaxed),
+            "players kept through the exit delay must be kicked when the stream is Gone"
+        );
+    }
+
+    #[test]
+    fn a_player_added_after_the_stream_is_gone_is_kicked() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        assert_eq!(e.state(), StreamState::Gone);
+        let player = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(
+            player.kick.load(Ordering::Relaxed),
+            "a session inserted after the Gone transition must not stay"
+        );
+    }
+
+    #[test]
+    fn accepted_publisher_handshakes_have_a_slot_map_bound() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let ip = "10.0.0.1".parse().unwrap();
+        let ttl = Duration::from_secs(30);
+        let limit = 1usize.saturating_mul(2).max(64);
+        for socket in 0..limit as i32 {
+            assert!(
+                matches!(
+                    r.claim_publisher_slot(&e, socket, ip, 1, 1, ttl),
+                    SlotClaim::Granted(_)
+                ),
+                "socket {socket} must be within the bound"
+            );
+        }
+        assert_eq!(
+            r.claim_publisher_slot(&e, limit as i32, ip, 1, 1, ttl),
+            SlotClaim::Full,
+            "a handshake beyond the pending slot cap is refused"
+        );
+    }
+
+    #[test]
+    fn a_retired_stream_refuses_a_new_publisher_until_reactivated() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let first = test_session();
+        r.set_publisher(&e, Arc::clone(&first));
+        assert!(r.retire_stream(1));
+        assert!(first.kick.load(Ordering::Relaxed));
+        assert!(
+            !r.try_set_publisher(&e, test_session(), "10.0.0.1".parse().unwrap(), 2),
+            "a deleted stream must refuse a late handshake"
+        );
+        r.reactivate_stream(1);
+        assert!(
+            r.try_set_publisher(&e, test_session(), "10.0.0.1".parse().unwrap(), 2),
+            "reactivating the row clears the deletion flag"
+        );
     }
 
     #[test]

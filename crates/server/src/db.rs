@@ -322,6 +322,18 @@ impl AuthSnapshot {
             .map(|target| (target.id, target.stream.as_ref()))
     }
 
+    /// Whether a legacy publisher alias row still resolves for `stream_id`.
+    ///
+    /// The accept path rechecks a hook result against this before handing the
+    /// publisher to a worker, so revoking an alias during the handshake refuses
+    /// the pending connection.
+    #[must_use]
+    pub fn has_legacy_publisher_alias(&self, stream_id: i64, alias_id: i64) -> bool {
+        self.legacy_publisher_alias_rows
+            .iter()
+            .any(|(sid, aid, _)| *sid == stream_id && *aid == alias_id)
+    }
+
     /// Resolve a legacy publisher alias for the opt-in legacy stats routes.
     /// This is gated by `legacy_stats_mode`, independent of whether
     /// aliases are accepted as publisher credentials.
@@ -659,6 +671,7 @@ pub fn check(
         sls_api_keys: 0,
     };
     if sls_import_pending {
+        ensure_sls_credentials_importable(&conn)?;
         if import_legacy_aliases {
             ensure_sls_aliases_importable(&conn)?;
         }
@@ -800,10 +813,66 @@ impl Store {
             }
         }
 
+        if !existed {
+            ensure_private_new_file(path)?;
+        }
         let conn = Connection::open(path).map_err(|source| DbError::Open {
             path: path.to_path_buf(),
             source,
         })?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(DbError::Corrupt(check));
+        }
+
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version > SCHEMA_VERSION {
+            return Err(DbError::TooNew {
+                found: user_version,
+                expected: SCHEMA_VERSION,
+            });
+        }
+
+        let mut report = OpenReport {
+            existed,
+            imported_sls: false,
+            streams: 0,
+            api_keys: 0,
+            legacy_aliases_imported: 0,
+            backup: None,
+            admin_key: None,
+        };
+
+        // An SLS database has `stream_ids` and no `schema_meta`. Check every
+        // refusal before changing anything on disk: even the persistent WAL
+        // switch and the key file are side effects a refused database must not
+        // get.
+        let has_schema_meta = table_exists(&conn, "schema_meta")?;
+        let has_sls = table_exists(&conn, "stream_ids")?;
+        let already_imported = if has_schema_meta {
+            conn.query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                params![IMPORT_MARKER],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some()
+        } else {
+            false
+        };
+        let import_sls_now = import_sls && has_sls && !already_imported && user_version == 0;
+        // Both legacy stats modes resolve the old publisher paths. Store
+        // those aliases for them too, while only the alias switch enables
+        // alias authentication.
+        let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
+        if import_sls_now {
+            ensure_sls_credentials_importable(&conn)?;
+            if import_legacy_aliases {
+                ensure_sls_aliases_importable(&conn)?;
+            }
+        }
+
         // `journal_mode` returns the mode, so it cannot use `execute`.
         let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -811,22 +880,13 @@ impl Store {
                 "could not enable WAL (SQLite answered {mode}); the database is on a filesystem that does not support it"
             )));
         }
-        conn.execute_batch(
-            "PRAGMA synchronous=NORMAL;\
-             PRAGMA busy_timeout=5000;\
-             PRAGMA foreign_keys=ON;",
-        )?;
-
-        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if check != "ok" {
-            return Err(DbError::Corrupt(check));
-        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
 
         // The key-hashing secret belongs to the database: created with it, and
         // never recreated under one that already holds our keys (that would
         // silently invalidate every API and stats key).
         let hash_key_path = path.with_extension("hashkey");
-        let had_own_schema = table_exists(&conn, "schema_meta")?;
+        let had_own_schema = has_schema_meta;
         let (hasher, hasher_created) = secret::KeyHasher::from_key_file(&hash_key_path, true)?;
         if hasher_created && had_own_schema {
             let stored_keys: i64 = conn.query_row(
@@ -851,50 +911,9 @@ impl Store {
         }
         let hasher = Arc::new(hasher);
 
-        let mut report = OpenReport {
-            existed,
-            imported_sls: false,
-            streams: 0,
-            api_keys: 0,
-            legacy_aliases_imported: 0,
-            backup: None,
-            admin_key: None,
-        };
-
-        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if user_version > SCHEMA_VERSION {
-            return Err(DbError::TooNew {
-                found: user_version,
-                expected: SCHEMA_VERSION,
-            });
-        }
-
-        // An SLS database has `stream_ids` and no `schema_meta`. Import it before
-        // creating our own tables, because the import needs the source tables.
-        let has_schema_meta = table_exists(&conn, "schema_meta")?;
-        let has_sls = table_exists(&conn, "stream_ids")?;
-        let already_imported = if has_schema_meta {
-            conn.query_row(
-                "SELECT value FROM schema_meta WHERE key = ?1",
-                params![IMPORT_MARKER],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .is_some()
-        } else {
-            false
-        };
-
-        if import_sls && has_sls && !already_imported && user_version == 0 {
-            // Both legacy stats modes resolve the old publisher paths. Store
-            // those aliases for them too, while only the alias switch enables
-            // alias authentication.
-            let import_legacy_aliases = legacy_publisher_aliases || legacy_stats_mode.is_enabled();
+        if import_sls_now {
             // Before anything is written: a refused database stays usable by
             // the old server, down to its own `access_logs` table.
-            if import_legacy_aliases {
-                ensure_sls_aliases_importable(&conn)?;
-            }
             if backup_before_import && existed {
                 report.backup = Some(backup_database(path)?);
             }
@@ -2213,7 +2232,10 @@ impl Store {
     /// A subscription whose secret cannot be decrypted is skipped and logged: a
     /// webhook that would be delivered unsigned must not be delivered at all.
     #[must_use]
-    pub fn webhooks_for(&self, kind: crate::webhooks::EventKind) -> Vec<(String, Option<Vec<u8>>)> {
+    pub fn webhooks_for(
+        &self,
+        kind: crate::webhooks::EventKind,
+    ) -> Vec<(i64, String, Option<Vec<u8>>)> {
         let webhooks = self.webhooks.load();
         let wanted: Vec<&WebhookRow> = webhooks
             .iter()
@@ -2255,9 +2277,21 @@ impl Store {
                     continue;
                 }
             };
-            out.push((subscription.url.clone(), secret));
+            out.push((subscription.id, subscription.url.clone(), secret));
         }
         out
+    }
+
+    /// Whether a webhook subscription is still active in the in-memory cache.
+    ///
+    /// The delivery worker checks this before every send or retry, so a revoked
+    /// subscription receives no queued delivery or retry after deletion.
+    #[must_use]
+    pub fn webhook_active(&self, id: i64) -> bool {
+        self.webhooks
+            .load()
+            .iter()
+            .any(|row| row.subscription.id == id)
     }
 }
 
@@ -2547,6 +2581,44 @@ fn backfill_player_stats_keys(
     Ok(count)
 }
 
+/// Refuse a publisher id that is a player key of another stream.
+///
+/// A valid canonical publisher key and a player key authenticate on two
+/// different listeners; the same string must not grant both roles. Legacy path
+/// ids are handled with the alias rules below.
+fn ensure_sls_credentials_importable(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT MIN(s.id), s.publisher \
+         FROM stream_ids s \
+         WHERE EXISTS ( \
+             SELECT 1 FROM stream_ids p \
+             WHERE p.player = s.publisher AND p.publisher <> s.publisher \
+         ) \
+         GROUP BY s.publisher ORDER BY MIN(s.id)",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut problems = Vec::new();
+    while let Some(row) = rows.next()? {
+        let publisher: String = row.get(1)?;
+        if secret::validate_stream_key(&publisher).is_err() {
+            continue;
+        }
+        problems.push(format!(
+            "stream_ids row {} ({}): publisher id is also a player id of another stream",
+            row.get::<_, i64>(0)?,
+            secret::redact(&publisher)
+        ));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::Invalid(format!(
+        "{} SLS credential conflict(s); nothing was imported:\n  {}",
+        problems.len(),
+        problems.join("\n  ")
+    )))
+}
+
 /// Refuse SLS publisher ids that must be kept as aliases but cannot be.
 ///
 /// Shared by the import and `--check`, so that a check before the migration
@@ -2754,6 +2826,34 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, r
     Ok(false)
 }
 
+/// Create a new database file owner-only before SQLite opens it.
+///
+/// On Unix `Connection::open` would apply the process umask to a new file; the
+/// database holds plaintext stream credentials. An existing file is left as the
+/// operator created it, except for a backup file overwritten under a known name.
+fn ensure_private_new_file(path: &Path) -> Result<(), DbError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Copy the database next to itself with SQLite's online backup API.
 fn backup_database(path: &Path) -> Result<PathBuf, DbError> {
     let stamp = std::time::SystemTime::now()
@@ -2765,6 +2865,7 @@ fn backup_database(path: &Path) -> Result<PathBuf, DbError> {
         .and_then(|n| n.to_str())
         .unwrap_or("streams.db");
     let backup = path.with_file_name(format!("{name}.bak-{stamp}"));
+    ensure_private_new_file(&backup)?;
     let source = Connection::open(path)?;
     // The backup API copies pages consistently while the source is in use.
     let mut dest = Connection::open(&backup)?;

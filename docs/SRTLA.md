@@ -51,6 +51,7 @@ Rules enforced in `crates/srtla/src/receiver.rs`:
 | `R-8` | Packets from unregistered addresses are dropped with no answer, keepalives included. |
 | `R-10` | Group ids compare in constant time. |
 | `R-11` | Group ids never appear in a log; only an 8-hex SHA-256 fingerprint. |
+| `R-12` | The first link of a pending group must come from the address that sent its REG1; later links may join from other addresses. |
 
 ## Data path
 
@@ -127,6 +128,7 @@ reports must not steer the receiver.
 |---|---|---|
 | Links per group | 32 | A REG2 beyond it gets REG_ERR. |
 | Groups | 1024 | A REG1 beyond it replaces a group that is still pending; when every group is established, it is dropped without an answer. |
+| Groups per source IP | 64 | A REG1 beyond it is dropped without an answer; the source cannot evict another sender's pending group. |
 | Pending groups per IP | 1 | A new REG1 replaces the pending group of that source. |
 | Registrations per IP per second | 8, burst 16 | Silently dropped (`SEC-06` is a MUST; 0 is rejected at startup). |
 | Link timeout | 10 s | Minimum 4 s; a lower value is rejected at startup. |

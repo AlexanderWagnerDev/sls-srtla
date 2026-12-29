@@ -223,18 +223,20 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/v1/api-keys/{id}", delete(delete_api_key))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/v1/webhooks/{id}", delete(delete_webhook))
+        // Inside the rate limit: an over-limit request costs no token hash and no
+        // access-log row. The rate limit sits inside the legacy CORS layer so a
+        // browser can still read a 429.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            record_access,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit,
         ))
-        // Outside the rate limit, so that a browser can read a 429 as well.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             legacy_stats_cors,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            record_access,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             state.shared.config.api.max_body_bytes,
@@ -1364,6 +1366,9 @@ async fn create_stream(
             other => store_problem(other),
         })?;
     state.shared.auth.reload(state.shared.store.snapshot());
+    // A deleted stream may have been reactivated under the same row id; clear
+    // the retirement flag set when it was deleted.
+    state.shared.registry.reactivate_stream(id);
     Ok((
         StatusCode::CREATED,
         Json(CreatedStream {
@@ -1499,6 +1504,9 @@ async fn delete_stream(
         .delete_stream(id)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
+    // A handshake that authenticated an older snapshot may still be in flight;
+    // retiring the entry makes try_set_publisher refuse it after the delete.
+    state.shared.registry.retire_stream(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3093,6 +3101,46 @@ mod tests {
         assert!(
             statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
             "a request past the limit must be throttled: {statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_request_is_not_written_to_the_access_log() {
+        let (_app, shared, admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 1;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(Arc::clone(&shared));
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let req = with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}")),
+            );
+            statuses.push(call(&app, req).await.0);
+        }
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS],
+            "{statuses:?}"
+        );
+        assert!(shared.store.audit().flush());
+        let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT status FROM access_logs WHERE endpoint = '/api/v1/streams' ORDER BY id",
+            )
+            .unwrap();
+        let logged: Vec<u16> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            logged,
+            [200],
+            "over-limit requests must not reach the access log"
         );
     }
 

@@ -403,6 +403,8 @@ impl Server {
         let receiver_changed = next.srtla.receiver.max_links_per_group
             != before.srtla.receiver.max_links_per_group
             || next.srtla.receiver.max_groups != before.srtla.receiver.max_groups
+            || next.srtla.receiver.max_groups_per_source
+                != before.srtla.receiver.max_groups_per_source
             || next.srtla.receiver.link_timeout != before.srtla.receiver.link_timeout
             || next.srtla.receiver.group_timeout != before.srtla.receiver.group_timeout
             || next.srtla.receiver.reg_burst != before.srtla.receiver.reg_burst
@@ -471,6 +473,7 @@ impl Server {
     pub fn start_webhooks(&mut self) -> Arc<Shared> {
         match crate::webhook_delivery::spawn(
             self.shared.config.server.webhook_queue,
+            Arc::clone(&self.shared.store),
             std::time::Duration::from_secs(10),
         ) {
             Ok(handle) => {

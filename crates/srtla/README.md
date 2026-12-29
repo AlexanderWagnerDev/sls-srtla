@@ -46,9 +46,9 @@ it.
 
 ```rust
 pub struct Config { pending_group_timeout, link_timeout, max_groups,
-    max_links_per_group, registration_burst, registration_per_second,
-    rate_limit_slots, ack_throttle }
-// Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots, true
+    max_groups_per_source, max_links_per_group, registration_burst,
+    registration_per_second, rate_limit_slots, ack_throttle }
+// Default: 10 s, 10 s, 1024, 64, 32, burst 16, 8/s, 1024 slots, true
 
 pub struct Receiver;
 impl Receiver {
@@ -226,7 +226,9 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
 - **Link timeout default.** 10 s: TMO-01 requires at least 4 s and TMO-05
   recommends at least 10 s. It is configurable.
 - **One pending group per source address.** A second REG1 from the same address
-  replaces the earlier pending group (still bounded by `max_groups`).
+  replaces the earlier pending group (still bounded by `max_groups`). Each
+  source IP may own at most `max_groups_per_source` groups, so one source cannot
+  fill the table and deny other senders.
 - **Pending group completed by SRT data.** The [INF] rule "pending until an SRT
   data packet or a REG2 arrives" is implemented as: SRT data from the REG1
   source registers that address and establishes the group

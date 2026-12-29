@@ -73,8 +73,12 @@ def plain_names(names):
 
 def local_name(name):
     """The file name of a listing entry or URL tail. The listing is remote
-    input: a name like `..%2F..%2Fevil.apk` must stay a file name, never a path."""
-    return name.replace("\\", "/").rsplit("/", 1)[-1]
+    input: a name like `..%2F..%2Fevil.apk` must stay a file name, never a path,
+    and a control character is dropped because it could inject CI log lines."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        return ""
+    return name
 
 
 def choose(files, names, pattern):
@@ -346,6 +350,9 @@ def self_test():
     # the download directory. Only http(s) reaches curl.
     assert listing_names('<a href="..%2F..%2Fevil.apk">x</a>') == ["evil.apk"]
     assert local_name("..\\..\\evil.apk") == "evil.apk"
+    # A percent-decoded newline in a remote name must not reach CI output.
+    assert listing_names('<a href="IRLwhatever.apk%0A::error::forged">x</a>') == []
+    assert local_name("IRLwhatever.apk\n::error::forged") == ""
     try:
         _curl(["file:///etc/passwd"], 1)
     except OSError:

@@ -250,7 +250,7 @@ impl Auth {
         let snapshot = self.snapshot.load();
         // The canonical key always wins. Only a miss may consult the optional,
         // exact alias index; disabled snapshots return before hashing the alias.
-        let (stream, publisher_alias_id) = match snapshot.stream_by_publisher(key) {
+        let (stream, publisher_alias_id) = match snapshot.stream_by_publisher_indexed(key) {
             Some(stream) => (stream, None),
             None => match snapshot.stream_by_legacy_publisher_alias(key) {
                 Some((alias_id, stream)) => (stream, Some(alias_id)),
@@ -296,7 +296,7 @@ impl Auth {
             return PlayerAuth::Banned;
         }
         let snapshot = self.snapshot.load();
-        match snapshot.stream_by_player(key) {
+        match snapshot.stream_by_player_key_indexed(key) {
             Some(stream) => {
                 self.srt.clear(ip);
                 PlayerAuth::Accepted {
@@ -524,6 +524,7 @@ mod tests {
     #[test]
     fn a_stored_legacy_alias_does_not_authenticate_while_compatibility_is_disabled() {
         let a = auth_with_alias(false);
+        assert!(!a.snapshot().has_legacy_publisher_alias(1, 23));
         assert_eq!(
             a.publisher("live/stream1", ip(), Instant::now()),
             PublisherAuth::UnknownKey
@@ -540,6 +541,8 @@ mod tests {
     #[test]
     fn an_enabled_legacy_alias_resolves_to_the_canonical_stream_exactly() {
         let a = auth_with_alias(true);
+        assert!(a.snapshot().has_legacy_publisher_alias(1, 23));
+        assert!(!a.snapshot().has_legacy_publisher_alias(1, 24));
         match a.publisher("live/stream1", ip(), Instant::now()) {
             PublisherAuth::Accepted {
                 stream_id,
