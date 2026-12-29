@@ -57,13 +57,21 @@ impl<T> Pending<T> {
     }
 
     /// Record a hook result and its source address, refusing a source that
-    /// already holds its share of the table.
-    #[must_use]
-    pub fn insert_from(&self, socket: i32, source: Option<IpAddr>, value: T) -> bool {
+    /// already holds its share of the table. The rejected value is returned.
+    ///
+    /// # Errors
+    /// Returns the value back when the table or the source quota is full.
+    pub fn insert_from(&self, socket: i32, source: Option<IpAddr>, value: T) -> Result<(), T> {
         self.insert_from_at(socket, source, value, Instant::now())
     }
 
-    fn insert_from_at(&self, socket: i32, source: Option<IpAddr>, value: T, now: Instant) -> bool {
+    fn insert_from_at(
+        &self,
+        socket: i32,
+        source: Option<IpAddr>,
+        value: T,
+        now: Instant,
+    ) -> Result<(), T> {
         let mut entries = self.entries.lock();
         entries.retain(|_, (at, _, _)| now.saturating_duration_since(*at) < PENDING_TTL);
         if let Some(source) = source {
@@ -72,7 +80,7 @@ impl<T> Pending<T> {
                 .filter(|(_, (_, entry_source, _))| *entry_source == Some(source))
                 .count();
             if owned >= PENDING_PER_SOURCE {
-                return false;
+                return Err(value);
             }
         }
         while entries.len() >= PENDING_MAX {
@@ -83,12 +91,12 @@ impl<T> Pending<T> {
                 .map(|(id, _)| *id)
             else {
                 // Never evict another source's pending result to make room.
-                return false;
+                return Err(value);
             };
             entries.remove(&oldest);
         }
         entries.insert(socket, (now, source, value));
-        true
+        Ok(())
     }
 
     fn insert_at(&self, socket: i32, source: Option<IpAddr>, value: T, now: Instant) {
@@ -129,6 +137,9 @@ pub trait Admitted {
     fn latency_ms(&self) -> Option<u32> {
         None
     }
+
+    /// Release resources claimed by a hook result that could not be queued.
+    fn release_rejected_claim(&self) {}
 }
 
 /// Install `authenticate` as the listener's hook and return where its results
@@ -155,10 +166,12 @@ where
                     (None, Some(latency_ms)) => Decision::AcceptWithLatency(latency_ms),
                     (None, None) => Decision::Accept,
                 };
-                if hook_pending.insert_from(info.socket, source, accepted) {
-                    decision
-                } else {
-                    Decision::Reject(RejectReason::TooManyRequests)
+                match hook_pending.insert_from(info.socket, source, accepted) {
+                    Ok(()) => decision,
+                    Err(accepted) => {
+                        accepted.release_rejected_claim();
+                        Decision::Reject(RejectReason::TooManyRequests)
+                    }
                 }
             }
             Err(reason) => Decision::Reject(reason),
@@ -210,25 +223,49 @@ mod tests {
         let start = Instant::now();
         let victim: IpAddr = "198.51.100.7".parse().unwrap();
         let attacker: IpAddr = "203.0.113.9".parse().unwrap();
-        assert!(pending.insert_from_at(1, Some(victim), "victim", start));
+        assert!(
+            pending
+                .insert_from_at(1, Some(victim), "victim", start)
+                .is_ok()
+        );
         for i in 0..PENDING_PER_SOURCE {
-            assert!(pending.insert_from_at(
-                2 + i as i32,
-                Some(attacker),
-                "attacker",
-                start + Duration::from_micros(i as u64)
-            ));
+            assert!(
+                pending
+                    .insert_from_at(
+                        2 + i as i32,
+                        Some(attacker),
+                        "attacker",
+                        start + Duration::from_micros(i as u64)
+                    )
+                    .is_ok()
+            );
         }
         assert!(
-            !pending.insert_from_at(
-                -1,
-                Some(attacker),
-                "overflow",
-                start + Duration::from_secs(1)
-            ),
+            pending
+                .insert_from_at(
+                    -1,
+                    Some(attacker),
+                    "overflow",
+                    start + Duration::from_secs(1)
+                )
+                .is_err(),
             "a source at its quota is refused instead of evicting an older result"
         );
         assert_eq!(pending.take(1), Some("victim"));
         assert_eq!(pending.len(), PENDING_PER_SOURCE);
+    }
+
+    #[test]
+    fn a_rejected_result_is_returned_so_the_hook_can_release_its_claim() {
+        let pending = Pending::default();
+        let source: IpAddr = "203.0.113.9".parse().unwrap();
+        for i in 0..PENDING_PER_SOURCE {
+            assert!(pending.insert_from(i as i32, Some(source), i).is_ok());
+        }
+        assert_eq!(
+            pending.insert_from(-1, Some(source), 99),
+            Err(99),
+            "a refused result comes back to the hook for cleanup"
+        );
     }
 }

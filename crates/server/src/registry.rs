@@ -56,6 +56,8 @@ pub struct PublisherSession {
     pub via_srtla: bool,
     /// Legacy publisher alias used to authenticate, if any.
     pub publisher_alias_id: Option<i64>,
+    /// Encrypted passphrase revision this publisher authenticated with.
+    pub passphrase_enc: Option<Vec<u8>>,
     pub bytes_received: AtomicU64,
     pub packets_received: AtomicU64,
     /// libsrt's round-trip time estimate for the publisher socket, as f64 bits.
@@ -126,6 +128,14 @@ impl StreamEntry {
     #[must_use]
     pub fn player_count(&self) -> usize {
         self.players.read().len()
+    }
+
+    #[must_use]
+    pub fn has_player_key(&self, player_key: &str) -> bool {
+        self.players
+            .read()
+            .values()
+            .any(|player| player.player_key == player_key)
     }
 
     #[must_use]
@@ -620,6 +630,13 @@ impl Registry {
         entries.iter().map(|e| e.players.read().len()).sum()
     }
 
+    /// Whether a live player session with `player_key` exists on any stream.
+    #[must_use]
+    pub fn player_key_connected(&self, player_key: &str) -> bool {
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        entries.iter().any(|e| e.has_player_key(player_key))
+    }
+
     /// Streams that have a publisher right now.
     #[must_use]
     pub fn publisher_count(&self) -> usize {
@@ -748,6 +765,23 @@ impl Registry {
         true
     }
 
+    /// Kick the live publisher of a stream only if it authenticated with
+    /// `passphrase_enc`, the encrypted revision that was revoked.
+    pub fn kick_publisher_passphrase(&self, stream_id: i64, passphrase_enc: Option<&[u8]>) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        if p.passphrase_enc.as_deref() != passphrase_enc {
+            return false;
+        }
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Kick the live publisher of a stream only if it authenticated with `alias_id`.
     pub fn kick_publisher_alias(&self, stream_id: i64, alias_id: i64) -> bool {
         let Some(entry) = self.get(stream_id) else {
@@ -845,10 +879,17 @@ mod tests {
     }
 
     fn test_session() -> Arc<PublisherSession> {
-        test_session_with_alias(None)
+        test_session_with_credential(None, None)
     }
 
     fn test_session_with_alias(publisher_alias_id: Option<i64>) -> Arc<PublisherSession> {
+        test_session_with_credential(publisher_alias_id, None)
+    }
+
+    fn test_session_with_credential(
+        publisher_alias_id: Option<i64>,
+        passphrase_enc: Option<Vec<u8>>,
+    ) -> Arc<PublisherSession> {
         Arc::new(PublisherSession {
             stream_id: 1,
             publisher_key: "pub".into(),
@@ -857,6 +898,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id,
+            passphrase_enc,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -889,6 +931,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -921,6 +964,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -952,6 +996,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -980,6 +1025,7 @@ mod tests {
                 worker: 0,
                 via_srtla: false,
                 publisher_alias_id: None,
+                passphrase_enc: None,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),
@@ -1082,6 +1128,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -1174,6 +1221,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -1203,6 +1251,25 @@ mod tests {
         assert!(r.kick_publisher(1));
         assert!(s.kick.load(Ordering::Relaxed));
         assert!(!p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn revoking_a_passphrase_kicks_only_the_previous_revision() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let old_enc = [1u8];
+        let old = test_session_with_credential(None, Some(old_enc.to_vec()));
+        r.set_publisher(&e, Arc::clone(&old));
+        assert!(r.kick_publisher_passphrase(1, Some(&old_enc)));
+        assert!(old.kick.load(Ordering::Relaxed));
+        let new_enc = [2u8];
+        let replacement = test_session_with_credential(None, Some(new_enc.to_vec()));
+        r.set_publisher(&e, Arc::clone(&replacement));
+        assert!(!r.kick_publisher_passphrase(1, Some(&old_enc)));
+        assert!(
+            !replacement.kick.load(Ordering::Relaxed),
+            "a replacement authenticated with the new passphrase must stay"
+        );
     }
 
     #[test]
@@ -1271,6 +1338,8 @@ mod tests {
         assert!(!second.kick.load(Ordering::Relaxed));
         assert_eq!(r.player_total(), 1, "one key must hold one slot");
         assert_eq!(e.player_count(), 1);
+        assert!(e.has_player_key("pl"));
+        assert!(r.player_key_connected("pl"));
     }
 
     #[test]
@@ -1336,6 +1405,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),

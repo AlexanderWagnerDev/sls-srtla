@@ -260,6 +260,7 @@ impl Server {
             Arc::clone(&registry),
             Arc::clone(&counters),
             Arc::clone(&stop),
+            Arc::clone(&auth),
         )?);
         if let Some((internal_listener, _addr)) = &internal {
             accept_threads.push(spawn_accept_ingest(
@@ -268,6 +269,7 @@ impl Server {
                 Arc::clone(&registry),
                 Arc::clone(&counters),
                 Arc::clone(&stop),
+                Arc::clone(&auth),
             )?);
         }
         accept_threads.push(spawn_accept_egress(
@@ -665,6 +667,7 @@ fn spawn_accept_ingest(
     registry: Arc<Registry>,
     counters: Arc<CounterMap>,
     stop: Arc<AtomicBool>,
+    auth: Arc<Auth>,
 ) -> Result<std::thread::JoinHandle<()>, StartError> {
     std::thread::Builder::new()
         .name("srt-accept-ingest".into())
@@ -674,7 +677,14 @@ fn spawn_accept_ingest(
                     Ok((socket, accepted, _peer)) => {
                         let handshake = socket.as_raw();
                         let stream_counters = counters.get_or_create(accepted.stream.id);
-                        ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
+                        ingest::hand_off(
+                            &workers,
+                            &accepted,
+                            socket,
+                            &registry,
+                            stream_counters,
+                            &auth,
+                        );
                         // Registered now: the publisher holds the slot from here on.
                         ingest.gate().release_slot(handshake);
                     }

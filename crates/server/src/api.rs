@@ -1470,6 +1470,33 @@ async fn patch_stream(
     } else {
         None
     };
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
+    let old_passphrase_enc = state
+        .shared
+        .auth
+        .snapshot()
+        .streams()
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| s.passphrase_enc.clone());
+    let passphrase_changed = match body.passphrase.as_ref() {
+        None => false,
+        Some(value) => {
+            let requested = value.as_deref().filter(|p| !p.is_empty());
+            match (old_passphrase_enc.as_deref(), requested) {
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(enc), Some(text)) => {
+                    secrets.as_ref().and_then(|s| s.open(enc).ok()).as_deref() != Some(text)
+                }
+            }
+        }
+    };
+    let passphrase_update = if passphrase_changed {
+        body.passphrase.as_ref().map(|v| v.as_deref())
+    } else {
+        None
+    };
     state
         .shared
         .store
@@ -1480,15 +1507,18 @@ async fn patch_stream(
             body.max_bitrate_kbps,
             body.max_players,
             body.takeover,
-            body.passphrase.as_ref().map(|v| v.as_deref()),
+            passphrase_update,
             secrets.as_ref(),
         )
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
-    // A new or cleared passphrase revokes the credential the running publisher
-    // authenticated with; players of the stream are unaffected.
-    if body.passphrase.is_some() {
-        state.shared.registry.kick_publisher(id);
+    // A changed passphrase revokes only publishers that authenticated with the
+    // previous encrypted revision; a replacement using the new one stays up.
+    if passphrase_changed {
+        state
+            .shared
+            .registry
+            .kick_publisher_passphrase(id, old_passphrase_enc.as_deref());
     }
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
@@ -1675,6 +1705,7 @@ async fn add_players(
     };
     let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, Some(id))?;
     let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
     state
         .shared
         .store
@@ -1737,23 +1768,15 @@ async fn put_player(
             .map_err(Problem::bad_request)?
     };
     let move_player = query.move_player == Some(1);
-    let previous_owner = state
-        .shared
-        .auth
-        .snapshot()
-        .streams()
-        .iter()
-        .find(|s| s.player_keys.iter().any(|p| p.key == player))
-        .map(|s| s.id);
-    let (added, stats) = state
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
+    let (added, stats, previous_owner) = state
         .shared
         .store
         .put_player(id, &player, stats, move_player)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
     // A moved key stops authenticating on its old stream; close its session there.
-    if move_player
-        && let Some(old) = previous_owner
+    if let Some(old) = previous_owner
         && old != id
     {
         state.shared.registry.kick_player(old, &player);
@@ -1782,13 +1805,16 @@ async fn delete_player(
     Path((id, player)): Path<(i64, String)>,
 ) -> Result<StatusCode, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
     state
         .shared
         .store
         .delete_player(id, &player)
         .map_err(store_problem)?;
-    state.shared.registry.kick_player(id, &player);
+    // Reload before the kick scan: admission rechecks after insertion and the
+    // scan then catches every session registered before the reload.
     state.shared.auth.reload(state.shared.store.snapshot());
+    state.shared.registry.kick_player(id, &player);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2457,6 +2483,7 @@ mod tests {
         stream_id: i64,
         publisher_key: &str,
         publisher_alias_id: Option<i64>,
+        passphrase_enc: Option<Vec<u8>>,
     ) -> Arc<crate::registry::PublisherSession> {
         Arc::new(crate::registry::PublisherSession {
             stream_id,
@@ -2466,6 +2493,7 @@ mod tests {
             worker: 0,
             via_srtla: false,
             publisher_alias_id,
+            passphrase_enc,
             bytes_received: 0.into(),
             packets_received: 0.into(),
             rtt_ms: 0.into(),
@@ -2539,6 +2567,7 @@ mod tests {
             worker: 0,
             via_srtla: true,
             publisher_alias_id: None,
+            passphrase_enc: None,
             // 99.99 kbit/s after 100 s: still 99 if the test takes a second.
             bytes_received: 1_249_875.into(),
             packets_received: 950.into(),
@@ -3413,7 +3442,7 @@ mod tests {
         shared.auth.reload(shared.store.snapshot());
         let entry = shared.registry.entry(id, "live_alias_kick");
         *entry.state.write() = StreamState::Live;
-        let session = test_publisher_session(id, "live_alias_kick", Some(alias_id));
+        let session = test_publisher_session(id, "live_alias_kick", Some(alias_id), None);
         shared.registry.set_publisher(&entry, Arc::clone(&session));
         let delete = Request::builder()
             .method("DELETE")
@@ -3445,9 +3474,20 @@ mod tests {
             .as_i64()
             .unwrap();
         shared.auth.reload(shared.store.snapshot());
+        let old_passphrase_enc = shared
+            .auth
+            .snapshot()
+            .streams()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.passphrase_enc.clone());
+        assert!(
+            old_passphrase_enc.is_some(),
+            "the stream needs a passphrase"
+        );
         let entry = shared.registry.entry(id, "live_pass_kick");
         *entry.state.write() = StreamState::Live;
-        let publisher = test_publisher_session(id, "live_pass_kick", None);
+        let publisher = test_publisher_session(id, "live_pass_kick", None, old_passphrase_enc);
         shared
             .registry
             .set_publisher(&entry, Arc::clone(&publisher));
@@ -3478,6 +3518,50 @@ mod tests {
         assert!(
             !player.kick.load(std::sync::atomic::Ordering::Relaxed),
             "changing the passphrase must not disconnect players"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_passphrase_keeps_the_publisher_connected() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_pass_same","passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let old_passphrase_enc = shared
+            .auth
+            .snapshot()
+            .streams()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.passphrase_enc.clone());
+        let entry = shared.registry.entry(id, "live_pass_same");
+        *entry.state.write() = StreamState::Live;
+        let publisher = test_publisher_session(id, "live_pass_same", None, old_passphrase_enc);
+        shared
+            .registry
+            .set_publisher(&entry, Arc::clone(&publisher));
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            r#"{"passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !publisher.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "re-sending the same passphrase must not disconnect the publisher"
         );
     }
 
@@ -5086,6 +5170,7 @@ mod tests {
                 worker: 0,
                 via_srtla: with_srtla,
                 publisher_alias_id: None,
+                passphrase_enc: None,
                 bytes_received: 68_750_000.into(),
                 packets_received: 1000.into(),
                 rtt_ms: 30.0f64.to_bits().into(),

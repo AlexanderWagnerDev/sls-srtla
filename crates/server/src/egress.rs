@@ -97,7 +97,9 @@ impl PlayerGate {
             PlayerAuth::Accepted { stream_id, .. } => {
                 // The live players, not a count of past admissions: a player
                 // that left has given its slot back.
-                if self.registry.player_total() >= self.max_total {
+                if self.registry.player_total() >= self.max_total
+                    && !self.registry.player_key_connected(key)
+                {
                     return Err(RejectReason::TooManyRequests);
                 }
                 let Some(entry) = self.registry.get(stream_id) else {
@@ -114,7 +116,7 @@ impl PlayerGate {
                         return Err(RejectReason::NotFound);
                     }
                 }
-                if entry.player_count() >= self.per_stream_limit {
+                if entry.player_count() >= self.per_stream_limit && !entry.has_player_key(key) {
                     return Err(RejectReason::TooManyRequests);
                 }
                 let snapshot = self.auth.snapshot();
@@ -158,14 +160,25 @@ impl PlayerGate {
         {
             return None;
         }
-        self.registry.add_player(
+        let session = self.registry.add_player(
             &entry,
             &accepted.player_key,
             accepted.peer_ip,
             accepted.latency_ms,
             worker,
             self.per_stream_limit,
-        )
+        )?;
+        // A revocation can reload auth and scan the registry between the check
+        // above and this insertion; drop the session if its key is now stale.
+        let snapshot = self.auth.snapshot();
+        if snapshot
+            .stream_by_player_key_indexed(&accepted.player_key)
+            .is_none_or(|stream| stream.id != accepted.stream.id)
+        {
+            self.registry.remove_player(&entry, &session);
+            return None;
+        }
+        Some(session)
     }
 }
 
@@ -368,6 +381,7 @@ mod tests {
                 worker: 0,
                 via_srtla: false,
                 publisher_alias_id: None,
+                passphrase_enc: None,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),
@@ -380,11 +394,11 @@ mod tests {
         let gate = PlayerGate::new(
             Arc::clone(&auth),
             Arc::clone(&registry),
-            10,
+            1,
             1000,
             100,
             8000,
-            10,
+            1,
         );
         let stream = Arc::new(
             store
@@ -400,6 +414,10 @@ mod tests {
             latency_ms: 1000,
         };
         let first = gate.admit(&accepted, 0).expect("the live key is admitted");
+        assert!(
+            gate.admit(&accepted, 0).is_some(),
+            "the same player key may replace its session at both limits"
+        );
         registry.remove_player(&entry, &first);
         store.delete_player(id, "play_egress").unwrap();
         auth.reload(store.snapshot());

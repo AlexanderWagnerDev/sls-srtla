@@ -184,7 +184,7 @@ matching caller and rejects a wrong one and an unencrypted one.
 |---|---|---|
 | `max_links_per_group` | `32` | Mandatory limit (`SEC-05`). The registry wants at least 8 accepted (`REG-17`). |
 | `max_groups` | `1024` | Group table limit, pending and established together (`SEC-04`). |
-| `max_groups_per_source` | `64` | Groups one source IP may own, pending and established together. A source above its quota cannot create a group or evict another sender's pending one. |
+| `max_groups_per_source` | `64` | Groups one source IP may own, pending and established together. A source above its quota cannot create a group or evict another sender's pending one; the quota isolates sources only when it is lower than `max_groups`. |
 | `link_timeout` | `"10s"` | A link without traffic for this long is removed. At least 4 s is required (`TMO-01`), at least 10 s recommended (`TMO-05`); shorter values are rejected at startup. |
 | `group_timeout` | `"10s"` | Same for a group created by REG1 but never joined (`TMO-04`, `TMO-06`). Also at least 4 s. |
 | `reg_burst` | `16` | REG1 packets one source IP may send at once (`SEC-06` is a MUST, so 0 is rejected). REG2 has its own budget, eight times as large. |

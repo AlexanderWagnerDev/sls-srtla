@@ -229,8 +229,9 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
   same REG2 again and the group a new deadline, so a late first REG2 stays
   valid. With another sender ID it gets a second group; the first one stays
   until its deadline (TMO-04). Both are bounded by the REG1 rate and
-  `max_groups`. Each source IP may own at most `max_groups_per_source` groups,
-  so one source cannot fill the table and deny other senders.
+  `max_groups`. Each source IP may own at most `max_groups_per_source` groups;
+  when that quota is lower than `max_groups`, one source cannot fill the table
+  and deny other senders.
 - **Pending group completed by SRT data.** The [INF] rule "pending until an SRT
   data packet or a REG2 arrives" is implemented as: SRT data from the REG1
   source registers that address and establishes the group

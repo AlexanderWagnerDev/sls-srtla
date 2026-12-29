@@ -43,6 +43,8 @@ pub struct AcceptedPublisher {
     /// `SRTO_RCVLATENCY` negotiated on the accepted socket, in milliseconds.
     /// `None` when it could not be read; the stats then use the configured value.
     pub negotiated_latency_ms: Option<u32>,
+    /// Registry claim to release when the hook result cannot be queued.
+    slot_claim: Option<(Arc<Registry>, i32)>,
 }
 
 impl crate::handshake::Admitted for AcceptedPublisher {
@@ -50,6 +52,12 @@ impl crate::handshake::Admitted for AcceptedPublisher {
     /// (`ingest.passphrase`) for this publisher's key exchange.
     fn passphrase(&self) -> Option<&str> {
         self.passphrase.as_deref()
+    }
+
+    fn release_rejected_claim(&self) {
+        if let Some((registry, socket)) = &self.slot_claim {
+            registry.release_publisher_slot(*socket);
+        }
     }
 }
 
@@ -196,6 +204,7 @@ impl PublisherGate {
                     via_srtla,
                     loopback_port,
                     negotiated_latency_ms: None,
+                    slot_claim: Some((Arc::clone(&self.registry), info.socket)),
                 })
             }
             PublisherAuth::UnknownKey => Err(RejectReason::Forbidden),
@@ -220,6 +229,12 @@ impl PublisherGate {
         if let Some(status) = &self.srtla_status {
             status.bind_stream(loopback_port, stream_id);
         }
+    }
+
+    /// The authenticator, for callers that must recheck after registration.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<Auth> {
+        &self.auth
     }
 }
 
@@ -381,7 +396,11 @@ fn publisher_still_current(
 ) -> bool {
     snapshot
         .stream_by_publisher_indexed(&accepted.stream.publisher_key)
-        .is_some_and(|s| s.id == accepted.stream.id && s.active)
+        .is_some_and(|s| {
+            s.id == accepted.stream.id
+                && s.active
+                && s.passphrase_enc == accepted.stream.passphrase_enc
+        })
         && accepted.publisher_alias_id.is_none_or(|alias_id| {
             snapshot.has_legacy_publisher_alias(accepted.stream.id, alias_id)
         })
@@ -403,6 +422,7 @@ pub fn publisher_session(
         worker,
         via_srtla: accepted.via_srtla,
         publisher_alias_id: accepted.publisher_alias_id,
+        passphrase_enc: accepted.stream.passphrase_enc.clone(),
         bytes_received: AtomicU64::new(0),
         packets_received: AtomicU64::new(0),
         rtt_ms: AtomicU64::new(0),
@@ -436,6 +456,7 @@ pub fn hand_off(
     socket: Socket,
     registry: &Registry,
     counters: Arc<StreamCounters>,
+    auth: &Auth,
 ) {
     let worker = worker_of(&accepted.stream.publisher_key, workers.len());
     let entry = registry.entry(accepted.stream.id, &accepted.stream.publisher_key);
@@ -446,6 +467,18 @@ pub fn hand_off(
         accepted.peer_ip,
         accepted.stream.takeover,
     ) {
+        let _ = socket.close();
+        return;
+    }
+    // A revocation can reload auth and scan the registry between the accept
+    // recheck and this insertion; recheck the inserted session and drop it.
+    if !publisher_still_current(&auth.snapshot(), accepted) {
+        tracing::info!(
+            peer = %accepted.peer_ip,
+            stream = accepted.stream.id,
+            "publisher credential changed during hand-off; closing the connection"
+        );
+        registry.clear_publisher_if_current(&entry, &session);
         let _ = socket.close();
         return;
     }
@@ -483,9 +516,8 @@ mod tests {
         assert!(seen.len() > 4, "FNV distributes poorly: {seen:?}");
     }
 
-    #[test]
-    fn a_publisher_handshake_is_rechecked_against_the_current_snapshot() {
-        let stream = StreamDef {
+    fn test_stream() -> StreamDef {
+        StreamDef {
             id: 1,
             publisher_key: "live_test".into(),
             name: None,
@@ -498,9 +530,12 @@ mod tests {
             takeover: 1,
             active: true,
             player_keys: Vec::new(),
-        };
-        let accepted = AcceptedPublisher {
-            stream: stream.clone(),
+        }
+    }
+
+    fn test_publisher(stream: StreamDef) -> AcceptedPublisher {
+        AcceptedPublisher {
+            stream,
             peer_ip: "127.0.0.1".parse().unwrap(),
             takeover: false,
             passphrase: None,
@@ -509,7 +544,14 @@ mod tests {
             via_srtla: false,
             loopback_port: None,
             negotiated_latency_ms: None,
-        };
+            slot_claim: None,
+        }
+    }
+
+    #[test]
+    fn a_publisher_handshake_is_rechecked_against_the_current_snapshot() {
+        let stream = test_stream();
+        let accepted = test_publisher(stream.clone());
         let alias = "a".repeat(64);
         let current = crate::db::AuthSnapshot::default()
             .with_streams(vec![stream.clone()])
@@ -523,5 +565,51 @@ mod tests {
             .with_streams(Vec::new())
             .with_legacy_publisher_aliases(true, vec![(1, 7, alias)]);
         assert!(!publisher_still_current(&stream_revoked, &accepted));
+        let mut old_stream = stream;
+        old_stream.passphrase_enc = Some(vec![1, 2, 3]);
+        let with_passphrase = AcceptedPublisher {
+            stream: old_stream.clone(),
+            publisher_alias_id: None,
+            ..accepted
+        };
+        let mut changed = old_stream;
+        changed.passphrase_enc = Some(vec![4, 5, 6]);
+        let passphrase_changed = crate::db::AuthSnapshot::default().with_streams(vec![changed]);
+        assert!(
+            !publisher_still_current(&passphrase_changed, &with_passphrase),
+            "a handshake authenticated with the old passphrase must not register after a change"
+        );
+    }
+
+    #[test]
+    fn hand_off_drops_a_publisher_revoked_after_its_handshake() {
+        use crate::auth::BruteForce;
+        use crate::registry::Registry;
+        use std::time::Duration;
+
+        let accepted = test_publisher(test_stream());
+        let bf = || BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60));
+        let auth = Auth::new(
+            Arc::new(crate::db::AuthSnapshot::default()),
+            None,
+            bf(),
+            bf(),
+            bf(),
+        );
+        let registry = Registry::new(10, Duration::from_secs(5), Duration::from_secs(30));
+        let counters = Arc::new(StreamCounters::default());
+        hand_off(
+            &[],
+            &accepted,
+            Socket::new().unwrap(),
+            &registry,
+            counters,
+            &auth,
+        );
+        let entry = registry.get(1).expect("entry");
+        assert!(
+            entry.publisher.read().is_none(),
+            "a publisher revoked before hand-off must not stay registered"
+        );
     }
 }

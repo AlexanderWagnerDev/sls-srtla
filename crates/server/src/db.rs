@@ -1546,9 +1546,8 @@ impl Store {
     /// already belongs to it.
     ///
     /// Returns whether the player was added to the stream (inserted or moved
-    /// from another stream) and the stats key this call set or generated, if
-    /// any. Without `stats`, a new player gets a generated key and an existing
-    /// one keeps its own.
+    /// from another stream), the stats key this call set or generated, if
+    /// any, and the previous owner stream when the key was moved.
     ///
     /// # Errors
     /// Fails for an unknown stream, a player key owned by another stream
@@ -1560,7 +1559,7 @@ impl Store {
         player_key: &str,
         stats: Option<GeneratedKey>,
         move_player: bool,
-    ) -> Result<(bool, Option<GeneratedKey>), DbError> {
+    ) -> Result<(bool, Option<GeneratedKey>, Option<i64>), DbError> {
         if player_key.trim().is_empty() {
             return Err(DbError::Invalid("a player key must not be empty".into()));
         }
@@ -1583,7 +1582,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (added, stats) = match existing {
+        let (added, stats, previous_owner) = match existing {
             Some((row_id, owner, current_hash)) => {
                 if owner != stream_id && !move_player {
                     return Err(DbError::Conflict(format!(
@@ -1612,7 +1611,11 @@ impl Store {
                         None
                     }
                 };
-                (owner != stream_id, stats)
+                (
+                    owner != stream_id,
+                    stats,
+                    (owner != stream_id).then_some(owner),
+                )
             }
             None => {
                 let stats = match stats {
@@ -1635,13 +1638,13 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4)",
                     params![stream_id, player_key, stats.hash_hex, stats.hint],
                 )?;
-                (true, Some(stats))
+                (true, Some(stats), None)
             }
         };
         tx.commit()?;
         drop(conn);
         self.reload_auth()?;
-        Ok((added, stats))
+        Ok((added, stats, previous_owner))
     }
 
     /// Remove one player from a stream.
