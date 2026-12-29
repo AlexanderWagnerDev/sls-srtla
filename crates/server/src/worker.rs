@@ -480,10 +480,26 @@ impl Worker {
             }
         }
 
-        // Second pass: fan out from the staging buffer. The payload slice and the
-        // player map are disjoint fields of `self`, so the borrows are split
-        // explicitly instead of going through a method call. A publisher kicked
-        // while its batch was being read must not forward the rest of it.
+        self.fan_out_batch(stream_id, batch);
+
+        if let Some(e) = read_error {
+            tracing::debug!(stream = stream_id, error = %e, "publisher read failed");
+            self.remove_publisher(stream_id, Removal::Closed);
+            return;
+        }
+        if read == 0 && !self.publishers.contains_key(&stream_id) {
+            return;
+        }
+        self.check_bitrate(stream_id);
+    }
+
+    /// Fan out a staged read batch from the round buffer to every player.
+    ///
+    /// The payload slice and the player map are disjoint fields of `self`, so
+    /// the borrows are split explicitly instead of going through a method call.
+    /// A publisher kicked while its batch was being read must not forward the
+    /// rest of it.
+    fn fan_out_batch(&mut self, stream_id: i64, batch: Vec<(usize, usize)>) {
         let publishers = &self.publishers;
         let round = &self.round;
         let players = &mut self.players;
@@ -526,16 +542,6 @@ impl Worker {
             }
         }
         self.round.clear();
-
-        if let Some(e) = read_error {
-            tracing::debug!(stream = stream_id, error = %e, "publisher read failed");
-            self.remove_publisher(stream_id, Removal::Closed);
-            return;
-        }
-        if read == 0 && !self.publishers.contains_key(&stream_id) {
-            return;
-        }
-        self.check_bitrate(stream_id);
     }
 
     fn check_bitrate(&mut self, stream_id: i64) {

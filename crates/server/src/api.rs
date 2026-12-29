@@ -1338,7 +1338,7 @@ async fn create_stream(
         None
     };
     let (id, key) = {
-        let _lifecycle = state.shared.stream_lifecycle.lock();
+        let _lifecycle = state.shared.stream_lifecycle.lock().await;
         let (id, key) = state
             .shared
             .store
@@ -1507,7 +1507,7 @@ async fn delete_stream(
 ) -> Result<StatusCode, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
     {
-        let _lifecycle = state.shared.stream_lifecycle.lock();
+        let _lifecycle = state.shared.stream_lifecycle.lock().await;
         state.shared.registry.kick_stream(id);
         state
             .shared
@@ -2424,7 +2424,7 @@ mod tests {
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             srtla: None,
             webhooks: None,
-            stream_lifecycle: Arc::new(parking_lot::Mutex::new(())),
+            stream_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             api_runtime: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::config::ApiRuntime::from_config(&Config::default()),
             )),
@@ -4901,7 +4901,7 @@ mod tests {
         let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
             .as_i64()
             .unwrap();
-        let guard = shared.stream_lifecycle.lock();
+        let guard = shared.stream_lifecycle.lock().await;
         let delete = {
             let app = app.clone();
             let admin = admin.clone();
@@ -4922,7 +4922,7 @@ mod tests {
                 .await
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
             !delete.is_finished(),
             "delete must wait for the stream lifecycle lock"
