@@ -21,7 +21,13 @@ workflow publishes exactly that section as the release notes.
   media key lookups, pinned CI tool installs and Android staging names are
   hardened. Configuration adds `srtla.receiver.max_groups_per_source` (default
   64) and rejects cross-role SLS import conflicts even without compatibility
-  aliases.
+  aliases. An `admin_key_file` key is no longer printed; replacing a player key
+  list, moving or deleting a key, revoking a legacy publisher alias and changing
+  a stream passphrase close affected live sessions; a second connection with one
+  player key replaces the first; imported SLS API keys can be revoked and their
+  legacy access logs follow retention; closed SRTLA groups clear their stream
+  binding; successful logins recheck a concurrent ban; pending handshake results
+  are capped per source address.
 
 ## [0.1.5] - 2026-12-27
 

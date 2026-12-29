@@ -20,6 +20,7 @@ use crate::registry::Registry;
 use crate::srtla_glue::RealPeer;
 use crate::stats::{CounterMap, StreamCounters};
 use crate::worker::{self, WorkerConfig, WorkerHandle};
+use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,8 @@ pub struct Shared {
     pub srtla: Option<Arc<crate::srtla_glue::SrtlaStatus>>,
     /// Webhook queue. `None` only in tests that do not start one.
     pub webhooks: Option<Arc<crate::webhook_delivery::WebhookHandle>>,
+    /// Serialises stream row changes with their registry lifecycle transition.
+    pub stream_lifecycle: Arc<Mutex<()>>,
     /// Settings a `SIGHUP` may change while the server runs.
     pub api_runtime: Arc<arc_swap::ArcSwap<crate::config::ApiRuntime>>,
 }
@@ -292,6 +295,7 @@ impl Server {
                 draining,
                 srtla: shared_srtla,
                 webhooks: None,
+                stream_lifecycle: Arc::new(Mutex::new(())),
                 api_runtime,
             }),
             workers,
@@ -528,6 +532,7 @@ impl Server {
                     // sees the same one the internal gate writes to.
                     srtla: old.srtla.clone(),
                     webhooks: Some(handle),
+                    stream_lifecycle: Arc::clone(&old.stream_lifecycle),
                     api_runtime: Arc::clone(&old.api_runtime),
                 })
             }

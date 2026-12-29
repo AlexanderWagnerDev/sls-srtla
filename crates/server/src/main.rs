@@ -151,7 +151,8 @@ fn main() -> std::process::ExitCode {
         tracing::info!(path = %backup.display(), "database backed up");
     }
     if let Some(key) = &report.admin_key {
-        // Printed exactly once, on stderr, never logged again.
+        // Printed exactly once, on stderr, never logged again. A key read from
+        // database.admin_key_file never reaches report.admin_key.
         eprintln!("sls-srtla: generated admin API key: {}", key.plaintext);
         eprintln!("sls-srtla: store it now; it is not shown again");
     }

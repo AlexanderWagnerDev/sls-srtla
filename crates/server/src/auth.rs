@@ -134,6 +134,21 @@ impl BruteForce {
             .is_some_and(|until| now < until)
     }
 
+    /// Check the ban and clear the failure counter on a successful attempt.
+    #[must_use]
+    pub fn accept(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut map = self.failures.lock();
+        if map
+            .get(&ip)
+            .and_then(|entry| entry.banned_until)
+            .is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        map.remove(&ip);
+        true
+    }
+
     /// Clear the counter after a success.
     pub fn clear(&self, ip: IpAddr) {
         self.failures.lock().remove(&ip);
@@ -279,7 +294,9 @@ impl Auth {
                 }
             }
         };
-        self.srt.clear(ip);
+        if !self.srt.accept(ip, now) {
+            return PublisherAuth::Banned;
+        }
         PublisherAuth::Accepted {
             stream_id: stream.id,
             publisher_key: stream.publisher_key.clone(),
@@ -298,7 +315,9 @@ impl Auth {
         let snapshot = self.snapshot.load();
         match snapshot.stream_by_player_key_indexed(key) {
             Some(stream) => {
-                self.srt.clear(ip);
+                if !self.srt.accept(ip, now) {
+                    return PlayerAuth::Banned;
+                }
                 PlayerAuth::Accepted {
                     stream_id: stream.id,
                     publisher_key: stream.publisher_key.clone(),
@@ -320,7 +339,9 @@ impl Auth {
         let snapshot = self.snapshot.load();
         let hash = snapshot.hash_key(token);
         if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
-            self.api.clear(ip);
+            if !self.api.accept(ip, now) {
+                return ApiAuth::Banned;
+            }
             return ApiAuth::Accepted {
                 key_id: key.id,
                 permissions: key.permissions,
@@ -329,7 +350,9 @@ impl Auth {
         }
         match snapshot.legacy_api_key(token) {
             Some(key) if key.active => {
-                self.api.clear(ip);
+                if !self.api.accept(ip, now) {
+                    return ApiAuth::Banned;
+                }
                 ApiAuth::Accepted {
                     key_id: key.id,
                     permissions: key.permissions,
@@ -378,7 +401,11 @@ impl Auth {
         let snapshot = self.snapshot.load();
         let found = snapshot.stream_by_stats_key(key, player_key_as_stats_key);
         match found {
-            Some(_) => self.stats.clear(ip),
+            Some(_) => {
+                if !self.stats.accept(ip, now) {
+                    return None;
+                }
+            }
             None => {
                 self.stats.fail(ip, now);
             }
@@ -645,6 +672,24 @@ mod tests {
             a.publisher("live_test_a", ip(), now),
             PublisherAuth::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn accept_refuses_a_banned_address_and_keeps_the_ban() {
+        let a = auth();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = a.srt.fail(ip(), now);
+        }
+        assert!(
+            !a.srt.accept(ip(), now),
+            "a token validated after a concurrent ban must not log in"
+        );
+        assert!(a.srt.is_banned(ip(), now));
+        let fresh = auth();
+        let _ = fresh.srt.fail(ip(), now);
+        assert!(fresh.srt.accept(ip(), now));
+        assert!(!fresh.srt.is_banned(ip(), now));
     }
 
     #[test]

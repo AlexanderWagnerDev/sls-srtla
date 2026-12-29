@@ -402,6 +402,7 @@ pub fn publisher_session(
         started: Instant::now(),
         worker,
         via_srtla: accepted.via_srtla,
+        publisher_alias_id: accepted.publisher_alias_id,
         bytes_received: AtomicU64::new(0),
         packets_received: AtomicU64::new(0),
         rtt_ms: AtomicU64::new(0),

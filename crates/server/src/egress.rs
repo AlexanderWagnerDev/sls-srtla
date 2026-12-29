@@ -367,6 +367,7 @@ mod tests {
                 started: Instant::now(),
                 worker: 0,
                 via_srtla: false,
+                publisher_alias_id: None,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),

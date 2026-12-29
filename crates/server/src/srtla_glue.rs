@@ -231,16 +231,9 @@ pub fn spawn(
         srtla::Driver::new(listen, upstream, receiver_cfg).map_err(|e| e.to_string())?;
     let bound = driver.local_addr().map_err(|e| e.to_string())?;
     let observer_peer = Arc::clone(&real_peer);
-    driver.set_binding_observer(move |port, uplinks| match uplinks {
-        Some(addresses) => {
-            let ips: Vec<IpAddr> = addresses.into_iter().map(|a| a.ip()).collect();
-            if observer_peer.knows(port) {
-                observer_peer.update(port, ips);
-            } else {
-                observer_peer.bind(port, ips);
-            }
-        }
-        None => observer_peer.unbind(port),
+    let observer_status = Arc::clone(&status);
+    driver.set_binding_observer(move |port, uplinks| {
+        observe_binding(&observer_peer, &observer_status, port, uplinks);
     });
 
     let thread = std::thread::Builder::new()
@@ -301,6 +294,29 @@ pub fn spawn(
         status,
         upstream_addr: bound,
     })
+}
+
+/// Keep the real-peer map and stream status bindings in line with one group.
+fn observe_binding(
+    real_peer: &RealPeer,
+    status: &SrtlaStatus,
+    port: u16,
+    uplinks: Option<Vec<SocketAddr>>,
+) {
+    match uplinks {
+        Some(addresses) => {
+            let ips: Vec<IpAddr> = addresses.into_iter().map(|a| a.ip()).collect();
+            if real_peer.knows(port) {
+                real_peer.update(port, ips);
+            } else {
+                real_peer.bind(port, ips);
+            }
+        }
+        None => {
+            real_peer.unbind(port);
+            status.unbind_port(port);
+        }
+    }
 }
 
 /// Bring the uplink map in line with the driver's groups; returns their ports.
@@ -418,5 +434,27 @@ mod tests {
         let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
         assert_eq!(map.primary(local), None);
         assert!(map.knows(9));
+    }
+
+    #[test]
+    fn a_closed_group_unbinds_its_stream_status_binding() {
+        let peer = RealPeer::new();
+        let status = SrtlaStatus::default();
+        status.bind_stream(4000, 1);
+        status.set_per_stream(HashMap::from([(1, Arc::new(Vec::new()))]));
+        observe_binding(
+            &peer,
+            &status,
+            4000,
+            Some(vec!["127.0.0.1:4000".parse().unwrap()]),
+        );
+        assert!(peer.knows(4000));
+        observe_binding(&peer, &status, 4000, None);
+        assert!(!peer.knows(4000));
+        assert!(
+            status.links_for(1).is_none(),
+            "a closed group must not leave its port attributed to the old stream"
+        );
+        assert!(!status.bindings().contains_key(&4000));
     }
 }

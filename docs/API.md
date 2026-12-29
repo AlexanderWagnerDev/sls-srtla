@@ -191,8 +191,9 @@ Requires `read`. One stream in the same shape as the list.
 ### `PATCH /api/v1/streams/{id}`
 
 Requires `write`. Any subset of `name`, `description`, `max_bitrate_kbps`,
-`max_players`, `takeover`, `passphrase`. Send `null` to clear a value. Answers
-with the updated stream.
+`max_players`, `takeover`, `passphrase`. Send `null` to clear a value. Changing
+or clearing `passphrase` disconnects the running publisher; players stay
+connected. Answers with the updated stream.
 
 ### `DELETE /api/v1/streams/{id}`
 
@@ -258,8 +259,9 @@ aliases count as failed publisher authentications.
 
 Requires `write`. Revokes one alias by numeric stream and alias ids and answers
 204 (404 if that stream has no such alias). The snapshot is swapped before the
-response, so the next publisher connection cannot use it. Aliases are not
-reactivated when a stream is deleted and recreated.
+response, so the next publisher connection cannot use it, and a live publisher
+that authenticated with the alias is disconnected. Aliases are not reactivated
+when a stream is deleted and recreated.
 
 ### `POST /api/v1/streams/{id}/players`
 
@@ -269,8 +271,9 @@ An entry is a player key or `{"player_key":…,"stats_key":…}`, as on stream
 creation. A player that stays in the list keeps its stats key unless a new one
 is supplied; `player_stats_keys` holds the keys generated or set by this
 request, once. Players removed from the list lose both their stats key and
-their player key as a stats key immediately. Send `{}` (no `player_keys` field)
-to replace the list with one generated `play_` key.
+their player key as a stats key immediately, and their running sessions are
+disconnected. Send `{}` (no `player_keys` field) to replace the list with one
+generated `play_` key.
 
 ```json
 {"player_keys":["play_feed1",{"player_key":"play_feed1-low","stats_key":"sts_myown1"}]}
@@ -289,9 +292,12 @@ optional body sets the player's own stats key; without it a new player gets a
 generated `sts_…` key and an existing one keeps its key. 201 when the player was
 added (or moved into the stream), 200 when it already belonged to it. A key
 owned by another stream answers 409; with `?move=1` it is moved into this
-stream in the same transaction and keeps its stats key. The answer carries the
+stream in the same transaction, keeps its stats key, and its running session on
+the old stream is disconnected. The answer carries the
 stats key only when this request set or generated it (`null` otherwise). A
-player key that contains `/` is addressed with `%2F`.
+player key that contains `/` is addressed with `%2F`. A player key has at most
+one live session per stream: a new connection with the same key replaces the
+previous session.
 
 ```json
 {"stats_key":"sts_myown1"}

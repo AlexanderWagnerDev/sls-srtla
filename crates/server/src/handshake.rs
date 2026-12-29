@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use srt::RejectReason;
 use srt::listener::{Decision, HandshakeInfo, Listener};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,10 +33,13 @@ pub const PENDING_TTL: Duration = Duration::from_secs(30);
 /// connection, if it still completes, is then closed at `accept`.
 pub const PENDING_MAX: usize = 4096;
 
+/// The most entries one source address may keep waiting at once.
+pub const PENDING_PER_SOURCE: usize = PENDING_MAX / 4;
+
 /// Hook results by the socket id of their handshake.
 #[derive(Debug)]
 pub struct Pending<T> {
-    entries: Mutex<HashMap<i32, (Instant, T)>>,
+    entries: Mutex<HashMap<i32, (Instant, Option<IpAddr>, T)>>,
 }
 
 impl<T> Default for Pending<T> {
@@ -49,28 +53,54 @@ impl<T> Default for Pending<T> {
 impl<T> Pending<T> {
     /// Record the hook's result for the handshake on `socket`.
     pub fn insert(&self, socket: i32, value: T) {
-        self.insert_at(socket, value, Instant::now());
+        self.insert_at(socket, None, value, Instant::now());
     }
 
-    fn insert_at(&self, socket: i32, value: T, now: Instant) {
+    /// Record a hook result and its source address, refusing a source that
+    /// already holds its share of the table.
+    #[must_use]
+    pub fn insert_from(&self, socket: i32, source: Option<IpAddr>, value: T) -> bool {
+        self.insert_from_at(socket, source, value, Instant::now())
+    }
+
+    fn insert_from_at(&self, socket: i32, source: Option<IpAddr>, value: T, now: Instant) -> bool {
         let mut entries = self.entries.lock();
-        entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < PENDING_TTL);
+        entries.retain(|_, (at, _, _)| now.saturating_duration_since(*at) < PENDING_TTL);
+        if let Some(source) = source {
+            let owned = entries
+                .iter()
+                .filter(|(_, (_, entry_source, _))| *entry_source == Some(source))
+                .count();
+            if owned >= PENDING_PER_SOURCE {
+                return false;
+            }
+        }
         while entries.len() >= PENDING_MAX {
             let Some(oldest) = entries
                 .iter()
-                .min_by_key(|(_, (at, _))| *at)
+                .filter(|(_, (_, entry_source, _))| *entry_source == source)
+                .min_by_key(|(_, (at, _, _))| *at)
                 .map(|(id, _)| *id)
             else {
-                break;
+                // Never evict another source's pending result to make room.
+                return false;
             };
             entries.remove(&oldest);
         }
-        entries.insert(socket, (now, value));
+        entries.insert(socket, (now, source, value));
+        true
+    }
+
+    fn insert_at(&self, socket: i32, source: Option<IpAddr>, value: T, now: Instant) {
+        let _ = self.insert_from_at(socket, source, value, now);
     }
 
     /// Take the result recorded for the accepted `socket`, if any.
     pub fn take(&self, socket: i32) -> Option<T> {
-        self.entries.lock().remove(&socket).map(|(_, value)| value)
+        self.entries
+            .lock()
+            .remove(&socket)
+            .map(|(_, _, value)| value)
     }
 
     /// Entries waiting for `accept`.
@@ -117,6 +147,7 @@ where
     let pending = Arc::new(Pending::default());
     let hook_pending = Arc::clone(&pending);
     listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
+        let source = info.peer.map(|a| a.ip());
         match authenticate(info) {
             Ok(accepted) => {
                 let decision = match (accepted.passphrase(), accepted.latency_ms()) {
@@ -124,8 +155,11 @@ where
                     (None, Some(latency_ms)) => Decision::AcceptWithLatency(latency_ms),
                     (None, None) => Decision::Accept,
                 };
-                hook_pending.insert(info.socket, accepted);
-                decision
+                if hook_pending.insert_from(info.socket, source, accepted) {
+                    decision
+                } else {
+                    Decision::Reject(RejectReason::TooManyRequests)
+                }
             }
             Err(reason) => Decision::Reject(reason),
         }
@@ -151,8 +185,8 @@ mod tests {
     fn an_entry_that_was_never_accepted_expires() {
         let pending = Pending::default();
         let start = Instant::now();
-        pending.insert_at(1, (), start);
-        pending.insert_at(2, (), start + PENDING_TTL + Duration::from_millis(1));
+        pending.insert_at(1, None, (), start);
+        pending.insert_at(2, None, (), start + PENDING_TTL + Duration::from_millis(1));
         assert_eq!(pending.take(1), None);
         assert_eq!(pending.take(2), Some(()));
     }
@@ -162,11 +196,39 @@ mod tests {
         let pending = Pending::default();
         let start = Instant::now();
         for i in 0..PENDING_MAX {
-            pending.insert_at(i as i32, (), start + Duration::from_micros(i as u64));
+            pending.insert_at(i as i32, None, (), start + Duration::from_micros(i as u64));
         }
-        pending.insert_at(-1, (), start + Duration::from_secs(1));
+        pending.insert_at(-1, None, (), start + Duration::from_secs(1));
         assert_eq!(pending.len(), PENDING_MAX);
         assert_eq!(pending.take(0), None, "the oldest entry was dropped");
         assert_eq!(pending.take(-1), Some(()));
+    }
+
+    #[test]
+    fn one_source_cannot_evict_another_sources_pending_result() {
+        let pending = Pending::default();
+        let start = Instant::now();
+        let victim: IpAddr = "198.51.100.7".parse().unwrap();
+        let attacker: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(pending.insert_from_at(1, Some(victim), "victim", start));
+        for i in 0..PENDING_PER_SOURCE {
+            assert!(pending.insert_from_at(
+                2 + i as i32,
+                Some(attacker),
+                "attacker",
+                start + Duration::from_micros(i as u64)
+            ));
+        }
+        assert!(
+            !pending.insert_from_at(
+                -1,
+                Some(attacker),
+                "overflow",
+                start + Duration::from_secs(1)
+            ),
+            "a source at its quota is refused instead of evicting an older result"
+        );
+        assert_eq!(pending.take(1), Some("victim"));
+        assert_eq!(pending.len(), PENDING_PER_SOURCE);
     }
 }

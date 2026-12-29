@@ -582,13 +582,17 @@ fn an_admin_key_file_is_used_verbatim() {
     let keyfile = dir.path().join("admin.key");
     std::fs::write(&keyfile, "ak_from_a_docker_secret_1234567890\n").unwrap();
     let (store, report) = Store::open(&path, true, false, false, Some(&keyfile)).unwrap();
-    let key = report.admin_key.unwrap();
-    assert_eq!(
-        key.plaintext, "ak_from_a_docker_secret_1234567890",
-        "the file wins"
+    assert!(
+        report.admin_key.is_none(),
+        "a key loaded from admin_key_file must never be exposed for printing"
     );
-    let hash = store.snapshot().hash_key(&key.plaintext);
-    assert!(store.snapshot().api_key(&hash).is_some());
+    let hash = store
+        .snapshot()
+        .hash_key("ak_from_a_docker_secret_1234567890");
+    assert!(
+        store.snapshot().api_key(&hash).is_some(),
+        "the file key is stored verbatim"
+    );
 }
 
 #[test]
@@ -598,6 +602,50 @@ fn a_short_admin_key_file_is_refused() {
     let keyfile = dir.path().join("admin.key");
     std::fs::write(&keyfile, "short\n").unwrap();
     assert!(Store::open(&path, true, false, false, Some(&keyfile)).is_err());
+}
+
+#[test]
+fn an_imported_api_key_with_legacy_access_logs_can_be_deleted_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let (store, report) = Store::open(&path, false, true, true, None).unwrap();
+    assert!(report.imported_sls);
+    let key_id = store
+        .snapshot()
+        .legacy_api_key("ak_sls_existing")
+        .expect("the SLS key is imported")
+        .id;
+    store
+        .delete_api_key(key_id)
+        .expect("a legacy FK must not block revoking an imported key");
+    assert!(store.snapshot().legacy_api_key("ak_sls_existing").is_none());
+    let conn = Connection::open(&path).unwrap();
+    let detached: Option<i64> = conn
+        .query_row(
+            "SELECT api_key_id FROM sls_access_logs_legacy LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(detached.is_none(), "the key reference is cleared");
+    conn.execute(
+        "UPDATE sls_access_logs_legacy SET timestamp = datetime('now', '-10 days')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(store.prune_access_logs(1).unwrap(), 1);
+    let conn = Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sls_access_logs_legacy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "legacy access logs follow the retention policy"
+    );
 }
 
 #[test]

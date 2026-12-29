@@ -986,7 +986,11 @@ impl Store {
                 "INSERT INTO api_keys(key_hash, name, permissions, active) VALUES (?1, 'admin', 'admin', 1)",
                 params![generated.hash_hex],
             )?;
-            report.admin_key = Some(generated);
+            // A key loaded from admin_key_file is not freshly generated: never
+            // expose it through the one-time stderr print.
+            if admin_key_file.is_none() {
+                report.admin_key = Some(generated);
+            }
         }
 
         report.streams =
@@ -1931,6 +1935,16 @@ impl Store {
     /// Fails for an unknown id.
     pub fn delete_api_key(&self, id: i64) -> Result<(), DbError> {
         let conn = self.conn.lock();
+        // An imported SLS access_logs table still references api_keys(id) with
+        // no ON DELETE action; detach its rows so the key can be revoked.
+        if table_exists(&conn, "sls_access_logs_legacy")?
+            && column_exists(&conn, "sls_access_logs_legacy", "api_key_id")?
+        {
+            conn.execute(
+                "UPDATE sls_access_logs_legacy SET api_key_id = NULL WHERE api_key_id = ?1",
+                params![id],
+            )?;
+        }
         let changed = conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
         if changed == 0 {
             return Err(DbError::NotFound(format!("api key {id}")));
@@ -1969,6 +1983,17 @@ impl Store {
         // In steps, so that a day's worth of statistics polls does not keep every
         // other user of the connection waiting for the whole delete.
         let mut removed = 0;
+        {
+            let conn = self.conn.lock();
+            if table_exists(&conn, "sls_access_logs_legacy")?
+                && column_exists(&conn, "sls_access_logs_legacy", "timestamp")?
+            {
+                removed += conn.execute(
+                    "DELETE FROM sls_access_logs_legacy WHERE timestamp < datetime('now', ?1)",
+                    params![format!("-{days} days")],
+                )?;
+            }
+        }
         loop {
             let conn = self.conn.lock();
             let step = conn.execute(

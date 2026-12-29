@@ -291,6 +291,7 @@ mod tests {
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             srtla: None,
             webhooks: None,
+            stream_lifecycle: Arc::new(parking_lot::Mutex::new(())),
             api_runtime: runtime,
         }
     }
