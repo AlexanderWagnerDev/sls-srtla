@@ -28,6 +28,16 @@ workflow publishes exactly that section as the release notes.
   legacy access logs follow retention; closed SRTLA groups clear their stream
   binding; successful logins recheck a concurrent ban; pending handshake results
   are capped per source address.
+- `srtla`: the registration rate limit now covers every REG1 and REG2 from a
+  source IP, also when the answer is REG_ERR or REG_NGP (`SEC-06`). REG2 has its
+  own budget, eight times `reg_burst` and `reg_per_sec`.
+- `srtla`: a KEEPALIVE of any length on a registered link is echoed and keeps the
+  link alive; before, only 2, 10, 32 and 38 bytes were (`KA-02`, `TMO-01`).
+- `srtla`: a REG2 with an unknown group ID gets REG_NGP also from an address whose
+  own group is still pending; before, it got REG_ERR (`REG-05`).
+- `srtla`: a repeated REG1 no longer discards the pending group, so a late REG2
+  still works. The same sender ID gets the same REG2 again, another one gets a
+  second group (`TMO-04`).
 
 ## [0.1.5] - 2026-12-27
 
