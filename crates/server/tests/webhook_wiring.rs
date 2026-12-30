@@ -142,7 +142,11 @@ fn a_publisher_transition_reaches_a_real_endpoint() {
     let body_start = delivered.request.find("\r\n\r\n").expect("headers end");
     let body = &delivered.request[body_start + 4..];
     assert!(body.contains("publisher.connected"), "{body}");
-    assert!(body.contains("live_hooked"), "{body}");
+    assert!(body.contains("live_hook…"), "{body}");
+    assert!(
+        !body.contains("live_hooked"),
+        "the key is a credential: {body}"
+    );
 
     // The signature must verify against the secret with the body that was sent.
     let timestamp_header = delivered
@@ -426,7 +430,7 @@ fn link_events<T>(
     let _alive = stop(server, relay, caller);
 
     let events = events.join().unwrap();
-    assert_eq!(events[0]["stream"], "live_links");
+    assert_eq!(events[0]["stream"], "live_link…");
     assert_eq!(events[0]["stream_id"], stream_id);
     events
 }

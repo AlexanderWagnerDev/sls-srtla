@@ -78,6 +78,8 @@ rate_limit = 600
 rate_limit_stats = 300
 trust_forwarded_for = false
 max_body_bytes = 65536
+# 0 means half of the open file limit (LimitNOFILE).
+max_connections = 0
 
 [database]
 path = "/var/lib/sls/streams.db"

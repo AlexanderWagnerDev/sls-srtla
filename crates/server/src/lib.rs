@@ -27,6 +27,7 @@ pub mod db;
 pub mod duration;
 pub mod egress;
 pub mod handshake;
+pub mod http;
 pub mod ingest;
 pub mod loss_ttl;
 pub mod media;

@@ -11,6 +11,39 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `api`: a `read` API key gets publisher and player keys only masked
+  (`live_abcd…`) from `/api/v1/streams` and `/api/v1/sessions`. A tool that needs
+  the full keys needs a `write` key.
+- `webhooks`: the `stream` field carries the publisher key masked. Identify the
+  stream by `stream_id`, which is unchanged.
+- `ingest`: with `ingest.allow_unencrypted = false` and no `ingest.passphrase`, a
+  publisher of a stream without a passphrase is refused, as documented. Give the
+  stream a passphrase or set `ingest.passphrase`.
+
+### Added
+
+- `api`: `api.max_connections` limits the open HTTP connections. The default `0`
+  takes half of the process's open file limit.
+
+### Changed
+
+- `api`: an HTTP connection without a request for 60 s is closed, and a request that
+  takes longer than 30 s answers 408.
+- `auth`: a key that worked from an address in the last seven days keeps working
+  while that address is blocked for wrong keys.
+- `api`: `/readyz` answers 503 while the SRTLA receiver does not work.
+
+### Fixed
+
+- `srtla`: the receiver keeps running after an interrupted or failed poll.
+- `worker`: the log line about a slow player masks the player key.
+
+### Security
+
+- Security fixes in the SRT, SRTLA and HTTP listeners.
+
 ## [0.1.6] - 2026-12-30
 
 ### Added

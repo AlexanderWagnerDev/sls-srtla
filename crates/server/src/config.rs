@@ -363,6 +363,8 @@ pub struct ApiConfig {
     pub player_key_as_stats_key: bool,
     /// Maximum request body.
     pub max_body_bytes: usize,
+    /// Maximum open HTTP connections; 0 takes half of the process's file limit.
+    pub max_connections: usize,
 }
 
 impl Default for ApiConfig {
@@ -374,6 +376,7 @@ impl Default for ApiConfig {
             trust_forwarded_for: false,
             player_key_as_stats_key: true,
             max_body_bytes: 64 * 1024,
+            max_connections: 0,
         }
     }
 }
@@ -620,6 +623,13 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a publisher needs a passphrase of its stream: unencrypted ingest is
+    /// off and the listener has no passphrase that covers every stream.
+    #[must_use]
+    pub fn stream_passphrase_required(&self) -> bool {
+        !self.ingest.allow_unencrypted && self.ingest.effective_passphrase().is_none()
     }
 
     /// Effective SRT options for the publisher listener.

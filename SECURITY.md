@@ -34,7 +34,8 @@ The design assumes:
   keepalives from registered links, and ACKs to registered links; everything else
   is dropped with a counter.
 - Open an SRT handshake to either listener and be rejected. Brute-force attempts
-  are counted per source IP and produce a temporary ban.
+  are counted per source IP and produce a temporary ban. The ban does not apply to
+  a key that already worked from that IP.
 - Reach the HTTP API and get 401, 404 or 429.
 
 ### What an attacker cannot do
@@ -55,7 +56,8 @@ The design assumes:
 - Find a key in a log: every request path is stripped of its query string before a
   log line or metric label is written.
 - Grow memory without bound: the SRTLA group, link, pending-group and rate-source
-  tables are all capped, and the registration rate is enforced per source IP.
+  tables are all capped, and the registration rate is enforced per source IP. HTTP
+  connections are capped in total and per source IP, and idle ones are closed.
 
 ### Opt-in legacy compatibility
 

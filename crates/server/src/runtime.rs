@@ -164,13 +164,16 @@ impl Server {
 
         // Ingest listener. The public listener sees real client addresses, so the
         // gate uses them directly.
-        let gate = Arc::new(PublisherGate::new(
-            Arc::clone(&auth),
-            Arc::clone(&registry),
-            Arc::clone(&real_peer),
-            crate::ingest::GateKind::Public,
-            config.ingest.max_streams,
-        ));
+        let gate = Arc::new(
+            PublisherGate::new(
+                Arc::clone(&auth),
+                Arc::clone(&registry),
+                Arc::clone(&real_peer),
+                crate::ingest::GateKind::Public,
+                config.ingest.max_streams,
+            )
+            .with_stream_passphrase_required(config.stream_passphrase_required()),
+        );
         let ingest = Ingest::bind(
             config.ingest.listen,
             &config.ingest_options(),
@@ -229,6 +232,7 @@ impl Server {
                     crate::ingest::GateKind::Internal,
                     config.ingest.max_streams,
                 )
+                .with_stream_passphrase_required(config.stream_passphrase_required())
                 .with_srtla_status(Arc::clone(&srtla_status)),
             );
             let listener = Ingest::bind(
@@ -352,6 +356,9 @@ impl Server {
         }
         if next.api.max_body_bytes != before.api.max_body_bytes {
             needs_restart.push("api.max_body_bytes");
+        }
+        if next.api.max_connections != before.api.max_connections {
+            needs_restart.push("api.max_connections");
         }
         if next.ingest.latency_ms != before.ingest.latency_ms
             || next.ingest.max_latency_ms != before.ingest.max_latency_ms

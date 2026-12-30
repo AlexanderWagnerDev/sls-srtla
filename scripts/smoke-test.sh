@@ -106,6 +106,24 @@ echo "== API without a token is 401"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/api/v1/streams")
 [[ "$code" = "401" ]] || { echo "expected 401, got $code"; exit 1; }
 
+echo "== SRTLA answers after the process was stopped and resumed"
+kill -STOP "$PID"
+sleep 0.5
+kill -CONT "$PID"
+sleep 0.5
+python3 - "$PORT_SRTLA" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+    sender.settimeout(5)
+    sender.sendto(b"\x92\x00" + b"s" * 256, ("127.0.0.1", int(sys.argv[1])))
+    answer = sender.recv(2048)
+assert answer[:2] == b"\x92\x01", f"REG1 was answered with {answer[:2].hex()}"
+PY
+curl -fsS "http://127.0.0.1:$PORT_API/readyz"
+echo
+
 echo "== SIGTERM and graceful shutdown"
 START=$(date +%s%N)
 kill -TERM "$PID"

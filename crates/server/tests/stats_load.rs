@@ -105,8 +105,7 @@ fn harness_with(adjust: impl FnOnce(&mut Config)) -> Harness {
         .block_on(async { server::api::bind(loopback()) })
         .unwrap();
     let api = listener.local_addr().unwrap();
-    let service = server::api::router(shared).into_make_service_with_connect_info::<SocketAddr>();
-    http.spawn(async move { axum::serve(listener, service).await });
+    http.spawn(server::http::serve(shared, listener));
     Harness {
         http: Some(http),
         server: Some(server),

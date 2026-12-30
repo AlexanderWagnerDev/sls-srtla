@@ -88,6 +88,8 @@ pub struct Event {
     pub event: String,
     /// Unix seconds.
     pub timestamp: u64,
+    /// The publisher key, masked: it is a credential and webhooks use plain HTTP.
+    /// `stream_id` identifies the stream.
     pub stream: Option<String>,
     pub stream_id: Option<i64>,
     pub peer: Option<String>,
@@ -95,15 +97,15 @@ pub struct Event {
 }
 
 impl Event {
-    /// Build an event with the current time.
+    /// Build an event with the current time for the stream of `publisher_key`.
     #[must_use]
-    pub fn new(kind: EventKind, stream: Option<String>, stream_id: Option<i64>) -> Self {
+    pub fn new(kind: EventKind, publisher_key: Option<String>, stream_id: Option<i64>) -> Self {
         Self {
             event: kind.as_str().to_string(),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
-            stream,
+            stream: publisher_key.as_deref().map(crate::secret::redact),
             stream_id,
             peer: None,
             detail: None,
@@ -221,6 +223,13 @@ mod tests {
         for kind in EventKind::all() {
             assert_eq!(EventKind::parse(kind.as_str()), Some(*kind));
         }
+    }
+
+    #[test]
+    fn an_event_carries_the_publisher_key_only_masked() {
+        let event = Event::new(EventKind::StreamLive, Some("live_abcdefgh".into()), Some(3));
+        assert_eq!(event.stream.as_deref(), Some("live_abcd…"));
+        assert_eq!(event.stream_id, Some(3));
     }
 
     #[test]

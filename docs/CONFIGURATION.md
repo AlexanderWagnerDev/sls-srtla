@@ -134,7 +134,7 @@ It is never a partial start.
 | `loss_report_max_ms` | `50` | Target wait, in ms, before libsrt reports a gap on a publisher socket as lost. `loss_max_ttl` counts packets, so when a sender drops to a low bitrate the same packet count takes much longer and a retransmission can come too late. Once per second the server measures each publisher's rate of unique packets (duplicates do not advance libsrt's wait) and sets the socket's `SRTO_LOSSMAXTTL` to the packets that arrive in this time, at least 1 and never above `loss_max_ttl`. For an SRTLA publisher the effective target is at least **300 ms** and the ceiling at least 1000 packets, because different mobile links deliver the same stream tens to hundreds of milliseconds apart; 50 ms is what 30 packets take at about 7 Mbit/s, which is only enough for plain SRT and was the cause of premature retransmissions on bonded uplinks. It is a packet-rate-based target, not a deadline: the rate is sampled once per second and the count is rounded up to at least one packet, so at very low rates one packet's spacing can exceed it, and libsrt's own periodic NAK timer is not affected (over SRTLA, `srtla.receiver.nak_hold` filters its reports). `0` keeps `loss_max_ttl` fixed as configured for both plain SRT and SRTLA and disables the floor. Needs a restart. |
 | `payload_size` | `1316` | `SRTO_PAYLOADSIZE`, seven MPEG-TS packets. |
 | `max_bitrate_kbps` | `50000` | Sizes the SRT buffers; it does not limit the bitrate (that is `limits.max_bitrate_kbps`). Set to your highest expected stream bitrate. The buffers hold `max_bitrate_kbps` for the highest latency a publisher may negotiate (`max_latency_ms`, or 8000 ms when that is `0`), plus 400 ms for retransmissions and 25 % headroom. libsrt allocates them during the handshake, before the negotiated latency is known, so a publisher above that latency overflows them ("No room to store incoming packet") and the server warns at accept. Packet memory is taken as data arrives, so the size is a ceiling (about 75 MB per publisher at the defaults); an idle connection only holds the bookkeeping, a few MB at most. |
-| `allow_unencrypted` | `true` | When `false`, a publisher without a passphrase is refused. Turn it off only after every stream has one. |
+| `allow_unencrypted` | `true` | When `false`, an unencrypted publisher is refused, and so is every publisher of a stream that has no passphrase while `passphrase` is unset. Turn it off only after every stream has a passphrase or `passphrase` is set. |
 | `passphrase` | unset | SRT passphrase for the publisher listener, for every stream that has no passphrase of its own. 10–79 bytes. |
 | `peer_idle_timeout_ms` | unset | `SRTO_PEERIDLETIMEO`. Unset leaves libsrt's default. |
 | `max_streams` | `256` | Concurrent publishers. |
@@ -207,9 +207,10 @@ to parse, so nothing is silently ignored.
 | `listen` | `"0.0.0.0:8080"` | Every interface, matching SLS. Firewall it or expose it through a reverse proxy. |
 | `rate_limit` | `600` | Requests per minute per IP for `/api/v1`, enforced by a token bucket. `0` disables it. |
 | `rate_limit_stats` | `300` | Requests per minute per IP for `/stats`, same bucket, separate budget. |
-| `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`. On only behind a proxy you control. |
+| `trust_forwarded_for` | `false` | Honour `X-Forwarded-For`: the last address in the last header line, which the proxy added, is the client. On only behind a proxy you control. Turn it on behind a reverse proxy: without it all clients share the proxy's address, so they share one rate limit and one brute-force block. |
 | `player_key_as_stats_key` | `true` | Accept a player key as the key on `/stats?key=`. Off requires the stream's or a player's own stats key. |
 | `max_body_bytes` | `65536` | Maximum request body. |
+| `max_connections` | `0` | Maximum open HTTP connections; a connection beyond it is closed at once. `0` takes half of the process's open file limit (`LimitNOFILE`), 512 where that is unknown. One address gets at most a quarter, except loopback and, with `trust_forwarded_for`, every address. |
 
 The modern `/stats` routes always require a key: the stream's stats key, a
 player's own stats key, or (while `player_key_as_stats_key` is on) a player key.
@@ -222,6 +223,9 @@ A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/read
 and `/metrics` are never throttled, so a monitoring scrape cannot be starved by user
 traffic.
 
+A connection without a request for 60 s is closed; a client opens a new one for its
+next request. A request that takes longer than 30 s, its body included, answers `408`.
+
 ## Reloading with `SIGHUP`
 
 `SIGHUP` re-reads the configuration file. These settings take effect immediately:
@@ -233,7 +237,7 @@ traffic.
 
 These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
-`ingest.passphrase`, `api.max_body_bytes`, limits, receiver settings,
+`ingest.passphrase`, `api.max_body_bytes`, `api.max_connections`, limits, receiver settings,
 `compatibility.legacy_publisher_aliases`, `compatibility.legacy_stats_mode` and
 `server.worker_threads`. Alias creation and revocation need no restart. The log
 names them:

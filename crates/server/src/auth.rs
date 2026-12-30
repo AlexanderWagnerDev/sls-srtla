@@ -11,6 +11,7 @@ use crate::secret;
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,12 +84,63 @@ struct Failure {
 ///
 /// SRT handshakes, stats requests and API calls are counted separately: an
 /// attacker hammering one must not lock out a legitimate sender on another.
+///
+/// A ban stops guessing, not a login that worked before: an address keeps access
+/// with the credential it used successfully in the last [`REMEMBER_LOGIN`]. Other
+/// people can cause failures on an address, through a shared proxy for example.
+/// Every other credential stays refused, so a ban still ends a guessing run.
 #[derive(Debug)]
 pub struct BruteForce {
-    failures: Mutex<HashMap<IpAddr, Failure>>,
+    state: Mutex<Attempts>,
+    /// Keys the credential hashes; random per process.
+    hasher: RandomState,
     max_failures: u32,
     window: Duration,
     ban: Duration,
+}
+
+/// How long an address stays exempt from a ban for a credential it used.
+const REMEMBER_LOGIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Addresses remembered per credential. The number of valid credentials bounds
+/// the rest, and one credential cannot displace the addresses of another.
+const REMEMBERED_PER_CREDENTIAL: usize = 256;
+
+#[derive(Debug, Default)]
+struct Attempts {
+    failures: HashMap<IpAddr, Failure>,
+    /// Last success by credential hash and address.
+    logins: HashMap<u64, HashMap<IpAddr, Instant>>,
+}
+
+impl Attempts {
+    fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
+        self.failures
+            .get(&ip)
+            .and_then(|entry| entry.banned_until)
+            .is_some_and(|until| now < until)
+    }
+
+    fn remembers(&self, ip: IpAddr, credential: u64, now: Instant) -> bool {
+        self.logins
+            .get(&credential)
+            .and_then(|addresses| addresses.get(&ip))
+            .is_some_and(|at| now.saturating_duration_since(*at) < REMEMBER_LOGIN)
+    }
+
+    fn remember(&mut self, ip: IpAddr, credential: u64, now: Instant) {
+        let addresses = self.logins.entry(credential).or_default();
+        if addresses.len() >= REMEMBERED_PER_CREDENTIAL
+            && !addresses.contains_key(&ip)
+            && let Some(oldest) = addresses
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(ip, _)| *ip)
+        {
+            addresses.remove(&oldest);
+        }
+        addresses.insert(ip, now);
+    }
 }
 
 impl BruteForce {
@@ -96,7 +148,8 @@ impl BruteForce {
     #[must_use]
     pub fn new(max_failures: u32, window: Duration, ban: Duration) -> Self {
         Self {
-            failures: Mutex::new(HashMap::new()),
+            state: Mutex::new(Attempts::default()),
+            hasher: RandomState::new(),
             max_failures,
             window,
             ban,
@@ -105,8 +158,8 @@ impl BruteForce {
 
     /// Record a failure and report whether the address is now banned.
     pub fn fail(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut map = self.failures.lock();
-        let entry = map.entry(ip).or_insert(Failure {
+        let mut state = self.state.lock();
+        let entry = state.failures.entry(ip).or_insert(Failure {
             count: 0,
             window_start: now,
             banned_until: None,
@@ -131,39 +184,48 @@ impl BruteForce {
     /// Whether the address is currently banned.
     #[must_use]
     pub fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
-        let map = self.failures.lock();
-        map.get(&ip)
-            .and_then(|entry| entry.banned_until)
-            .is_some_and(|until| now < until)
+        self.state.lock().is_banned(ip, now)
     }
 
-    /// Check the ban and clear the failure counter on a successful attempt.
+    /// Whether the address may log in with this valid `credential` now: it is not
+    /// banned, or it used the same credential before.
     #[must_use]
-    pub fn accept(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut map = self.failures.lock();
-        if map
-            .get(&ip)
-            .and_then(|entry| entry.banned_until)
-            .is_some_and(|until| now < until)
-        {
+    pub fn admits(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
+        let state = self.state.lock();
+        !state.is_banned(ip, now) || state.remembers(ip, self.hasher.hash_one(credential), now)
+    }
+
+    /// Check the ban on a successful attempt with `credential`. Without a ban the
+    /// failure counter is cleared; a remembered login does not end a ban.
+    #[must_use]
+    pub fn accept(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
+        let credential = self.hasher.hash_one(credential);
+        let mut state = self.state.lock();
+        if !state.is_banned(ip, now) {
+            state.failures.remove(&ip);
+        } else if !state.remembers(ip, credential, now) {
             return false;
         }
-        map.remove(&ip);
+        state.remember(ip, credential, now);
         true
     }
 
     /// Clear the counter after a success.
     pub fn clear(&self, ip: IpAddr) {
-        self.failures.lock().remove(&ip);
+        self.state.lock().failures.remove(&ip);
     }
 
     /// Drop expired entries. Called by the control-plane tick.
     pub fn prune(&self, now: Instant) {
-        let mut map = self.failures.lock();
+        let mut state = self.state.lock();
         let keep_for = self.ban.max(self.window);
-        map.retain(|_, entry| {
+        state.failures.retain(|_, entry| {
             entry.banned_until.is_some_and(|until| now < until)
                 || now.saturating_duration_since(entry.window_start) < keep_for
+        });
+        state.logins.retain(|_, addresses| {
+            addresses.retain(|_, at| now.saturating_duration_since(*at) < REMEMBER_LOGIN);
+            !addresses.is_empty()
         });
     }
 }
@@ -262,9 +324,7 @@ impl Auth {
     /// redacted form.
     #[must_use]
     pub fn publisher(&self, key: &str, ip: IpAddr, now: Instant) -> PublisherAuth {
-        if self.srt.is_banned(ip, now) {
-            return PublisherAuth::Banned;
-        }
+        let banned = self.srt.is_banned(ip, now);
         let snapshot = self.snapshot.load();
         // The canonical key always wins. Only a miss may consult the optional,
         // exact alias index; disabled snapshots return before hashing the alias.
@@ -272,12 +332,16 @@ impl Auth {
             Some(stream) => (stream, None),
             None => match snapshot.stream_by_legacy_publisher_alias(key) {
                 Some((alias_id, stream)) => (stream, Some(alias_id)),
+                None if banned => return PublisherAuth::Banned,
                 None => {
                     self.srt.fail(ip, now);
                     return PublisherAuth::UnknownKey;
                 }
             },
         };
+        if !self.srt.admits(ip, key, now) {
+            return PublisherAuth::Banned;
+        }
         if !stream.active {
             return PublisherAuth::Inactive;
         }
@@ -297,7 +361,7 @@ impl Auth {
                 }
             }
         };
-        if !self.srt.accept(ip, now) {
+        if !self.srt.accept(ip, key, now) {
             return PublisherAuth::Banned;
         }
         PublisherAuth::Accepted {
@@ -313,13 +377,10 @@ impl Auth {
     /// Authenticate a player handshake.
     #[must_use]
     pub fn player(&self, key: &str, ip: IpAddr, now: Instant) -> PlayerAuth {
-        if self.srt.is_banned(ip, now) {
-            return PlayerAuth::Banned;
-        }
         let snapshot = self.snapshot.load();
         match snapshot.stream_by_player_key_indexed(key) {
             Some(stream) => {
-                if !self.srt.accept(ip, now) {
+                if !self.srt.accept(ip, key, now) {
                     return PlayerAuth::Banned;
                 }
                 PlayerAuth::Accepted {
@@ -327,6 +388,7 @@ impl Auth {
                     publisher_key: stream.publisher_key.clone(),
                 }
             }
+            None if self.srt.is_banned(ip, now) => PlayerAuth::Banned,
             None => {
                 self.srt.fail(ip, now);
                 PlayerAuth::UnknownKey
@@ -337,13 +399,10 @@ impl Auth {
     /// Authenticate an API bearer token.
     #[must_use]
     pub fn api(&self, token: &str, ip: IpAddr, now: Instant) -> ApiAuth {
-        if self.api.is_banned(ip, now) {
-            return ApiAuth::Banned;
-        }
         let snapshot = self.snapshot.load();
         let hash = snapshot.hash_key(token);
         if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
-            if !self.api.accept(ip, now) {
+            if !self.api.accept(ip, token, now) {
                 return ApiAuth::Banned;
             }
             return ApiAuth::Accepted {
@@ -354,7 +413,7 @@ impl Auth {
         }
         match snapshot.legacy_api_key(token) {
             Some(key) if key.active => {
-                if !self.api.accept(ip, now) {
+                if !self.api.accept(ip, token, now) {
                     return ApiAuth::Banned;
                 }
                 ApiAuth::Accepted {
@@ -363,6 +422,7 @@ impl Auth {
                     rehash: Some(hash),
                 }
             }
+            _ if self.api.is_banned(ip, now) => ApiAuth::Banned,
             _ => {
                 self.api.fail(ip, now);
                 ApiAuth::Invalid
@@ -399,14 +459,11 @@ impl Auth {
         now: Instant,
         player_key_as_stats_key: bool,
     ) -> Option<Arc<StreamDef>> {
-        if self.stats.is_banned(ip, now) {
-            return None;
-        }
         let snapshot = self.snapshot.load();
         let found = snapshot.stream_by_stats_key(key, player_key_as_stats_key);
         match found {
             Some(_) => {
-                if !self.stats.accept(ip, now) {
+                if !self.stats.accept(ip, key, now) {
                     return None;
                 }
             }
@@ -685,14 +742,96 @@ mod tests {
             let _ = a.srt.fail(ip(), now);
         }
         assert!(
-            !a.srt.accept(ip(), now),
+            !a.srt.accept(ip(), "live_test_a", now),
             "a token validated after a concurrent ban must not log in"
         );
         assert!(a.srt.is_banned(ip(), now));
         let fresh = auth();
         let _ = fresh.srt.fail(ip(), now);
-        assert!(fresh.srt.accept(ip(), now));
+        assert!(fresh.srt.accept(ip(), "live_test_a", now));
         assert!(!fresh.srt.is_banned(ip(), now));
+    }
+
+    #[test]
+    fn a_ban_keeps_the_credential_that_worked_from_this_address() {
+        let a = auth();
+        let now = Instant::now();
+        assert!(matches!(
+            a.publisher("live_test_a", ip(), now),
+            PublisherAuth::Accepted { .. }
+        ));
+        for _ in 0..3 {
+            let _ = a.publisher("wrong", ip(), now);
+        }
+        assert_eq!(a.publisher("wrong", ip(), now), PublisherAuth::Banned);
+        assert!(
+            matches!(
+                a.publisher("live_test_a", ip(), now),
+                PublisherAuth::Accepted { .. }
+            ),
+            "the sender that was connected before can reconnect"
+        );
+        assert_eq!(
+            a.player("play_a", ip(), now),
+            PlayerAuth::Banned,
+            "a valid credential that never worked from here stays refused"
+        );
+        assert!(
+            a.srt.is_banned(ip(), now),
+            "the reconnect must not end the ban for everyone else"
+        );
+        let other = "198.51.100.10".parse().unwrap();
+        for _ in 0..3 {
+            let _ = a.publisher("wrong", other, now);
+        }
+        assert_eq!(
+            a.publisher("live_test_a", other, now),
+            PublisherAuth::Banned,
+            "the exemption belongs to the address that logged in"
+        );
+    }
+
+    #[test]
+    fn api_and_stats_clients_keep_access_during_a_ban_of_their_address() {
+        let a = auth();
+        let now = Instant::now();
+        let api = |token| a.api(token, ip(), now);
+        let stats = |key| a.stats(key, ip(), now, true).is_some();
+        assert!(matches!(api("ak_admin"), ApiAuth::Accepted { .. }));
+        assert!(stats("sts_test1"));
+        for _ in 0..3 {
+            let _ = api("ak_wrong");
+            assert!(!stats("sts_wrong"));
+        }
+        assert_eq!(api("ak_wrong"), ApiAuth::Banned);
+        assert!(matches!(api("ak_admin"), ApiAuth::Accepted { .. }));
+        assert!(stats("sts_test1"));
+        assert!(!stats("sts_of_play_a"), "never used from this address");
+    }
+
+    #[test]
+    fn remembered_logins_are_bounded_per_credential_and_expire() {
+        let limiter = BruteForce::new(1, Duration::from_secs(60), Duration::from_secs(60));
+        let now = Instant::now();
+        let address = |n: usize| IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+        assert!(limiter.accept(ip(), "other", now));
+        for n in 0..=REMEMBERED_PER_CREDENTIAL {
+            let at = now + Duration::from_millis(n as u64);
+            assert!(limiter.accept(address(n), "shared", at));
+        }
+        let later = now + Duration::from_secs(1);
+        for ip in [address(0), address(1), ip()] {
+            limiter.fail(ip, later);
+        }
+        assert!(!limiter.admits(address(0), "shared", later), "the oldest");
+        assert!(limiter.admits(address(1), "shared", later));
+        assert!(limiter.admits(ip(), "other", later));
+
+        let expired = later + REMEMBER_LOGIN;
+        limiter.prune(expired);
+        assert!(limiter.state.lock().logins.is_empty());
+        limiter.fail(ip(), expired);
+        assert!(!limiter.admits(ip(), "other", expired));
     }
 
     #[test]

@@ -25,7 +25,8 @@ The first start prints an admin key to stderr, once. `database.admin_key_file`
 reads it from a file instead, for a secret mount.
 
 Ten failed authentications from one address within a minute block that address for
-a minute. SRT handshakes, stats requests and API calls count separately, so an
+a minute. A key that worked from that address in the last seven days, and since the
+last restart, keeps working during the block; every other key is refused. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)
@@ -70,8 +71,8 @@ No authentication. Returns 200 while serving, 503 while draining.
 
 ### `GET /readyz`
 
-No authentication. 200 `ready` only when the database answers and the server is
-not draining; 503 otherwise. Use this for load-balancer readiness.
+No authentication. 200 `ready` only when the database answers, the SRTLA receiver
+works (if enabled) and the server is not draining; 503 otherwise. Use this for load-balancer readiness.
 
 ### `GET /metrics`
 
@@ -128,6 +129,11 @@ Requires `read`. Returns every active definition with its runtime state.
 now. `stats_key_hint` is the first four characters of the stats key, after `sts_`
 if it has one; the key itself is never returned again. `player_stats_key_hints`
 gives the same hint for each player's own stats key.
+
+A caller with a `read` key gets every `publisher_key` and `player_key` masked, as
+in `live_hsgi…`, here and under [sessions](#sessions): whoever has the full key can
+publish or play. `write` and `admin` keys see them in full. Identify a stream by its
+`id`, not by its key.
 
 ### `POST /api/v1/streams`
 
@@ -371,8 +377,8 @@ Requires `read`. Every stream the server currently knows at runtime.
 | `players[].bytes_sent` | Payload bytes sent to this player. |
 | `players[].packets_dropped` | Packets not sent because the player was behind; drives the slow-player eviction. |
 
-These responses contain client IP addresses and keys; give `read` keys only to
-tools that need them.
+Keys are masked for a `read` caller, as in the stream list. The responses contain
+client IP addresses, so give `read` keys only to tools that need them.
 
 ### `GET /api/v1/sessions/{id}`
 
@@ -684,7 +690,7 @@ such as an immediate reconnect, sends nothing.
 Each delivery is a `POST` with a JSON body:
 
 ```json
-{"event":"stream.live","timestamp":1765575600,"stream":"live_hsgif789",
+{"event":"stream.live","timestamp":1765575600,"stream":"live_hsgi…",
  "stream_id":1,"peer":null,"detail":null}
 ```
 
@@ -692,7 +698,7 @@ Each delivery is a `POST` with a JSON body:
 |---|---|
 | `event` | The event name. |
 | `timestamp` | Unix seconds when the event happened. |
-| `stream` | The publisher key; `null` for `server.shutdown`. |
+| `stream` | The publisher key, masked; `null` for `server.shutdown`. Use `stream_id` to identify the stream. |
 | `stream_id` | The stream id; `null` for `server.shutdown`. |
 | `peer` | Reserved, currently always `null`. |
 | `detail` | The `link_id` from `stats.v1` for `srtla.link.up` and `srtla.link.down`, otherwise `null`. |

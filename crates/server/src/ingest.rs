@@ -86,6 +86,9 @@ pub struct PublisherGate {
     /// handshake, counted in the registry so the public and the internal
     /// listener share one limit.
     max_streams: usize,
+    /// Refuse a stream without a passphrase of its own, see
+    /// [`PublisherGate::with_stream_passphrase_required`].
+    require_stream_passphrase: bool,
 }
 
 impl PublisherGate {
@@ -104,7 +107,19 @@ impl PublisherGate {
             kind,
             srtla_status: None,
             max_streams,
+            require_stream_passphrase: false,
         }
+    }
+
+    /// Refuse publishers of streams without a passphrase of their own.
+    ///
+    /// Set when `ingest.allow_unencrypted` is off and the listener has no
+    /// passphrase: libsrt enforces encryption only on a socket that has one, so
+    /// it would let such a publisher in unencrypted.
+    #[must_use]
+    pub fn with_stream_passphrase_required(mut self, required: bool) -> Self {
+        self.require_stream_passphrase = required;
+        self
     }
 
     /// Attach the SRTLA status sink, so a group's links can be attributed to the
@@ -160,6 +175,15 @@ impl PublisherGate {
                 passphrase,
                 ..
             } => {
+                if self.require_stream_passphrase && passphrase.is_none() {
+                    tracing::warn!(
+                        stream = stream.id,
+                        peer = %peer_ip,
+                        "rejecting publisher: ingest.allow_unencrypted is false and neither \
+                         the stream nor the listener has a passphrase"
+                    );
+                    return Err(RejectReason::Forbidden);
+                }
                 // Re-check against the registry: the snapshot may be older than the
                 // registry state, and a conflict must not be resolved by luck.
                 let entry = self.registry.entry(stream.id, &stream.publisher_key);

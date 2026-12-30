@@ -199,6 +199,26 @@ fn a_listener_without_a_passphrase_accepts_an_unencrypted_caller() {
 }
 
 #[test]
+fn without_any_passphrase_allow_unencrypted_false_refuses_the_publisher() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (srv, addr) = start(
+        None,
+        false,
+        &[
+            ("live_pass_test", None),
+            ("live_pass_own", Some("correct horse battery")),
+        ],
+    );
+    assert!(!connect(addr, None));
+    assert!(!connect(addr, Some("correct horse battery")));
+    assert!(
+        connect_as(addr, "live_pass_own", Some("correct horse battery")).is_some(),
+        "a stream with its own passphrase still publishes"
+    );
+    srv.shutdown();
+}
+
+#[test]
 fn a_handshake_refused_after_the_hook_does_not_lend_its_stream_to_the_next_publisher() {
     // The listen hook authenticates `live_pass_a`, then libsrt refuses the key
     // exchange because the passphrase is wrong: that handshake never reaches
