@@ -1,7 +1,7 @@
 //! A UDP relay in front of the server that bonds links and injects
 //! deterministic impairments. Shared by the tests that need a real sender path.
 use srtla::packet::{self, Datagram};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -132,6 +132,17 @@ fn forward_return_path(
     }
 }
 
+/// Send what [`Impairment::Skew`] held back for the second link.
+fn send_due(delayed: &mut VecDeque<(Instant, Vec<u8>)>, links: &[UdpSocket]) {
+    while let Some((due, data)) = delayed.pop_front() {
+        if due > Instant::now() {
+            delayed.push_front((due, data));
+            return;
+        }
+        links[1].send(&data).unwrap();
+    }
+}
+
 fn forward(
     public: &UdpSocket,
     links: &[UdpSocket],
@@ -145,7 +156,7 @@ fn forward(
     let mut held: Option<(usize, Vec<u8>, Instant)> = None;
     let mut reordered = HashSet::new();
     let mut keepalive = Instant::now();
-    let mut delayed: std::collections::VecDeque<(Instant, Vec<u8>)> = Default::default();
+    let mut delayed: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
 
     while !stop.load(Ordering::Relaxed) {
         // Bound each drain so that return-path ACKs can't be starved.
@@ -191,13 +202,7 @@ fn forward(
                 injected.swaps += 1;
             }
         }
-        while delayed
-            .front()
-            .is_some_and(|(due, _)| *due <= Instant::now())
-        {
-            let (_, data) = delayed.pop_front().unwrap();
-            links[1].send(&data).unwrap();
-        }
+        send_due(&mut delayed, links);
         // Never strand a selected packet if the sender stops or stalls.
         if held
             .as_ref()

@@ -135,6 +135,42 @@ impl Measurements {
     }
 }
 
+/// What libsrt must have counted for each impairment.
+fn assert_impairment(
+    impairment: Impairment,
+    count: u32,
+    metrics: &Measurements,
+    injected: &relay::Injected,
+) {
+    match impairment {
+        Impairment::None => {
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_loss_total, 0, "{metrics:?}");
+        }
+        Impairment::Reorder => {
+            assert!(injected.swaps > 0, "{injected:?}");
+            assert!(metrics.reorder_distance > 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+        }
+        Impairment::Skew => {
+            assert!(metrics.reorder_distance > 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+            // Half the packets are late, none is lost. Before the first late
+            // one arrived a few reports may pass; without the hold about half
+            // of all packets were sent twice.
+            assert!(
+                metrics.last.pkt_rcv_retrans < i64::from(count) / 20,
+                "late packets were requested again: {metrics:?}"
+            );
+        }
+        Impairment::PermanentLoss => {
+            assert!(injected.discarded > 0, "{injected:?}");
+            assert!(metrics.last.pkt_rcv_loss_total > 0, "{metrics:?}");
+            assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
+        }
+    }
+}
+
 fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32, count: u32) {
     let _serial = SERIAL
         .lock()
@@ -294,33 +330,7 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
     if bonded {
         assert!(injected.forwarded.iter().all(|&n| n > 0), "{injected:?}");
     }
-    match impairment {
-        Impairment::None => {
-            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
-            assert_eq!(metrics.last.pkt_rcv_loss_total, 0, "{metrics:?}");
-        }
-        Impairment::Reorder => {
-            assert!(injected.swaps > 0, "{injected:?}");
-            assert!(metrics.reorder_distance > 0, "{metrics:?}");
-            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
-        }
-        Impairment::Skew => {
-            assert!(metrics.reorder_distance > 0, "{metrics:?}");
-            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
-            // Half the packets are late, none is lost. Before the first late
-            // one arrived a few reports may pass; without the hold about half
-            // of all packets were sent twice.
-            assert!(
-                metrics.last.pkt_rcv_retrans < i64::from(count) / 20,
-                "late packets were requested again: {metrics:?}"
-            );
-        }
-        Impairment::PermanentLoss => {
-            assert!(injected.discarded > 0, "{injected:?}");
-            assert!(metrics.last.pkt_rcv_loss_total > 0, "{metrics:?}");
-            assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
-        }
-    }
+    assert_impairment(impairment, count, &metrics, &injected);
 }
 
 #[test]
