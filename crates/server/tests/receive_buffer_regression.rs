@@ -135,13 +135,66 @@ impl Measurements {
     }
 }
 
+/// What libsrt must have counted for each impairment.
+fn assert_impairment(
+    impairment: Impairment,
+    count: u32,
+    metrics: &Measurements,
+    injected: &relay::Injected,
+) {
+    match impairment {
+        Impairment::None => {
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_loss_total, 0, "{metrics:?}");
+        }
+        Impairment::Reorder => {
+            assert!(injected.swaps > 0, "{injected:?}");
+            assert!(metrics.reorder_distance > 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+        }
+        Impairment::Skew => {
+            assert!(metrics.reorder_distance > 0, "{metrics:?}");
+            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+            // Half the packets are late, none is lost. Before the first late
+            // one arrived a few reports may pass; without the hold about half
+            // of all packets were sent twice.
+            assert!(
+                metrics.last.pkt_rcv_retrans < i64::from(count) / 20,
+                "late packets were requested again: {metrics:?}"
+            );
+        }
+        Impairment::PermanentLoss => {
+            assert!(injected.discarded > 0, "{injected:?}");
+            assert!(metrics.last.pkt_rcv_loss_total > 0, "{metrics:?}");
+            assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
+        }
+    }
+}
+
+fn accept_one(listener: &Listener) -> Socket {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => return socket,
+            Err(e) if e.is(ffi::SRT_EASYNCRCV) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32, count: u32) {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     init_log();
     let config = Config::default();
-    let opts = config.ingest_options();
+    let opts = if bonded {
+        config.srtla_ingest_options()
+    } else {
+        config.ingest_options()
+    };
     let listener = Listener::builder().unwrap();
     opts.apply_listener(listener.socket()).unwrap();
     listener.bind_addr(&loopback(), 8).unwrap();
@@ -158,16 +211,7 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
         .unwrap();
     caller.connect(&relay.addr).unwrap();
     caller.set_bool(ffi::SRTO_SNDSYN, false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let receiver = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(e) if e.is(ffi::SRT_EASYNCRCV) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => panic!("accept failed: {e}"),
-        }
-    };
+    let receiver = accept_one(&listener);
     receiver.set_bool(ffi::SRTO_RCVSYN, false).unwrap();
     assert_eq!(receiver.get_int(ffi::SRTO_RCVLATENCY).unwrap(), latency_ms);
 
@@ -290,22 +334,7 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
     if bonded {
         assert!(injected.forwarded.iter().all(|&n| n > 0), "{injected:?}");
     }
-    match impairment {
-        Impairment::None => {
-            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
-            assert_eq!(metrics.last.pkt_rcv_loss_total, 0, "{metrics:?}");
-        }
-        Impairment::Reorder => {
-            assert!(injected.swaps > 0, "{injected:?}");
-            assert!(metrics.reorder_distance > 0, "{metrics:?}");
-            assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
-        }
-        Impairment::PermanentLoss => {
-            assert!(injected.discarded > 0, "{injected:?}");
-            assert!(metrics.last.pkt_rcv_loss_total > 0, "{metrics:?}");
-            assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
-        }
-    }
+    assert_impairment(impairment, count, &metrics, &injected);
 }
 
 #[test]
@@ -376,6 +405,11 @@ fn receive_buffer_regression_reordered_srt_at_negotiated_latency() {
 #[test]
 fn receive_buffer_regression_reordered_srtla_at_negotiated_latency() {
     receive_buffer_profile(true, Impairment::Reorder, 2000, 4000);
+}
+
+#[test]
+fn a_slower_link_does_not_cause_retransmissions_over_srtla() {
+    receive_buffer_profile(true, Impairment::Skew, 2000, 4000);
 }
 
 #[test]

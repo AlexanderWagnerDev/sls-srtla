@@ -111,9 +111,34 @@ come in over SRTLA; a plain SRT publisher talks to libsrt directly.
 - An SRT ACK (`0x8002`) from the upstream goes to **every** link, so the
   retransmission request takes whichever path is fastest.
 - Every other upstream control packet is fanned out to every link as well.
+- A NAK is shortened or dropped when it reports packets that may only be late, see
+  below.
 - An exact NAK repeat within 10 ms is forwarded once per group, up to 64
   distinct NAKs of at most 512 bytes. SRT's deliberate retries are spaced
   further apart and still get through.
+
+## Loss reports for late packets
+
+When one link is slower than another, its packets look missing until they
+arrive. `SRTO_LOSSMAXTTL` delays libsrt's first report of a gap, but not its
+periodic NAK, which lists every open gap. With two links 50 ms apart and no loss,
+about half of all packets were sent twice.
+
+The receiver therefore measures how late first-time packets arrive in the group
+and removes gaps from a NAK that are younger than that:
+
+- The wait is the largest delay of the last 5 to 10 s plus a quarter and 10 ms, at
+  most 300 ms and at most a quarter of the negotiated latency. Without reordering
+  it is zero and every NAK passes at once.
+- A delay beyond that maximum is not waited for.
+- A packet that is really missing is requested later, not never: libsrt repeats the
+  periodic NAK while the gap is open. The later request leaves less of the latency
+  for the retransmission, which is why the wait is capped.
+- The filter is off for a session without periodic NAK or with an SRT packet filter
+  (FEC), where a report may come only once. Both are read from the handshake.
+
+`srtla_naks_held_total` counts the affected NAKs. Disable it with
+`[srtla.receiver] nak_hold = false`.
 
 ## Keepalive
 
@@ -173,7 +198,7 @@ delay.
 
 | Level | What it proves |
 |---|---|
-| `crates/srtla/src` (126 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
+| `crates/srtla/src` (142 unit tests) | packet format and receiver rules, one per spec clause, plus proptest properties (no panic on arbitrary input, no reply longer than its request) |
 | `crates/srtla/tests/udp_loopback.rs` (10 tests) | registration, keepalive echo, ACK batching, timeouts and rate limits over real UDP sockets, IPv4 and IPv6 |
 | `crates/srtla/fuzz` | `classify`, driving the whole receiver, not just the parser |
 | `crates/server/tests/srtla_e2e.rs` (2 tests) | a two-link sender through the server, and a local process refused |

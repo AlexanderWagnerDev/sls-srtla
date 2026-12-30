@@ -22,6 +22,7 @@ use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::packet;
 use crate::receiver::{Action, Actions, Config, GroupKey, Receiver};
 
 /// Token of the public SRTLA socket. Upstream sockets use `index + 1`.
@@ -81,7 +82,7 @@ struct NakDedup {
 impl NakDedup {
     /// Whether this datagram should be forwarded.
     fn allow(&mut self, datagram: &[u8], now: Instant) -> bool {
-        if !is_nak(datagram) {
+        if !packet::is_srt_nak(datagram) {
             return true;
         }
         while let Some((_, at)) = self.recent.front() {
@@ -106,11 +107,6 @@ impl NakDedup {
         }
         true
     }
-}
-
-/// Whether a datagram is an SRT NAK control packet (`0x8003`).
-fn is_nak(datagram: &[u8]) -> bool {
-    datagram.get(..2) == Some(&[0x80, 0x03])
 }
 
 /// Called when an upstream socket opens or closes: local port and link addresses.
@@ -331,8 +327,12 @@ impl Driver {
                         continue;
                     }
                     let mut actions = Actions::new();
-                    self.receiver
-                        .handle_upstream(group, &buffer[..len], &mut actions);
+                    self.receiver.handle_upstream(
+                        group,
+                        &buffer[..len],
+                        Instant::now(),
+                        &mut actions,
+                    );
                     self.dispatch(&mut actions)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),

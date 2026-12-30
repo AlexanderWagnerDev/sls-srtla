@@ -526,6 +526,77 @@ pub fn is_header_only_control(datagram: &[u8]) -> bool {
         && SRT_CTRL_HEADER_ONLY.contains(&u16::from_be_bytes([datagram[0], datagram[1]]))
 }
 
+/// Whether a datagram is an SRT NAK, the report of missing packets.
+#[must_use]
+pub fn is_srt_nak(datagram: &[u8]) -> bool {
+    datagram.get(..2) == Some(&[0x80, 0x03])
+}
+
+/// Offset of the request type inside an SRT handshake datagram.
+const SRT_HS_REQUEST_AT: usize = SRT_HEADER_LEN + 20;
+
+/// Offset of the first extension: the 16-byte header and the 48-byte body.
+const SRT_HS_EXTENSIONS_AT: usize = SRT_HEADER_LEN + 48;
+
+/// The request type of a handshake that concludes a connection.
+const SRT_HS_CONCLUSION: u32 = 0xFFFF_FFFF;
+
+/// Extension types: the accepting side's answer and the packet filter.
+const SRT_HS_EXT_RESPONSE: u16 = 2;
+const SRT_HS_EXT_FILTER: u16 = 7;
+
+/// Flag in the answer: the endpoint repeats its NAKs periodically.
+const SRT_HS_FLAG_NAKREPORT: u32 = 0x10;
+
+/// What an accepting SRT endpoint told the sender about the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SrtSession {
+    /// The endpoint's receive latency in ms.
+    pub latency_ms: u16,
+    /// The endpoint repeats its NAKs until a gap is closed.
+    pub periodic_nak: bool,
+    /// A packet filter (FEC) is active; it changes when NAKs are sent.
+    pub packet_filter: bool,
+}
+
+/// Read the session settings from the handshake an SRT endpoint concludes a
+/// connection with. `None` for every other datagram.
+///
+/// A conclusion without a readable answer gives the default: latency 0 and no
+/// periodic NAK.
+#[must_use]
+pub fn srt_accepted_session(datagram: &[u8]) -> Option<SrtSession> {
+    if !is_srt_handshake(datagram) || read_u32(datagram, SRT_HS_REQUEST_AT)? != SRT_HS_CONCLUSION {
+        return None;
+    }
+    let mut session = SrtSession::default();
+    let mut rest = datagram.get(SRT_HS_EXTENSIONS_AT..).unwrap_or_default();
+    // Each extension: type and length in 32-bit words, then the content.
+    while let Some(head) = read_u32(rest, 0) {
+        let length = usize::from(head as u16) * 4;
+        let Some(content) = rest.get(4..4 + length) else {
+            break;
+        };
+        match (head >> 16) as u16 {
+            SRT_HS_EXT_RESPONSE => {
+                if let (Some(flags), Some(latency)) = (read_u32(content, 4), read_u32(content, 8)) {
+                    session.periodic_nak = flags & SRT_HS_FLAG_NAKREPORT != 0;
+                    session.latency_ms = (latency >> 16) as u16;
+                }
+            }
+            SRT_HS_EXT_FILTER => session.packet_filter = true,
+            _ => {}
+        }
+        rest = &rest[4 + length..];
+    }
+    Some(session)
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let word = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(word.try_into().ok()?))
+}
+
 /// SRT control type HANDSHAKE (`0x0000`) with the control bit set.
 const SRT_CTRL_HANDSHAKE: u16 = 0x8000;
 
@@ -923,5 +994,53 @@ mod tests {
             assert!(!is_header_only_control(&datagram));
             assert_eq!(srt_for_libsrt(&datagram), datagram);
         }
+    }
+
+    /// A handshake with the given request type and extensions (type, words).
+    fn handshake(request: u32, extensions: &[(u16, &[u32])]) -> Vec<u8> {
+        let mut datagram = vec![0u8; SRT_HS_EXTENSIONS_AT];
+        datagram[0] = 0x80;
+        datagram[SRT_HS_REQUEST_AT..SRT_HS_REQUEST_AT + 4].copy_from_slice(&request.to_be_bytes());
+        for (kind, words) in extensions {
+            datagram.extend_from_slice(&kind.to_be_bytes());
+            datagram.extend_from_slice(&(words.len() as u16).to_be_bytes());
+            for word in *words {
+                datagram.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        datagram
+    }
+
+    #[test]
+    fn an_accepted_session_gives_latency_nak_report_and_filter() {
+        // Latency: 2000 ms receive in the upper half, 120 ms send in the lower.
+        let answer: &[u32] = &[0x0001_0507, 0xBF, 2000 << 16 | 120];
+        let session = SrtSession {
+            latency_ms: 2000,
+            periodic_nak: true,
+            packet_filter: false,
+        };
+        let plain = handshake(SRT_HS_CONCLUSION, &[(2, answer)]);
+        assert_eq!(srt_accepted_session(&plain), Some(session));
+        let filtered = handshake(SRT_HS_CONCLUSION, &[(2, answer), (7, &[0x6665_6300])]);
+        assert_eq!(
+            srt_accepted_session(&filtered),
+            Some(SrtSession {
+                packet_filter: true,
+                ..session
+            })
+        );
+        let no_report = handshake(SRT_HS_CONCLUSION, &[(2, &[0, 0xAF, 2000 << 16])]);
+        assert!(!srt_accepted_session(&no_report).unwrap().periodic_nak);
+    }
+
+    #[test]
+    fn a_handshake_without_an_answer_is_no_session_to_rely_on() {
+        assert_eq!(srt_accepted_session(&handshake(1, &[])), None, "induction");
+        assert_eq!(srt_accepted_session(&handshake(1002, &[])), None, "refusal");
+        assert_eq!(srt_accepted_session(&[0x80, 0x00]), None);
+        let mut cut = handshake(SRT_HS_CONCLUSION, &[(2, &[0, 0xBF, 2000 << 16])]);
+        cut.truncate(cut.len() - 1);
+        assert_eq!(srt_accepted_session(&cut), Some(SrtSession::default()));
     }
 }

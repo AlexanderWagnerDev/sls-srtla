@@ -939,7 +939,7 @@ fn stream_snapshot(
 fn stats_to_link_stats(l: &srtla::receiver::LinkStats) -> stats::LinkStats {
     let stale = matches!(l.state, srtla::receiver::LinkState::Stale);
     stats::LinkStats {
-        link_id: format!("{:08x}", l.link_id as u32),
+        link_id: crate::stats::link_id(l.link_id),
         state: if stale { "stale" } else { "active" }.into(),
         stale,
         age_ms: l.age_ms,

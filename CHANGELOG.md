@@ -22,6 +22,9 @@ workflow publishes exactly that section as the release notes.
 - `egress`: `egress.max_sessions_per_player_key` (default 5) limits how many
   players may use one player key at the same time. `GET /api/v1/server` reports it
   under `limits`.
+- `webhooks`: `srtla.link.up` and `srtla.link.down` are sent when an SRTLA link of
+  a stream starts or stops delivering, with the `link_id` in `detail`. A `*`
+  subscription receives them too.
 
 ### Changed
 
@@ -79,6 +82,10 @@ workflow publishes exactly that section as the release notes.
 - `srtla`: a repeated REG1 no longer discards the pending group, so a late REG2
   still works. The same sender ID gets the same REG2 again, another one gets a
   second group (`TMO-04`).
+- `srtla`: a slower link no longer makes the sender repeat packets that are only
+  late. libsrt's periodic loss report lists them as missing; the receiver now holds
+  such reports back for the delay it measures between the links
+  (`srtla.receiver.nak_hold`, default on; metric `srtla_naks_held_total`).
 
 ## [0.1.5] - 2026-12-27
 

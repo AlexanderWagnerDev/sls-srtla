@@ -1,7 +1,7 @@
 //! A UDP relay in front of the server that bonds links and injects
 //! deterministic impairments. Shared by the tests that need a real sender path.
 use srtla::packet::{self, Datagram};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -18,7 +18,12 @@ pub enum Impairment {
     None,
     Reorder,
     PermanentLoss,
+    #[allow(dead_code)] // Not every test binary that shares this file uses it.
+    /// The second link delivers [`SKEW`] later than the first.
+    Skew,
 }
+
+pub const SKEW: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]
 pub struct Injected {
@@ -127,6 +132,17 @@ fn forward_return_path(
     }
 }
 
+/// Send what [`Impairment::Skew`] held back for the second link.
+fn send_due(delayed: &mut VecDeque<(Instant, Vec<u8>)>, links: &[UdpSocket]) {
+    while let Some((due, data)) = delayed.pop_front() {
+        if due > Instant::now() {
+            delayed.push_front((due, data));
+            return;
+        }
+        links[1].send(&data).unwrap();
+    }
+}
+
 fn forward(
     public: &UdpSocket,
     links: &[UdpSocket],
@@ -140,6 +156,7 @@ fn forward(
     let mut held: Option<(usize, Vec<u8>, Instant)> = None;
     let mut reordered = HashSet::new();
     let mut keepalive = Instant::now();
+    let mut delayed: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
 
     while !stop.load(Ordering::Relaxed) {
         // Bound each drain so that return-path ACKs can't be starved.
@@ -173,14 +190,19 @@ fn forward(
                 held = Some((link, data.to_vec(), Instant::now()));
                 continue;
             }
-            links[link].send(data).unwrap();
             injected.forwarded[link] += 1;
+            if matches!(impairment, Impairment::Skew) && link == 1 {
+                delayed.push_back((Instant::now() + SKEW, data.to_vec()));
+                continue;
+            }
+            links[link].send(data).unwrap();
             if let Some((link, held, _)) = held.take() {
                 links[link].send(&held).unwrap();
                 injected.forwarded[link] += 1;
                 injected.swaps += 1;
             }
         }
+        send_due(&mut delayed, links);
         // Never strand a selected packet if the sender stops or stalls.
         if held
             .as_ref()

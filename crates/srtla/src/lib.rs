@@ -9,6 +9,7 @@
 //! - [`packet`]: the wire format, with parsers that cannot panic.
 //! - [`receiver`]: the sans-IO state machine (groups, links, registration,
 //!   keepalive, ACK batching, timeouts, limits).
+//! - `nak`: holds back loss reports for packets that are only late.
 //! - [`driver`]: a mio-based event loop that wires the state machine to real
 //!   UDP sockets.
 //!
@@ -18,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod driver;
+mod nak;
 pub mod packet;
 pub mod receiver;
 

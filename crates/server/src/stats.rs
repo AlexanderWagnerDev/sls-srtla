@@ -18,6 +18,12 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The public name of an SRTLA link: a hash of its address, never the address.
+#[must_use]
+pub fn link_id(hash: u64) -> String {
+    format!("{:08x}", hash as u32)
+}
+
 /// Schema identifier.
 pub const SCHEMA: &str = "stats.v1";
 
