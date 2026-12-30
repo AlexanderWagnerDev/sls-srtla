@@ -23,21 +23,65 @@ workflow publishes exactly that section as the release notes.
   late. libsrt's periodic loss report lists them as missing; the receiver now holds
   such reports back for the delay it measures between the links
   (`srtla.receiver.nak_hold`, default on; metric `srtla_naks_held_total`).
-- Shutdown keeps `/healthz` and `/readyz` reporting `draining` during the grace
-  period; refused SLS imports and cross-role SLS credentials leave the database
-  clean; new databases and pre-import backups are owner-only on Unix; player
-  revocation and exit-delay cleanup, publisher handshakes, SRTLA group quotas
-  and link source validation, audit-log limits, deleted webhook deliveries,
-  media key lookups, pinned CI tool installs and Android staging names are
-  hardened. Configuration adds `srtla.receiver.max_groups_per_source` (default
-  64) and rejects cross-role SLS import conflicts even without compatibility
-  aliases. An `admin_key_file` key is no longer printed; replacing a player key
-  list, moving or deleting a key, revoking a legacy publisher alias and changing
-  a stream passphrase close affected live sessions; a second connection with one
-  player key replaces the first; imported SLS API keys can be revoked and their
-  legacy access logs follow retention; closed SRTLA groups clear their stream
-  binding; successful logins recheck a concurrent ban; pending handshake results
-  are capped per source address.
+
+## [0.1.6] - 2026-12-30
+
+### Added
+
+- `srtla`: `srtla.receiver.max_groups_per_source` (default 64) limits how many
+  SRTLA groups one source IP may own, pending and established together. A REG1
+  beyond it gets no answer. Raise it if more than 64 bonded senders share one
+  public address.
+- `egress`: `egress.max_sessions_per_player_key` (default 5) limits how many
+  players may use one player key at the same time. `GET /api/v1/server` reports it
+  under `limits`.
+
+### Changed
+
+- `player`: one player key admits at most five players at the same time; the next
+  connection is refused and running players stay connected. Raise
+  `egress.max_sessions_per_player_key` if more players share a key.
+- `egress`: the number of players is no longer limited by default.
+  `egress.max_players_per_stream` (was 16) and `egress.max_players_total` (was
+  1024) now default to 0, which means no limit. A value set in the configuration
+  file still applies; set one if the uplink cannot carry every player.
+- `api`: revoking a credential now also ends the sessions that use it. Replacing
+  a player key list and moving or deleting a player key disconnect the affected
+  players; revoking a legacy publisher alias or changing or clearing a stream
+  passphrase disconnects the publisher.
+- `database`: an SLS import is refused when a publisher ID that is a valid stream
+  key is also a player ID on another stream, even with all `compatibility` options
+  off. A path-form ID such as `publish/shared` is still refused only with one on.
+
+### Removed
+
+- `api`: the `max_players` field of a stream. It was stored but never enforced.
+  Requests that still send it are accepted and the field is ignored.
+
+### Security
+
+- `database`: new databases and pre-import backups are readable only by their
+  owner on Unix.
+- `server`: a key read from `database.admin_key_file` is no longer printed at
+  startup.
+- `auth`: a successful login rechecks a ban that a concurrent request set.
+- `srtla`: the first link of a pending group must come from the address that sent
+  its REG1.
+- `ingest`: pending handshake results are capped per source address, and accepted
+  publisher handshakes that are not registered yet are bounded.
+
+### Fixed
+
+- `server`: `/healthz` and `/readyz` keep answering `draining` during the
+  shutdown grace period.
+- `database`: an SLS import refused by the checks before it starts leaves the old
+  database unchanged. If a later step fails, restore the pre-import backup before
+  going back to the old server.
+- `api`: imported SLS API keys can be revoked, and their legacy access logs follow
+  the configured retention. Over-long strings in access-log rows are cut.
+- `player`: players still connected when a stream's exit delay ends are disconnected.
+- `webhooks`: a deleted webhook gets no further queued deliveries.
+- `srtla`: a closed group no longer stays bound to its stream in the status.
 - `srtla`: the registration rate limit now covers every REG1 and REG2 from a
   source IP, also when the answer is REG_ERR or REG_NGP (`SEC-06`). REG2 has its
   own budget, eight times `reg_burst` and `reg_per_sec`.
@@ -611,7 +655,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3

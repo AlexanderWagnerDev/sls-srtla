@@ -43,7 +43,6 @@ pub struct StreamDef {
     /// Encrypted passphrase; decrypted only inside the listen callback.
     pub passphrase_enc: Option<Vec<u8>>,
     pub max_bitrate_kbps: Option<u32>,
-    pub max_players: Option<usize>,
     pub takeover: i32,
     pub active: bool,
     pub player_keys: Vec<PlayerKey>,
@@ -1062,7 +1061,7 @@ impl Store {
         {
             let mut stmt = conn.prepare(
                 "SELECT id, publisher_key, name, description, stats_key_hash, stats_key_hint, \
-                 passphrase_enc, max_bitrate_kbps, max_players, takeover, active \
+                 passphrase_enc, max_bitrate_kbps, takeover, active \
                  FROM streams WHERE active = 1 ORDER BY id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -1075,9 +1074,8 @@ impl Store {
                     stats_key_hint: r.get(5)?,
                     passphrase_enc: r.get(6)?,
                     max_bitrate_kbps: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
-                    max_players: r.get::<_, Option<i64>>(8)?.map(|v| v as usize),
-                    takeover: r.get(9)?,
-                    active: r.get::<_, i64>(10)? != 0,
+                    takeover: r.get(8)?,
+                    active: r.get::<_, i64>(9)? != 0,
                     player_keys: Vec::new(),
                 })
             })?;
@@ -1235,7 +1233,6 @@ impl Store {
         name: Option<&str>,
         description: Option<&str>,
         max_bitrate_kbps: Option<u32>,
-        max_players: Option<usize>,
         takeover: i32,
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
@@ -1246,7 +1243,6 @@ impl Store {
             name,
             description,
             max_bitrate_kbps,
-            max_players,
             takeover,
             passphrase,
             secrets,
@@ -1271,7 +1267,6 @@ impl Store {
         name: Option<&str>,
         description: Option<&str>,
         max_bitrate_kbps: Option<u32>,
-        max_players: Option<usize>,
         takeover: i32,
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
@@ -1283,7 +1278,6 @@ impl Store {
             name,
             description,
             max_bitrate_kbps,
-            max_players,
             takeover,
             passphrase,
             secrets,
@@ -1306,7 +1300,6 @@ impl Store {
         name: Option<&str>,
         description: Option<&str>,
         max_bitrate_kbps: Option<u32>,
-        max_players: Option<usize>,
         takeover: i32,
         passphrase: Option<&str>,
         secrets: Option<&SecretBox>,
@@ -1358,8 +1351,8 @@ impl Store {
                 tx.execute(
                     "UPDATE streams SET name = ?1, description = ?2, stats_key_hash = ?3, \
                      stats_key_hint = ?4, passphrase_enc = ?5, max_bitrate_kbps = ?6, \
-                     max_players = ?7, takeover = ?8, active = 1, updated_at = datetime('now') \
-                     WHERE id = ?9",
+                     takeover = ?7, active = 1, updated_at = datetime('now') \
+                     WHERE id = ?8",
                     params![
                         name,
                         description,
@@ -1367,7 +1360,6 @@ impl Store {
                         stats.hint,
                         passphrase_enc,
                         max_bitrate_kbps.map(i64::from),
-                        max_players.map(|v| v as i64),
                         takeover,
                         id
                     ],
@@ -1377,8 +1369,8 @@ impl Store {
             None => {
                 tx.execute(
                     "INSERT INTO streams(publisher_key, name, description, stats_key_hash, stats_key_hint, \
-                     passphrase_enc, max_bitrate_kbps, max_players, takeover, active) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+                     passphrase_enc, max_bitrate_kbps, takeover, active) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
                     params![
                         publisher_key,
                         name,
@@ -1387,7 +1379,6 @@ impl Store {
                         stats.hint,
                         passphrase_enc,
                         max_bitrate_kbps.map(i64::from),
-                        max_players.map(|v| v as i64),
                         takeover
                     ],
                 )?;
@@ -2058,7 +2049,6 @@ impl Store {
         name: Option<Option<&str>>,
         description: Option<Option<&str>>,
         max_bitrate_kbps: Option<Option<u32>>,
-        max_players: Option<Option<usize>>,
         takeover: Option<i32>,
         passphrase: Option<Option<&str>>,
         secrets: Option<&SecretBox>,
@@ -2068,7 +2058,6 @@ impl Store {
         if name.is_none()
             && description.is_none()
             && max_bitrate_kbps.is_none()
-            && max_players.is_none()
             && takeover.is_none()
             && passphrase.is_none()
         {
@@ -2095,12 +2084,6 @@ impl Store {
         }
         if let Some(v) = max_bitrate_kbps {
             changed += conn.execute("UPDATE streams SET max_bitrate_kbps = ?1, updated_at = datetime('now') WHERE id = ?2", params![v.map(i64::from), id])?;
-        }
-        if let Some(v) = max_players {
-            changed += conn.execute(
-                "UPDATE streams SET max_players = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![v.map(|x| x as i64), id],
-            )?;
         }
         if let Some(v) = takeover {
             changed += conn.execute(
@@ -2502,6 +2485,8 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     if table_exists(conn, "access_logs")? && !column_exists(conn, "access_logs", "at")? {
         conn.execute_batch("ALTER TABLE access_logs RENAME TO sls_access_logs_legacy;")?;
     }
+    // `streams.max_players` is unused. It stays so that an earlier release can still
+    // open the database.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS streams (
              id INTEGER PRIMARY KEY AUTOINCREMENT,

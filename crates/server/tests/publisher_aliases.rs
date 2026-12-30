@@ -27,7 +27,7 @@ fn disabled_compatibility_keeps_aliases_stored_but_never_authenticates_them() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("a.db"), false);
     let (id, _) = store
-        .create_stream("live_regular", None, None, None, None, 1, None, None)
+        .create_stream("live_regular", None, None, None, 1, None, None)
         .unwrap();
     let alias = store
         .create_publisher_alias(id, "srt-handy/live_123456")
@@ -52,7 +52,7 @@ fn enabled_aliases_resolve_exactly_to_one_canonical_stream() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("a.db"), true);
     let (id, _) = store
-        .create_stream("live_canonical", None, None, None, None, 1, None, None)
+        .create_stream("live_canonical", None, None, None, 1, None, None)
         .unwrap();
     store
         .create_publisher_alias(id, "srt-handy/live_123456")
@@ -89,7 +89,7 @@ fn revocation_and_stream_deletion_take_effect_on_the_next_connection() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("a.db"), true);
     let (id, _) = store
-        .create_stream("live_revoked", None, None, None, None, 1, None, None)
+        .create_stream("live_revoked", None, None, None, 1, None, None)
         .unwrap();
     let first = store.create_publisher_alias(id, "group/first").unwrap();
     let second = store.create_publisher_alias(id, "group/second").unwrap();
@@ -117,7 +117,7 @@ fn revocation_and_stream_deletion_take_effect_on_the_next_connection() {
     );
     assert!(store.list_publisher_aliases(id).is_err());
     let (new_id, _) = store
-        .create_stream("live_revoked", None, None, None, None, 1, None, None)
+        .create_stream("live_revoked", None, None, None, 1, None, None)
         .unwrap();
     auth.reload(store.snapshot());
     assert_ne!(new_id, 0);
@@ -136,7 +136,7 @@ fn aliases_persist_across_restart_and_fail_closed_when_the_hash_secret_is_missin
     {
         let store = open(&path, true);
         let (id, _) = store
-            .create_stream("live_persist", None, None, None, None, 1, None, None)
+            .create_stream("live_persist", None, None, None, 1, None, None)
             .unwrap();
         store.create_publisher_alias(id, "group/persisted").unwrap();
     }
@@ -179,10 +179,10 @@ fn alias_conflicts_are_rejected_without_partial_streams_or_aliases() {
     let path = dir.path().join("conflict.db");
     let store = open(&path, true);
     let (first, _) = store
-        .create_stream("live_one", None, None, None, None, 1, None, None)
+        .create_stream("live_one", None, None, None, 1, None, None)
         .unwrap();
     let (second, _) = store
-        .create_stream("live_two", None, None, None, None, 1, None, None)
+        .create_stream("live_two", None, None, None, 1, None, None)
         .unwrap();
     store.create_publisher_alias(first, "shared/alias").unwrap();
     assert!(matches!(
@@ -224,14 +224,13 @@ fn creating_a_stream_and_its_aliases_is_atomic() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("tx.db"), true);
     let (id, _) = store
-        .create_stream("live_existing", None, None, None, None, 1, None, None)
+        .create_stream("live_existing", None, None, None, 1, None, None)
         .unwrap();
     store.create_publisher_alias(id, "taken/alias").unwrap();
     let player = server::db::PlayerKey::with_generated_stats(store.hasher(), "player_tx").unwrap();
     let stats = server::secret::generate_key(store.hasher(), server::secret::STATS_PREFIX).unwrap();
     let result = store.create_stream_with_stats_key_and_aliases(
         "live_rolled_back",
-        None,
         None,
         None,
         None,
@@ -258,7 +257,7 @@ fn regular_and_alias_publishers_share_the_streams_takeover_policy() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("takeover.db"), true);
     let (id, _) = store
-        .create_stream("live_takeover", None, None, None, None, 1, None, None)
+        .create_stream("live_takeover", None, None, None, 1, None, None)
         .unwrap();
     store.create_publisher_alias(id, "group/takeover").unwrap();
     let auth = Arc::new(auth(&store));
@@ -311,16 +310,7 @@ fn srtla_internal_gate_accepts_an_alias_for_the_canonical_stream() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("gate.db"), true);
     let (id, _) = store
-        .create_stream(
-            "live_srtla_canonical",
-            None,
-            None,
-            None,
-            None,
-            1,
-            None,
-            None,
-        )
+        .create_stream("live_srtla_canonical", None, None, None, 1, None, None)
         .unwrap();
     store
         .create_publisher_alias(id, "srt-handy/live_123456")
@@ -360,7 +350,7 @@ fn a_late_older_snapshot_does_not_bring_a_revoked_alias_back() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("a.db"), true);
     let (id, _) = store
-        .create_stream("live_race", None, None, None, None, 1, None, None)
+        .create_stream("live_race", None, None, None, 1, None, None)
         .unwrap();
     let alias = store.create_publisher_alias(id, "group/old").unwrap();
     let auth = auth(&store);
@@ -381,10 +371,10 @@ fn a_failed_rebuild_after_a_revocation_is_marked_for_a_retry() {
     let path = dir.path().join("a.db");
     let store = open(&path, true);
     let (id, _) = store
-        .create_stream("live_stale", None, None, None, None, 1, None, None)
+        .create_stream("live_stale", None, None, None, 1, None, None)
         .unwrap();
     let (broken, _) = store
-        .create_stream("live_broken", None, None, None, None, 1, None, None)
+        .create_stream("live_broken", None, None, None, 1, None, None)
         .unwrap();
     let alias = store.create_publisher_alias(id, "group/old").unwrap();
     let auth = auth(&store);

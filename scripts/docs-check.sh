@@ -69,6 +69,7 @@ check_struct_keys IngestConfig listen backlog latency_ms max_latency_ms \
   allow_unencrypted passphrase peer_idle_timeout_ms max_streams
 check_struct_keys EgressConfig listen backlog latency_ms min_latency_ms \
   max_latency_ms max_players_per_stream max_players_total \
+  max_sessions_per_player_key \
   slow_player_drop_ratio slow_player_window
 check_struct_keys SrtlaConfig enabled listen receiver internal_port log_links
 check_struct_keys SrtlaReceiverConfig max_links_per_group max_groups \

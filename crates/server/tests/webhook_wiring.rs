@@ -332,7 +332,7 @@ fn assert_link_events<T>(
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("l.db"), true, false, false, None).unwrap();
     let (stream_id, _) = store
-        .create_stream("live_links", None, None, None, None, 1, None, None)
+        .create_stream("live_links", None, None, None, 1, None, None)
         .unwrap();
     store
         .create_webhook(

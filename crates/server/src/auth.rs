@@ -461,7 +461,6 @@ mod tests {
             stats_key_hint: "sts_t".into(),
             passphrase_enc: None,
             max_bitrate_kbps: None,
-            max_players: None,
             takeover: 1,
             active: true,
             player_keys: players.iter().map(|s| player(s)).collect(),

@@ -108,9 +108,11 @@ and `net.core.wmem_max`. Raise both host limits as above. Verify with
 
 ### File descriptors
 
-Each publisher, each player and each SRTLA group uses descriptors. With the
-defaults (256 publishers, 1024 players, 1024 SRTLA groups) the theoretical maximum is
-about 2300 (one per publisher, player and group). Set the service limit to at least twice your expected load:
+Publishers and players connected over SRT need no descriptor of their own: libsrt
+serves all of them through the listener's UDP socket (measured: 33 descriptors with
+0 and with 100 players). Each SRTLA group (at most `max_groups`, 1024 by default)
+uses one for its upstream socket, and each open HTTP connection uses one. A service
+limit of 16384 leaves ample room:
 
 ```ini
 [Service]
@@ -227,7 +229,7 @@ The SRT rejection reason carries an HTTP-like status:
 | 403 | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, or a player key used on the ingest port. |
 | 404 | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting). |
 | 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
-| 429 | The stream limit, the player limit or the brute-force ban. |
+| 429 | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban. |
 | 503 | A passphrase is configured but the encryption key is missing. The server also logs an error then. |
 
 A player that keeps retrying an offline stream produces one 404 per attempt.
