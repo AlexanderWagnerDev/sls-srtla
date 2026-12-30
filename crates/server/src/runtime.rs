@@ -523,7 +523,13 @@ impl Server {
                 let store = Arc::clone(&self.shared.store);
                 let publisher = Arc::clone(&handle);
                 let registry = Arc::clone(&self.shared.registry);
-                self.srtla_status.set_link_hook(Box::new(move |change| {
+                let publishers = Arc::clone(&self.shared.registry);
+                let has_publisher = move |stream_id| {
+                    publishers.get(stream_id).is_some_and(|entry| {
+                        entry.publisher.read().as_ref().is_some_and(|p| p.via_srtla)
+                    })
+                };
+                let report = move |change: crate::srtla_glue::LinkChange| {
                     let kind = if change.up {
                         crate::webhooks::EventKind::SrtlaLinkUp
                     } else {
@@ -536,7 +542,12 @@ impl Server {
                         crate::webhooks::Event::new(kind, stream, Some(change.stream_id));
                     event.detail = Some(crate::stats::link_id(change.link_id));
                     publisher.publish(&store, event);
-                }));
+                };
+                self.srtla_status
+                    .set_link_hook(crate::srtla_glue::LinkHook {
+                        has_publisher: Box::new(has_publisher),
+                        report: Box::new(report),
+                    });
 
                 let old = &self.shared;
                 Arc::new(Shared {

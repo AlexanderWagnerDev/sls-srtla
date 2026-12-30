@@ -101,7 +101,7 @@ pub struct SrtlaStatus {
     /// Local port of a group's upstream socket to the stream it carries.
     stream_of_port: arc_swap::ArcSwap<HashMap<u16, i64>>,
     /// Told about links that come and go; set once webhooks run.
-    link_hook: LinkHook,
+    link_hook: std::sync::OnceLock<LinkHook>,
 }
 
 /// A link of a stream started or stopped delivering.
@@ -113,12 +113,17 @@ pub struct LinkChange {
     pub up: bool,
 }
 
-#[derive(Default)]
-struct LinkHook(std::sync::OnceLock<Box<dyn Fn(LinkChange) + Send + Sync>>);
+/// Who hears about links. Both run on the SRTLA thread and must not block.
+pub struct LinkHook {
+    /// Whether an SRTLA publisher is connected to a stream. Without one its
+    /// links count as down, even if the sender keeps them alive.
+    pub has_publisher: Box<dyn Fn(i64) -> bool + Send + Sync>,
+    pub report: Box<dyn Fn(LinkChange) + Send + Sync>,
+}
 
 impl std::fmt::Debug for LinkHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LinkHook(set: {})", self.0.get().is_some())
+        f.write_str("LinkHook")
     }
 }
 
@@ -133,10 +138,16 @@ struct LinkWatch {
 }
 
 impl LinkWatch {
-    /// Compare with the current links. A stale link counts as down.
-    fn changes(&mut self, links: &LinksByStream) -> Vec<LinkChange> {
+    /// Compare with the current links. A stale link counts as down, and so does
+    /// every link of a stream without a publisher.
+    fn changes(
+        &mut self,
+        links: &LinksByStream,
+        has_publisher: impl Fn(i64) -> bool,
+    ) -> Vec<LinkChange> {
         let active = links
             .iter()
+            .filter(|(stream_id, _)| has_publisher(**stream_id))
             .flat_map(|(stream_id, links)| {
                 links
                     .iter()
@@ -196,10 +207,10 @@ impl SrtlaStatus {
         self.links.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Install the callback for links that come and go. Only the first one
-    /// counts. It runs on the SRTLA thread and must not block.
-    pub fn set_link_hook(&self, hook: Box<dyn Fn(LinkChange) + Send + Sync>) {
-        let _ = self.link_hook.0.set(hook);
+    /// Install the callbacks for links that come and go. Only the first ones
+    /// count.
+    pub fn set_link_hook(&self, hook: LinkHook) {
+        let _ = self.link_hook.set(hook);
     }
 
     /// Remember that the group behind `local_port` carries `stream_id`.
@@ -344,12 +355,13 @@ pub fn spawn(
                         &port_to_stream,
                     ));
                 }
-                if let Some(hook) = status_thread.link_hook.0.get()
+                if let Some(hook) = status_thread.link_hook.get()
                     && links_checked.is_none_or(|at| at.elapsed() >= LINK_CHECK_EVERY)
                 {
                     links_checked = Some(std::time::Instant::now());
-                    for change in link_watch.changes(&status_thread.per_stream.load()) {
-                        hook(change);
+                    let links = status_thread.per_stream.load();
+                    for change in link_watch.changes(&links, &hook.has_publisher) {
+                        (hook.report)(change);
                     }
                 }
             }
@@ -471,17 +483,31 @@ mod tests {
             up,
         };
         let links = |list: Vec<LinkStats>| LinksByStream::from([(1, Arc::new(list))]);
+        let live = |_| true;
         let mut watch = LinkWatch::default();
         let both = links(vec![link(7, LinkState::Active), link(8, LinkState::Active)]);
-        assert_eq!(watch.changes(&both), [change(7, true), change(8, true)]);
-        assert!(watch.changes(&both).is_empty());
-        let one_stale = links(vec![link(7, LinkState::Active), link(8, LinkState::Stale)]);
-        assert_eq!(watch.changes(&one_stale), [change(8, false)]);
-        assert_eq!(watch.changes(&both), [change(8, true)]);
         assert_eq!(
-            watch.changes(&LinksByStream::new()),
+            watch.changes(&both, live),
+            [change(7, true), change(8, true)]
+        );
+        assert!(watch.changes(&both, live).is_empty());
+        let one_stale = links(vec![link(7, LinkState::Active), link(8, LinkState::Stale)]);
+        assert_eq!(watch.changes(&one_stale, live), [change(8, false)]);
+        assert_eq!(watch.changes(&both, live), [change(8, true)]);
+        assert_eq!(
+            watch.changes(&LinksByStream::new(), live),
             [change(7, false), change(8, false)],
             "a closed group takes its links down"
+        );
+        assert!(
+            watch.changes(&both, |_| false).is_empty(),
+            "links without a publisher are not up"
+        );
+        assert_eq!(watch.changes(&both, live).len(), 2);
+        assert_eq!(
+            watch.changes(&both, |_| false),
+            [change(7, false), change(8, false)],
+            "links that outlive their publisher are down"
         );
     }
 

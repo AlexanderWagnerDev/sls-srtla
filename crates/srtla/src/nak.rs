@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::packet::{SRT_HEADER_LEN, SrtSession};
-use crate::receiver::{SRT_SEQUENCE_MASK, sequence_distance};
+use crate::receiver::{SRT_SEQUENCE_MASK, SequenceWindow, sequence_distance};
 
 /// Longest time a gap is held back, whatever the links do.
 const MAX_HOLD: Duration = Duration::from_millis(300);
@@ -65,6 +65,10 @@ pub(crate) struct NakHold {
     /// When the highest number moved on: the number it left and the time, at
     /// most one entry per [`MARK_EVERY`], oldest first.
     marks: VecDeque<(u32, Instant)>,
+    /// Numbers whose original packet arrived, so that a second copy of it does
+    /// not count as late. A retransmission does not enter: the original it
+    /// overtook still shows how late its link is.
+    originals: SequenceWindow,
     /// Largest delay in the current window and in the one before.
     delay: Duration,
     previous_delay: Duration,
@@ -77,6 +81,7 @@ impl NakHold {
             limit: Duration::ZERO,
             highest: None,
             marks: VecDeque::new(),
+            originals: SequenceWindow::new(),
             delay: Duration::ZERO,
             previous_delay: Duration::ZERO,
             window_start: None,
@@ -97,6 +102,7 @@ impl NakHold {
         if self.limit.is_zero() {
             return;
         }
+        let first_original = !retransmission && self.originals.observe_unique(sequence, false);
         let Some(highest) = self.highest else {
             self.highest = Some(sequence);
             return;
@@ -115,7 +121,7 @@ impl NakHold {
             }
             self.highest = Some(sequence);
         } else if distance < 0
-            && !retransmission
+            && first_original
             && let Some(passed) = self.passed_at(sequence)
         {
             let delay = now.saturating_duration_since(passed);
@@ -328,6 +334,34 @@ mod tests {
         let (mut hold, now) = skewed(SESSION, 0, 500, 0);
         hold.observe_data(450, true, now);
         assert_eq!(hold.filter(&nak(&[498]), now), Verdict::Forward);
+    }
+
+    #[test]
+    fn a_second_copy_of_a_packet_does_not_count_as_late() {
+        let start = Instant::now();
+        let mut hold = NakHold::new();
+        hold.start_session(SESSION);
+        for (sequence, at) in [(1, 0), (2, 10), (1, 200), (4, 210)] {
+            hold.observe_data(sequence, false, start + ms(at));
+        }
+        assert_eq!(hold.filter(&nak(&[3]), start + ms(220)), Verdict::Forward);
+    }
+
+    #[test]
+    fn an_original_overtaken_by_its_retransmission_still_counts_as_late() {
+        let start = Instant::now();
+        let mut hold = NakHold::new();
+        hold.start_session(SESSION);
+        for (sequence, retransmission, at) in [
+            (1, false, 0),
+            (3, false, 10),
+            (2, true, 30),
+            (2, false, 60),
+            (5, false, 70),
+        ] {
+            hold.observe_data(sequence, retransmission, start + ms(at));
+        }
+        assert_eq!(hold.filter(&nak(&[4]), start + ms(80)), Verdict::Hold);
     }
 
     #[test]

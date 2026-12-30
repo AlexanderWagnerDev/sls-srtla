@@ -675,8 +675,8 @@ Events: `publisher.connected`, `publisher.disconnected`, `player.connected`,
 accepted, and when a silent link delivers again. `srtla.link.down` is sent when
 nothing arrived on a link for half of `srtla.receiver.link_timeout` (5 s by
 default; the link is `stale` in `stats.v1`), or when it is removed with its
-group. When a publisher stops, its links go down too. A server shutdown sends no
-link events.
+group. When the publisher disconnects, its links are reported down too, even if
+the sender keeps them open. A server shutdown sends no link events.
 
 Each delivery is a `POST` with a JSON body:
 

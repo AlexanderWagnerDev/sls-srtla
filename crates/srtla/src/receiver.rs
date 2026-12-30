@@ -219,7 +219,7 @@ enum Arrival {
 /// moves forward. It is a fixed array, so a link pays the same memory whatever
 /// it receives, and observing a number allocates nothing.
 #[derive(Debug)]
-struct SequenceWindow {
+pub(crate) struct SequenceWindow {
     base: u32,
     /// Highest number delivered on this link, for reordering detection.
     highest: u32,
@@ -231,7 +231,7 @@ struct SequenceWindow {
 }
 
 impl SequenceWindow {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             base: 0,
             highest: 0,
@@ -304,7 +304,7 @@ impl SequenceWindow {
     /// number shortly after an SRT handshake: then it belongs to a new SRT
     /// sequence space on a retained group, and the window re-anchors on it
     /// instead of staying useless.
-    fn observe_unique(&mut self, sequence: u32, retransmission: bool) -> bool {
+    pub(crate) fn observe_unique(&mut self, sequence: u32, retransmission: bool) -> bool {
         let sequence = sequence & SRT_SEQUENCE_MASK;
         if !self.initialized {
             self.anchor(sequence);

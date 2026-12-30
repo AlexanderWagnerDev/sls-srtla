@@ -282,7 +282,29 @@ fn collect_events(
 }
 
 #[test]
-fn srtla_links_of_a_real_publisher_are_reported_up_and_down() {
+fn srtla_links_that_fall_silent_are_reported_down() {
+    // The relay stops, the caller stays connected.
+    assert_link_events(Duration::from_secs(4), |relay, caller| {
+        relay.finish();
+        Some(caller)
+    });
+}
+
+#[test]
+fn srtla_links_are_reported_down_when_their_publisher_disconnects() {
+    // The links stay registered and are far from their timeout.
+    assert_link_events(Duration::from_secs(120), |relay, caller| {
+        drop(caller);
+        Some(relay)
+    });
+}
+
+/// A real publisher over two links: both go up, and `stop` takes both down.
+/// What `stop` returns lives until all events arrived.
+fn assert_link_events<T>(
+    link_timeout: Duration,
+    stop: impl FnOnce(relay::Relay, srt::Socket) -> T,
+) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
@@ -308,7 +330,7 @@ fn srtla_links_of_a_real_publisher_are_reported_up_and_down() {
     config.server.shutdown_grace = Duration::from_millis(50);
     let mut server = start_with(config, &store);
     let receiver = srtla::Config {
-        link_timeout: Duration::from_secs(4),
+        link_timeout,
         ..srtla::Config::default()
     };
     let handle = server::srtla_glue::spawn(
@@ -333,9 +355,9 @@ fn srtla_links_of_a_real_publisher_are_reported_up_and_down() {
         .set_string(srt::ffi::SRTO_STREAMID, "live_links")
         .unwrap();
     caller.connect(&relay.addr).unwrap();
-    // Long enough for the link check, then both links fall silent.
+    // Long enough for the link check.
     std::thread::sleep(Duration::from_secs(1));
-    relay.finish();
+    let _alive = stop(relay, caller);
 
     let events = events.join().unwrap();
     let field =
