@@ -980,6 +980,7 @@ async fn server_info(
             "max_streams": shared.config.ingest.max_streams,
             "max_players_per_stream": shared.config.egress.max_players_per_stream,
             "max_players_total": shared.config.egress.max_players_total,
+            "max_sessions_per_player_key": shared.config.egress.max_sessions_per_player_key,
             "max_bitrate_kbps": shared.config.limits.max_bitrate_kbps,
         },
         "srt": {
@@ -1019,7 +1020,6 @@ struct StreamView {
     description: Option<String>,
     stats_key_hint: String,
     max_bitrate_kbps: Option<u32>,
-    max_players: Option<usize>,
     takeover: i32,
     active: bool,
     player_keys: Vec<String>,
@@ -1048,7 +1048,6 @@ impl StreamView {
             description: s.description.clone(),
             stats_key_hint: s.stats_key_hint.clone(),
             max_bitrate_kbps: s.max_bitrate_kbps,
-            max_players: s.max_players,
             takeover: s.takeover,
             active: s.active,
             player_keys: s.player_keys.iter().map(|p| p.key.clone()).collect(),
@@ -1096,7 +1095,6 @@ struct CreateStream {
     name: Option<String>,
     description: Option<String>,
     max_bitrate_kbps: Option<u32>,
-    max_players: Option<usize>,
     takeover: Option<i32>,
     /// SRT passphrase; encrypted at rest.
     passphrase: Option<String>,
@@ -1347,7 +1345,6 @@ async fn create_stream(
                 body.name.as_deref(),
                 body.description.as_deref(),
                 body.max_bitrate_kbps,
-                body.max_players,
                 takeover,
                 body.passphrase.as_deref(),
                 secrets.as_ref(),
@@ -1410,8 +1407,6 @@ struct PatchStream {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     max_bitrate_kbps: Option<Option<u32>>,
-    #[serde(default, deserialize_with = "present")]
-    max_players: Option<Option<usize>>,
     takeover: Option<i32>,
     #[serde(default, deserialize_with = "present")]
     passphrase: Option<Option<String>>,
@@ -1502,7 +1497,6 @@ async fn patch_stream(
         body.name.as_ref().map(|v| v.as_deref()),
         body.description.as_ref().map(|v| v.as_deref()),
         body.max_bitrate_kbps,
-        body.max_players,
         body.takeover,
         passphrase_update,
         secrets.as_ref(),
@@ -2369,9 +2363,9 @@ mod tests {
     #[test]
     fn a_patch_tells_null_apart_from_an_omitted_field() {
         let body: PatchStream =
-            serde_json::from_str(r#"{"passphrase":null,"max_players":null}"#).unwrap();
+            serde_json::from_str(r#"{"passphrase":null,"max_bitrate_kbps":null}"#).unwrap();
         assert_eq!(body.passphrase, Some(None), "null clears");
-        assert_eq!(body.max_players, Some(None), "null clears");
+        assert_eq!(body.max_bitrate_kbps, Some(None), "null clears");
         assert_eq!(body.name, None, "omitted stays as it is");
         let body: PatchStream = serde_json::from_str(r#"{"name":"Feed"}"#).unwrap();
         assert_eq!(body.name, Some(Some("Feed".to_string())));
@@ -2540,18 +2534,7 @@ mod tests {
         let key = crate::secret::supplied_stats_key(&hasher, "sts_golden_body").unwrap();
         let (id, _) = shared
             .store
-            .create_stream_with_stats_key(
-                "live_golden",
-                None,
-                None,
-                None,
-                None,
-                1,
-                None,
-                None,
-                key,
-                &[],
-            )
+            .create_stream_with_stats_key("live_golden", None, None, None, 1, None, None, key, &[])
             .unwrap();
 
         shared.auth.reload(shared.store.snapshot());
@@ -5140,7 +5123,6 @@ mod tests {
             .store
             .create_stream_with_stats_key_and_aliases(
                 LEGACY_PUBLISHER,
-                None,
                 None,
                 None,
                 None,

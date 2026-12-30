@@ -81,16 +81,7 @@ fn srtla_registers_forwards_and_answers() {
     let path = dir.path().join("srtla.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let (id, _stats) = store
-        .create_stream(
-            "live_srtla_test",
-            Some("srtla"),
-            None,
-            None,
-            None,
-            1,
-            None,
-            None,
-        )
+        .create_stream("live_srtla_test", Some("srtla"), None, None, 1, None, None)
         .unwrap();
     store
         .set_player_keys_generated(id, &["play_srtla"])
@@ -215,7 +206,7 @@ fn a_local_process_cannot_publish_to_the_internal_listener() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("x.db"), true, false, false, None).unwrap();
     let (id, _stats) = store
-        .create_stream("live_realtest", None, None, None, None, 1, None, None)
+        .create_stream("live_realtest", None, None, None, 1, None, None)
         .unwrap();
     store.set_player_keys_generated(id, &["play_real"]).unwrap();
 
@@ -286,7 +277,7 @@ fn the_internal_srtla_listener_rejects_a_publisher_over_the_latency_maximum() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("lat.db"), true, false, false, None).unwrap();
     let (id, _stats) = store
-        .create_stream("live_latency", None, None, None, None, 1, None, None)
+        .create_stream("live_latency", None, None, None, 1, None, None)
         .unwrap();
     store
         .set_player_keys_generated(id, &["play_latency"])

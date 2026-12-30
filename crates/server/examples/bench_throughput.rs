@@ -97,7 +97,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let (id, _) = store
-        .create_stream("live_bench", Some("bench"), None, None, None, 1, None, None)
+        .create_stream("live_bench", Some("bench"), None, None, 1, None, None)
         .unwrap();
     let mut player_keys = Vec::new();
     for i in 0..players {

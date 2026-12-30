@@ -13,7 +13,7 @@
 use crate::auth::{Auth, PlayerAuth};
 use crate::db::StreamDef;
 use crate::handshake::Pending;
-use crate::registry::{PlayerSession, Registry, StreamState};
+use crate::registry::{PlayerSession, Registry, StreamState, limit_or_unlimited};
 use crate::worker::WorkerHandle;
 use srt::listener::{HandshakeInfo, Listener};
 use srt::{RejectReason, Socket};
@@ -66,11 +66,11 @@ impl PlayerGate {
         Self {
             auth,
             registry,
-            max_total,
+            max_total: limit_or_unlimited(max_total),
             default_latency_ms,
             min_latency_ms,
             max_latency_ms,
-            per_stream_limit,
+            per_stream_limit: limit_or_unlimited(per_stream_limit),
         }
     }
 
@@ -97,9 +97,7 @@ impl PlayerGate {
             PlayerAuth::Accepted { stream_id, .. } => {
                 // The live players, not a count of past admissions: a player
                 // that left has given its slot back.
-                if self.registry.player_total() >= self.max_total
-                    && !self.registry.player_key_connected(key)
-                {
+                if self.registry.player_total() >= self.max_total {
                     return Err(RejectReason::TooManyRequests);
                 }
                 let Some(entry) = self.registry.get(stream_id) else {
@@ -116,7 +114,9 @@ impl PlayerGate {
                         return Err(RejectReason::NotFound);
                     }
                 }
-                if entry.player_count() >= self.per_stream_limit && !entry.has_player_key(key) {
+                if entry.player_count() >= self.per_stream_limit
+                    || entry.player_key_sessions(key) >= self.registry.max_sessions_per_player_key()
+                {
                     return Err(RejectReason::TooManyRequests);
                 }
                 let snapshot = self.auth.snapshot();
@@ -359,17 +359,16 @@ mod tests {
             crate::db::Store::open(&dir.path().join("egress.db"), true, false, false, None)
                 .unwrap();
         let (id, _) = store
-            .create_stream("live_egress", None, None, None, None, 1, None, None)
+            .create_stream("live_egress", None, None, None, 1, None, None)
             .unwrap();
         let (player, _) = crate::db::PlayerKey::generated(store.hasher(), "play_egress").unwrap();
         store.set_player_keys(id, &[player]).unwrap();
         let bf = || BruteForce::new(100, Duration::from_secs(60), Duration::from_secs(60));
         let auth = Arc::new(Auth::new(store.snapshot(), None, bf(), bf(), bf()));
-        let registry = Arc::new(Registry::new(
-            10,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        ));
+        let registry = Arc::new(
+            Registry::new(10, Duration::from_secs(5), Duration::from_secs(30))
+                .with_sessions_per_player_key(1),
+        );
         let entry = registry.entry(id, "live_egress");
         registry.set_publisher(
             &entry,
@@ -394,11 +393,11 @@ mod tests {
         let gate = PlayerGate::new(
             Arc::clone(&auth),
             Arc::clone(&registry),
-            1,
+            10,
             1000,
             100,
             8000,
-            1,
+            10,
         );
         let stream = Arc::new(
             store
@@ -415,9 +414,10 @@ mod tests {
         };
         let first = gate.admit(&accepted, 0).expect("the live key is admitted");
         assert!(
-            gate.admit(&accepted, 0).is_some(),
-            "the same player key may replace its session at both limits"
+            gate.admit(&accepted, 0).is_none(),
+            "a connection above the key's session limit must be refused"
         );
+        assert!(!first.kick.load(std::sync::atomic::Ordering::Relaxed));
         registry.remove_player(&entry, &first);
         store.delete_player(id, "play_egress").unwrap();
         auth.reload(store.snapshot());

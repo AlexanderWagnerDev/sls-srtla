@@ -53,7 +53,7 @@ fn start(
     let secrets = server::secret::SecretBox::from_bytes(&[7u8; 32]);
     for (key, passphrase) in streams {
         store
-            .create_stream(key, None, None, None, None, 1, *passphrase, Some(&secrets))
+            .create_stream(key, None, None, None, 1, *passphrase, Some(&secrets))
             .unwrap();
     }
 

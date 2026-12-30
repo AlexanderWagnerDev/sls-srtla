@@ -42,7 +42,7 @@ fn server_with_alias(
     )
     .unwrap();
     let (id, _) = store
-        .create_stream(key, None, None, None, None, 1, None, None)
+        .create_stream(key, None, None, None, 1, None, None)
         .unwrap();
     if let Some(alias) = alias {
         store.create_publisher_alias(id, alias).unwrap();

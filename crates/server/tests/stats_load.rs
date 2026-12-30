@@ -56,18 +56,7 @@ fn harness_with(adjust: impl FnOnce(&mut Config)) -> Harness {
             server::secret::supplied_stats_key(store.hasher(), &format!("sts_load{n}")).unwrap();
         let publisher = format!("live_{n}");
         let (id, _) = store
-            .create_stream_with_stats_key(
-                &publisher,
-                None,
-                None,
-                None,
-                None,
-                1,
-                None,
-                None,
-                stats,
-                &[],
-            )
+            .create_stream_with_stats_key(&publisher, None, None, None, 1, None, None, stats, &[])
             .unwrap();
         store
             .set_player_keys_generated(id, &[&format!("play_{n}")])
