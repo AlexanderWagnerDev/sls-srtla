@@ -321,6 +321,29 @@ fn players_that_left_free_their_slots_for_new_players() {
 }
 
 #[test]
+fn a_player_key_at_its_session_limit_refuses_the_next_player() {
+    let h = harness_with(|c| c.egress.max_sessions_per_player_key = 2);
+    let (_publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    let registry = std::sync::Arc::clone(&h.server.shared().registry);
+    assert!(wait_for(Duration::from_secs(5), || registry.live_count() == 1));
+    let mut players = Vec::new();
+    for n in 1..=2 {
+        let (player, err) = connect(h.egress, &h.player_key);
+        assert_eq!(err, Ok(()), "player {n} rejected: {err:?}");
+        players.push(player);
+        assert!(
+            wait_for(Duration::from_secs(5), || registry.player_total() == n),
+            "player {n} never appeared in the registry"
+        );
+    }
+    let (_third, err) = connect(h.egress, &h.player_key);
+    assert!(err.is_err(), "the third session of the key must be refused");
+    assert_eq!(registry.player_total(), 2, "the running players must stay");
+    h.server.shutdown();
+}
+
+#[test]
 fn an_unknown_publisher_key_is_rejected() {
     let h = harness();
     let (_s, err) = connect(h.ingest, "live_missing");

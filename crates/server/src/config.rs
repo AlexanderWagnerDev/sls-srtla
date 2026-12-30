@@ -219,6 +219,8 @@ pub struct EgressConfig {
     pub max_players_per_stream: usize,
     /// Maximum players across all streams.
     pub max_players_total: usize,
+    /// Maximum simultaneous sessions of one player key.
+    pub max_sessions_per_player_key: usize,
     /// Drop ratio over the window that disconnects a player (percent).
     pub slow_player_drop_ratio: f64,
     /// Window for the drop ratio above.
@@ -236,6 +238,7 @@ impl Default for EgressConfig {
             max_latency_ms: 8000,
             max_players_per_stream: 16,
             max_players_total: 1024,
+            max_sessions_per_player_key: crate::registry::DEFAULT_SESSIONS_PER_PLAYER_KEY,
             slow_player_drop_ratio: 5.0,
             slow_player_window: Duration::from_secs(10),
         }
@@ -576,6 +579,11 @@ impl Config {
         if self.egress.max_players_per_stream == 0 {
             return Err(ConfigError::Invalid(
                 "egress.max_players_per_stream must be > 0".into(),
+            ));
+        }
+        if self.egress.max_sessions_per_player_key == 0 {
+            return Err(ConfigError::Invalid(
+                "egress.max_sessions_per_player_key must be > 0".into(),
             ));
         }
         if self.egress.min_latency_ms > self.egress.max_latency_ms {

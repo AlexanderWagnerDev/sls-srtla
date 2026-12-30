@@ -87,7 +87,8 @@ SRTLA group counts.
 {"version":"0.1.6","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
  "draining":false,
  "limits":{"max_streams":256,"max_players_per_stream":16,
-           "max_players_total":1024,"max_bitrate_kbps":0},
+           "max_players_total":1024,"max_sessions_per_player_key":5,
+           "max_bitrate_kbps":0},
  "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":120},
  "srtla":{"enabled":true,"groups":1,"links":3,"listen":"0.0.0.0:5000"},
  "capabilities":{
@@ -295,9 +296,9 @@ owned by another stream answers 409; with `?move=1` it is moved into this
 stream in the same transaction, keeps its stats key, and its running session on
 the old stream is disconnected. The answer carries the
 stats key only when this request set or generated it (`null` otherwise). A
-player key that contains `/` is addressed with `%2F`. A player key has at most
-one live session per stream: a new connection with the same key replaces the
-previous session.
+player key that contains `/` is addressed with `%2F`. A player key
+admits `egress.max_sessions_per_player_key` players at the same time (default 5);
+the next connection is refused.
 
 ```json
 {"stats_key":"sts_myown1"}

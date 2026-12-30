@@ -980,6 +980,7 @@ async fn server_info(
             "max_streams": shared.config.ingest.max_streams,
             "max_players_per_stream": shared.config.egress.max_players_per_stream,
             "max_players_total": shared.config.egress.max_players_total,
+            "max_sessions_per_player_key": shared.config.egress.max_sessions_per_player_key,
             "max_bitrate_kbps": shared.config.limits.max_bitrate_kbps,
         },
         "srt": {

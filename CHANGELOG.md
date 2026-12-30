@@ -19,11 +19,15 @@ workflow publishes exactly that section as the release notes.
   SRTLA groups one source IP may own, pending and established together. A REG1
   beyond it gets no answer. Raise it if more than 64 bonded senders share one
   public address.
+- `egress`: `egress.max_sessions_per_player_key` (default 5) limits how many
+  players may use one player key at the same time. `GET /api/v1/server` reports it
+  under `limits`.
 
 ### Changed
 
-- `player`: a player key has at most one live session per stream. A second
-  connection with the same key replaces the first; give every player its own key.
+- `player`: one player key admits at most five players at the same time; the next
+  connection is refused and running players stay connected. Raise
+  `egress.max_sessions_per_player_key` if more players share a key.
 - `api`: revoking a credential now also ends the sessions that use it. Replacing
   a player key list and moving or deleting a player key disconnect the affected
   players; revoking a legacy publisher alias or changing or clearing a stream

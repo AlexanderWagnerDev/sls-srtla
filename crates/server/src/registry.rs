@@ -130,12 +130,14 @@ impl StreamEntry {
         self.players.read().len()
     }
 
+    /// Live sessions that use `player_key`.
     #[must_use]
-    pub fn has_player_key(&self, player_key: &str) -> bool {
+    pub fn player_key_sessions(&self, player_key: &str) -> usize {
         self.players
             .read()
             .values()
-            .any(|player| player.player_key == player_key)
+            .filter(|player| player.player_key == player_key)
+            .count()
     }
 
     #[must_use]
@@ -166,11 +168,15 @@ pub enum SlotClaim {
     Full,
 }
 
+/// Default of `egress.max_sessions_per_player_key`.
+pub const DEFAULT_SESSIONS_PER_PLAYER_KEY: usize = 5;
+
 /// The registry.
 pub struct Registry {
     streams: RwLock<HashMap<i64, Arc<StreamEntry>>>,
     by_publisher_key: RwLock<HashMap<String, i64>>,
     max_players_total: usize,
+    max_sessions_per_player_key: usize,
     /// `server.publisher_exit_delay` and `server.idle_streams_timeout`, read
     /// together so a SIGHUP cannot mix an old and a new value; reloadable.
     timers: RwLock<(Duration, Duration)>,
@@ -218,10 +224,24 @@ impl Registry {
             streams: RwLock::new(HashMap::new()),
             by_publisher_key: RwLock::new(HashMap::new()),
             max_players_total,
+            max_sessions_per_player_key: DEFAULT_SESSIONS_PER_PLAYER_KEY,
             timers: RwLock::new((publisher_exit_delay, idle_timeout)),
             on_transition: parking_lot::Mutex::new(None),
             slots: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Set how many live sessions one player key may have.
+    #[must_use]
+    pub fn with_sessions_per_player_key(mut self, limit: usize) -> Self {
+        self.max_sessions_per_player_key = limit;
+        self
+    }
+
+    /// How many live sessions one player key may have.
+    #[must_use]
+    pub fn max_sessions_per_player_key(&self) -> usize {
+        self.max_sessions_per_player_key
     }
 
     /// Install the transition callback.
@@ -525,10 +545,9 @@ impl Registry {
 
     /// Register a player.
     ///
-    /// A second connection with the same player key replaces the first, so one
-    /// key cannot take every player slot of a stream. Returns `None` when the
-    /// global or per-stream player limit is reached; the caller rejects the
-    /// handshake with 429.
+    /// Returns `None` when the global limit, the per-stream limit or the limit of
+    /// sessions per player key is reached; the caller rejects the handshake with
+    /// 429. Running sessions are never replaced.
     pub fn add_player(
         &self,
         entry: &StreamEntry,
@@ -553,23 +572,19 @@ impl Registry {
             .filter(|(id, _)| **id != entry.stream_id)
             .map(|(_, e)| e.players.read().len())
             .sum();
-        let mut replaced = false;
         let session = {
             let mut players = entry.players.write();
-            let matching: Vec<u64> = players
-                .iter()
-                .filter(|(_, p)| p.player_key == player_key)
-                .map(|(id, _)| *id)
-                .collect();
-            let base = players.len().saturating_sub(matching.len());
-            if base >= per_stream_limit || total_other + base >= self.max_players_total {
+            // Counted under the write lock, so two connections cannot both take
+            // the last slot of the key or the stream.
+            let same_key = players
+                .values()
+                .filter(|p| p.player_key == player_key)
+                .count();
+            if players.len() >= per_stream_limit
+                || total_other + players.len() >= self.max_players_total
+                || same_key >= self.max_sessions_per_player_key
+            {
                 return None;
-            }
-            for id in matching {
-                if let Some(old) = players.remove(&id) {
-                    old.kick.store(true, Ordering::Relaxed);
-                    replaced = true;
-                }
             }
             let id = entry.next_player.fetch_add(1, Ordering::Relaxed);
             let session = Arc::new(PlayerSession {
@@ -592,13 +607,6 @@ impl Registry {
             session
         };
         drop(streams);
-        if replaced {
-            self.notify(
-                entry.stream_id,
-                &entry.publisher_key,
-                TransitionKind::PlayerDisconnected,
-            );
-        }
         self.notify(
             entry.stream_id,
             &entry.publisher_key,
@@ -628,13 +636,6 @@ impl Registry {
     pub fn player_total(&self) -> usize {
         let entries: Vec<_> = self.streams.read().values().cloned().collect();
         entries.iter().map(|e| e.players.read().len()).sum()
-    }
-
-    /// Whether a live player session with `player_key` exists on any stream.
-    #[must_use]
-    pub fn player_key_connected(&self, player_key: &str) -> bool {
-        let entries: Vec<_> = self.streams.read().values().cloned().collect();
-        entries.iter().any(|e| e.has_player_key(player_key))
     }
 
     /// Streams that have a publisher right now.
@@ -1323,19 +1324,9 @@ mod tests {
         let first = r
             .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
             .unwrap();
-        // A session that predates same-key replacement (or races it).
-        let second = Arc::new(PlayerSession {
-            stream_id: 1,
-            player_key: "pl".into(),
-            peer_ip: "10.0.0.3".parse().unwrap(),
-            started: Instant::now(),
-            latency_ms: 1000,
-            worker: 0,
-            bytes_sent: AtomicU64::new(0),
-            packets_dropped: AtomicU64::new(0),
-            kick: std::sync::atomic::AtomicBool::new(false),
-        });
-        e.players.write().insert(99, Arc::clone(&second));
+        let second = r
+            .add_player(&e, "pl", "10.0.0.3".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
         let other = r
             .add_player(&e, "other", "10.0.0.3".parse().unwrap(), 1000, 0, 4)
             .unwrap();
@@ -1349,25 +1340,23 @@ mod tests {
     }
 
     #[test]
-    fn a_second_session_with_the_same_player_key_replaces_the_first() {
+    fn a_player_key_admits_sessions_up_to_its_limit_and_refuses_the_next() {
         let r = registry();
         let e = r.entry(1, "pub");
         *e.state.write() = StreamState::Live;
-        let first = r
-            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
-            .unwrap();
-        let second = r
-            .add_player(&e, "pl", "10.0.0.3".parse().unwrap(), 1000, 0, 4)
-            .unwrap();
+        let add = |key: &str| r.add_player(&e, key, "10.0.0.2".parse().unwrap(), 1000, 0, 16);
+        let sessions: Vec<_> = (0..DEFAULT_SESSIONS_PER_PLAYER_KEY)
+            .map(|_| add("pl").expect("the key has a free session"))
+            .collect();
+        assert!(add("pl").is_none(), "one session too many must be refused");
         assert!(
-            first.kick.load(Ordering::Relaxed),
-            "the old session with the same key must be kicked"
+            sessions.iter().all(|s| !s.kick.load(Ordering::Relaxed)),
+            "a refused connection must not disturb the running sessions"
         );
-        assert!(!second.kick.load(Ordering::Relaxed));
-        assert_eq!(r.player_total(), 1, "one key must hold one slot");
-        assert_eq!(e.player_count(), 1);
-        assert!(e.has_player_key("pl"));
-        assert!(r.player_key_connected("pl"));
+        assert_eq!(e.player_key_sessions("pl"), DEFAULT_SESSIONS_PER_PLAYER_KEY);
+        assert!(add("other").is_some(), "another key has its own sessions");
+        r.remove_player(&e, &sessions[0]);
+        assert!(add("pl").is_some(), "a session that ended frees its slot");
     }
 
     #[test]

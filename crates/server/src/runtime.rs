@@ -125,11 +125,14 @@ impl Server {
         auth: Arc<Auth>,
         real_peer: Arc<RealPeer>,
     ) -> Result<Self, StartError> {
-        let registry = Arc::new(Registry::new(
-            config.egress.max_players_total,
-            config.server.publisher_exit_delay,
-            config.server.idle_streams_timeout,
-        ));
+        let registry = Arc::new(
+            Registry::new(
+                config.egress.max_players_total,
+                config.server.publisher_exit_delay,
+                config.server.idle_streams_timeout,
+            )
+            .with_sessions_per_player_key(config.egress.max_sessions_per_player_key),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let counters: Arc<CounterMap> = Arc::new(CounterMap::default());
@@ -377,6 +380,7 @@ impl Server {
         }
         if next.egress.max_players_per_stream != before.egress.max_players_per_stream
             || next.egress.max_players_total != before.egress.max_players_total
+            || next.egress.max_sessions_per_player_key != before.egress.max_sessions_per_player_key
             || next.egress.slow_player_drop_ratio != before.egress.slow_player_drop_ratio
             || next.egress.slow_player_window != before.egress.slow_player_window
         {
