@@ -78,7 +78,7 @@ fn media_flows_over_ipv6_loopback() {
     let path = dir.path().join("v6.db");
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let (id, _) = store
-        .create_stream("live_ipv6test", None, None, None, None, 1, None, None)
+        .create_stream("live_ipv6test", None, None, None, 1, None, None)
         .unwrap();
     store.set_player_keys_generated(id, &["play_v6"]).unwrap();
 
@@ -160,7 +160,7 @@ fn an_ipv6_stream_is_rejected_with_an_unknown_key() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("v6b.db"), true, false, false, None).unwrap();
     store
-        .create_stream("live_ipv6test", None, None, None, None, 1, None, None)
+        .create_stream("live_ipv6test", None, None, None, 1, None, None)
         .unwrap();
 
     let mut config = Config::default();

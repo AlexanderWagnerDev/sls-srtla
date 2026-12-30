@@ -868,7 +868,7 @@ mod tests {
         // A second connection on the same file, like a panel.
         let (panel, _) = Store::open(&path, false, false, false, None).unwrap();
         panel
-            .create_stream("live_panel", None, None, None, None, 1, None, None)
+            .create_stream("live_panel", None, None, None, 1, None, None)
             .unwrap();
         assert!(
             auth.snapshot().stream_by_publisher("live_panel").is_none(),

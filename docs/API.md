@@ -86,7 +86,7 @@ SRTLA group counts.
 ```json
 {"version":"0.1.6","libsrt":"1.5.7","schema":"stats.v1","uptime_s":68,
  "draining":false,
- "limits":{"max_streams":256,"max_players_per_stream":16,
+ "limits":{"max_streams":256,"max_players_per_stream":0,
            "max_players_total":1024,"max_sessions_per_player_key":5,
            "max_bitrate_kbps":0},
  "srt":{"ingest":"0.0.0.0:4001","egress":"0.0.0.0:4000","latency_ms":120},
@@ -117,7 +117,7 @@ Requires `read`. Returns every active definition with its runtime state.
 
 ```json
 [{"id":1,"publisher_key":"live_hsgif789","name":"Feed 1","description":null,
-  "stats_key_hint":"7f3a","max_bitrate_kbps":null,"max_players":null,
+  "stats_key_hint":"7f3a","max_bitrate_kbps":null,
   "takeover":1,"active":true,"player_keys":["play_feed1"],
   "player_stats_key_hints":[{"player_key":"play_feed1","stats_key_hint":"9c1d"}],
   "state":"live","players":1}]
@@ -135,7 +135,7 @@ Requires `write`. Answers 201. The `stats_key` is returned exactly once.
 
 ```json
 {"name":"Feed 1","player_keys":["play_feed1"],
- "max_bitrate_kbps":8000,"max_players":4,"takeover":1,
+ "max_bitrate_kbps":8000,"takeover":1,
  "passphrase":"optional-srt-passphrase",
  "publisher_aliases":["srt-handy/live_123456"]}
 ```
@@ -192,7 +192,7 @@ Requires `read`. One stream in the same shape as the list.
 ### `PATCH /api/v1/streams/{id}`
 
 Requires `write`. Any subset of `name`, `description`, `max_bitrate_kbps`,
-`max_players`, `takeover`, `passphrase`. Send `null` to clear a value. Changing
+`takeover`, `passphrase`. Send `null` to clear a value. Changing
 or clearing `passphrase` disconnects the running publisher; players stay
 connected. Answers with the updated stream.
 

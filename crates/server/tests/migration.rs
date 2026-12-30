@@ -500,7 +500,7 @@ fn a_database_without_player_stats_columns_is_upgraded_in_place() {
     let (id, stream_stats) = {
         let (store, _) = Store::open(&path, true, false, false, None).unwrap();
         let (id, stats) = store
-            .create_stream("live_v1", None, None, None, None, 1, None, None)
+            .create_stream("live_v1", None, None, None, 1, None, None)
             .unwrap();
         store.set_player_keys_generated(id, &["play_v1"]).unwrap();
         (id, stats)
@@ -660,7 +660,6 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
             Some("Feed A"),
             Some("description"),
             Some(8000),
-            Some(4),
             2,
             None,
             None,
@@ -674,7 +673,6 @@ fn streams_players_and_keys_roundtrip_through_the_store() {
     let stream = snapshot.stream_by_publisher("live_roundtrip").unwrap();
     assert_eq!(stream.player_keys.len(), 2);
     assert_eq!(stream.max_bitrate_kbps, Some(8000));
-    assert_eq!(stream.max_players, Some(4));
     assert_eq!(stream.takeover, 2);
 
     // The stats key hash resolves to the stream.
@@ -704,11 +702,11 @@ fn a_duplicate_publisher_key_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("d.db"), true, false, false, None).unwrap();
     store
-        .create_stream("dup", None, None, None, None, 1, None, None)
+        .create_stream("dup", None, None, None, 1, None, None)
         .unwrap();
     assert!(
         store
-            .create_stream("dup", None, None, None, None, 1, None, None)
+            .create_stream("dup", None, None, None, 1, None, None)
             .is_err()
     );
 }
@@ -721,7 +719,6 @@ fn a_passphrase_is_required_to_be_encrypted_not_plaintext() {
     // A passphrase without a SecretBox must fail rather than store it in clear.
     let result = store.create_stream(
         "live_passphrase",
-        None,
         None,
         None,
         None,
@@ -753,7 +750,7 @@ fn a_stream_passphrase_outside_libsrts_length_is_refused() {
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let secrets = server::secret::SecretBox::from_bytes(&[3u8; 32]);
     let create = |key: &str, pass: &str| {
-        store.create_stream(key, None, None, None, None, 1, Some(pass), Some(&secrets))
+        store.create_stream(key, None, None, None, 1, Some(pass), Some(&secrets))
     };
     assert!(create("live_short", "too short").is_err(), "9 bytes");
     assert!(create("live_long", &"x".repeat(80)).is_err(), "80 bytes");
@@ -768,20 +765,10 @@ fn a_refused_passphrase_leaves_the_rest_of_the_update_unapplied() {
     let (store, _) = Store::open(&path, true, false, false, None).unwrap();
     let secrets = server::secret::SecretBox::from_bytes(&[3u8; 32]);
     let (id, _) = store
-        .create_stream(
-            "live_atomic",
-            None,
-            None,
-            None,
-            None,
-            1,
-            None,
-            Some(&secrets),
-        )
+        .create_stream("live_atomic", None, None, None, 1, None, Some(&secrets))
         .unwrap();
     let refused = store.update_stream(
         id,
-        None,
         None,
         None,
         None,
@@ -1077,7 +1064,6 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
             None,
             None,
             None,
-            None,
             1,
             None,
             None,
@@ -1089,7 +1075,6 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
     let err = store
         .create_stream_with_stats_key(
             "live_second",
-            None,
             None,
             None,
             None,
@@ -1112,7 +1097,6 @@ fn a_taken_player_key_rolls_back_the_whole_stream() {
     store
         .create_stream_with_stats_key(
             "live_second",
-            None,
             None,
             None,
             None,
@@ -1156,7 +1140,7 @@ fn a_stats_key_equal_to_a_player_key_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("c.db"), true, false, false, None).unwrap();
     let (id, stream_stats) = store
-        .create_stream("live_collision", None, None, None, None, 1, None, None)
+        .create_stream("live_collision", None, None, None, 1, None, None)
         .unwrap();
     store
         .set_player_keys_generated(id, &["play_collision"])

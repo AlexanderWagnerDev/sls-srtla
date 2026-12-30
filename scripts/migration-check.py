@@ -552,7 +552,7 @@ def upgrade_and_return(port, binary):
     streams = [
         {"name": "plain", "publisher_key": "live_native1", "player_keys": ["play_n1", "play_n2"],
          "stats_key": "sts_native_0123456789", "description": "\u00dcml\u00e4ut",
-         "max_players": 3, "max_bitrate_kbps": 9000, "takeover": 2},
+         "max_bitrate_kbps": 9000, "takeover": 2},
         {"name": "no players", "publisher_key": "live_native2", "player_keys": []},
         {"name": "protected", "publisher_key": "live_native3", "player_keys": ["play_n3"],
          "passphrase": PASSPHRASE},

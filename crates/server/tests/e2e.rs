@@ -68,7 +68,7 @@ fn harness_with(adjust: impl FnOnce(&mut Config)) -> Harness {
     let path = dir.path().join("e2e.db");
     let (store, _report) = Store::open(&path, true, false, false, None).unwrap();
     let (id, stats) = store
-        .create_stream("live_e2e", Some("e2e"), None, None, None, 1, None, None)
+        .create_stream("live_e2e", Some("e2e"), None, None, 1, None, None)
         .unwrap();
     let (player, player_stats) =
         server::db::PlayerKey::generated(store.hasher(), "play_e2e").unwrap();
@@ -317,6 +317,27 @@ fn players_that_left_free_their_slots_for_new_players() {
             "player {round} never left the registry"
         );
     }
+    h.server.shutdown();
+}
+
+#[test]
+fn a_stream_has_no_player_limit_of_its_own_by_default() {
+    // 18 players: more than the 16 per stream that used to be the default.
+    let h = harness_with(|c| c.egress.max_sessions_per_player_key = 18);
+    let (_publisher, err) = connect(h.ingest, &h.publisher_key);
+    assert_eq!(err, Ok(()), "publisher rejected: {err:?}");
+    let registry = std::sync::Arc::clone(&h.server.shared().registry);
+    assert!(wait_for(Duration::from_secs(5), || registry.live_count() == 1));
+    let mut players = Vec::new();
+    for n in 1..=18 {
+        let (player, err) = connect(h.egress, &h.player_key);
+        assert_eq!(err, Ok(()), "player {n} rejected: {err:?}");
+        players.push(player);
+    }
+    assert!(
+        wait_for(Duration::from_secs(5), || registry.player_total() == 18),
+        "all players must stay connected"
+    );
     h.server.shutdown();
 }
 

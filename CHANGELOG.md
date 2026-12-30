@@ -28,6 +28,10 @@ workflow publishes exactly that section as the release notes.
 - `player`: one player key admits at most five players at the same time; the next
   connection is refused and running players stay connected. Raise
   `egress.max_sessions_per_player_key` if more players share a key.
+- `egress`: a stream has no player limit of its own any more:
+  `egress.max_players_per_stream` defaults to 0 (no limit) instead of 16.
+  `egress.max_players_total` (1024) still limits all streams together. A value set
+  in the configuration file still applies.
 - `api`: revoking a credential now also ends the sessions that use it. Replacing
   a player key list and moving or deleting a player key disconnect the affected
   players; revoking a legacy publisher alias or changing or clearing a stream
@@ -35,6 +39,11 @@ workflow publishes exactly that section as the release notes.
 - `database`: an SLS import is refused when a publisher ID that is a valid stream
   key is also a player ID on another stream, even with all `compatibility` options
   off. A path-form ID such as `publish/shared` is still refused only with one on.
+
+### Removed
+
+- `api`: the `max_players` field of a stream. It was stored but never enforced.
+  Requests that still send it are accepted and the field is ignored.
 
 ### Security
 

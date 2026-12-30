@@ -70,7 +70,12 @@ impl PlayerGate {
             default_latency_ms,
             min_latency_ms,
             max_latency_ms,
-            per_stream_limit,
+            // `egress.max_players_per_stream = 0`: only the total limit applies.
+            per_stream_limit: if per_stream_limit == 0 {
+                usize::MAX
+            } else {
+                per_stream_limit
+            },
         }
     }
 
@@ -359,7 +364,7 @@ mod tests {
             crate::db::Store::open(&dir.path().join("egress.db"), true, false, false, None)
                 .unwrap();
         let (id, _) = store
-            .create_stream("live_egress", None, None, None, None, 1, None, None)
+            .create_stream("live_egress", None, None, None, 1, None, None)
             .unwrap();
         let (player, _) = crate::db::PlayerKey::generated(store.hasher(), "play_egress").unwrap();
         store.set_player_keys(id, &[player]).unwrap();

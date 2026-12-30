@@ -215,7 +215,7 @@ pub struct EgressConfig {
     /// Player latency is clamped into this range.
     pub min_latency_ms: u32,
     pub max_latency_ms: u32,
-    /// Maximum players per stream.
+    /// Maximum players per stream; 0 means no limit of its own.
     pub max_players_per_stream: usize,
     /// Maximum players across all streams.
     pub max_players_total: usize,
@@ -236,7 +236,7 @@ impl Default for EgressConfig {
             latency_ms: 2000,
             min_latency_ms: 120,
             max_latency_ms: 8000,
-            max_players_per_stream: 16,
+            max_players_per_stream: 0,
             max_players_total: 1024,
             max_sessions_per_player_key: crate::registry::DEFAULT_SESSIONS_PER_PLAYER_KEY,
             slow_player_drop_ratio: 5.0,
@@ -574,11 +574,6 @@ impl Config {
         {
             return Err(ConfigError::Invalid(
                 "ingest.passphrase must be 10..79 bytes (libsrt's limit)".into(),
-            ));
-        }
-        if self.egress.max_players_per_stream == 0 {
-            return Err(ConfigError::Invalid(
-                "egress.max_players_per_stream must be > 0".into(),
             ));
         }
         if self.egress.max_sessions_per_player_key == 0 {
