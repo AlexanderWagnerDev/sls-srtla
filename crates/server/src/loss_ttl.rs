@@ -19,7 +19,7 @@
 //! The budget is a target, not a deadline: the rate is sampled once per
 //! second, the count is rounded up and is at least one packet, so at a very
 //! low rate one packet's spacing can exceed it. libsrt's separate periodic NAK
-//! timer is not affected.
+//! timer is not affected; over SRTLA, the receiver filters its reports.
 
 use std::time::{Duration, Instant};
 

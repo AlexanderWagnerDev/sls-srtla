@@ -65,6 +65,9 @@ max_rate_sources = 8192
 # Throttle SRTLA ACKs on links that reorder or duplicate more than their
 # peers, from local measurements only. false disables it.
 ack_throttle = true
+# Hold back loss reports for packets that are only late, because one link is
+# slower than another. false disables it.
+nak_hold = true
 
 [api]
 # Every interface, like an SLS deployment: firewall it or put a reverse proxy

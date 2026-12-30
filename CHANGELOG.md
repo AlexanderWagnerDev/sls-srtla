@@ -11,8 +11,18 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- `webhooks`: `srtla.link.up` and `srtla.link.down` are sent when an SRTLA link of
+  a stream starts or stops delivering, with the `link_id` in `detail`. A `*`
+  subscription receives them too.
+
 ### Fixed
 
+- `srtla`: a slower link no longer makes the sender repeat packets that are only
+  late. libsrt's periodic loss report lists them as missing; the receiver now holds
+  such reports back for the delay it measures between the links
+  (`srtla.receiver.nak_hold`, default on; metric `srtla_naks_held_total`).
 - Shutdown keeps `/healthz` and `/readyz` reporting `draining` during the grace
   period; refused SLS imports and cross-role SLS credentials leave the database
   clean; new databases and pre-import backups are owner-only on Unix; player

@@ -166,7 +166,7 @@ pub fn render(shared: &Shared) -> String {
                 let _ = writeln!(w, "srtla_links_throttled {}", status.throttled_links());
             },
         );
-        let pairs: [(&str, &str, u64); 12] = [
+        let pairs: [(&str, &str, u64); 13] = [
             ("srtla_datagrams_total", "Datagrams received", c.datagrams),
             (
                 "srtla_bad_length_total",
@@ -209,6 +209,11 @@ pub fn render(shared: &Shared) -> String {
                 "srtla_acks_throttled_total",
                 "SRTLA ACK batches held back by the link throttle",
                 c.acks_throttled,
+            ),
+            (
+                "srtla_naks_held_total",
+                "SRT loss reports dropped or shortened because the packets were only late",
+                c.naks_held,
             ),
             (
                 "srtla_keepalives_total",

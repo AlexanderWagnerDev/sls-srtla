@@ -15,6 +15,7 @@ use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use crate::nak::{NakHold, Verdict};
 use crate::packet::{self, Datagram, ID_LEN, Keepalive, SrtlaPacket};
 
 /// Default lifetime of a pending group: within the 4 to 10 second range the
@@ -75,6 +76,9 @@ pub struct Config {
     /// Throttle SRTLA ACKs on links that reorder or duplicate more than their
     /// peers. Local measurements only; sender-reported values never steer it.
     pub ack_throttle: bool,
+    /// Hold back SRT loss reports for packets that are only late because the
+    /// links of a group differ in delay. Uses local arrival times only.
+    pub nak_hold: bool,
 }
 
 impl Default for Config {
@@ -89,6 +93,7 @@ impl Default for Config {
             registration_per_second: DEFAULT_REGISTRATION_PER_SECOND,
             rate_limit_slots: DEFAULT_RATE_LIMIT_SLOTS,
             ack_throttle: true,
+            nak_hold: true,
         }
     }
 }
@@ -166,7 +171,7 @@ const UNIQUE_REANCHOR: i64 = DUPLICATE_WINDOW_BITS as i64;
 const REANCHOR_ARMED: u16 = 1024;
 
 /// The SRT sequence space is 31 bits wide.
-const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
+pub(crate) const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
 
 /// Minimum elapsed time before the throughput window is closed and the
 /// estimate updated.
@@ -380,7 +385,7 @@ impl SequenceWindow {
 }
 
 /// Signed distance from `base` to `sequence` in the 31-bit sequence space.
-fn sequence_distance(sequence: u32, base: u32) -> i64 {
+pub(crate) fn sequence_distance(sequence: u32, base: u32) -> i64 {
     let forward = sequence.wrapping_sub(base) & SRT_SEQUENCE_MASK;
     if forward > SRT_SEQUENCE_MASK / 2 {
         i64::from(forward) - i64::from(SRT_SEQUENCE_MASK) - 1
@@ -612,6 +617,8 @@ struct Group {
     /// SRT sequence numbers any link of this group already delivered, for
     /// unique bitrate attribution.
     unique_window: SequenceWindow,
+    /// Keeps loss reports for late packets away from the sender.
+    nak_hold: NakHold,
     /// Start of the share window, common to every link of the group.
     share_start: Instant,
 }
@@ -849,6 +856,8 @@ pub struct Counters {
     pub acks_sent: u64,
     /// ACK batches the throttle held back.
     pub acks_throttled: u64,
+    /// SRT NAKs dropped or shortened because their gaps were too young.
+    pub naks_held: u64,
     pub keepalives_sent: u64,
 }
 
@@ -1089,17 +1098,40 @@ impl Receiver {
     /// Consume one datagram that arrived from the SRT endpoint of a group.
     ///
     /// Only SRT control packets are meaningful in this direction; they are
-    /// passed to every link of the group unchanged.
-    pub fn handle_upstream(&self, group: GroupKey, datagram: &[u8], actions: &mut Actions) {
-        if !self.groups.contains_key(&group) {
+    /// passed to every link of the group unchanged. The exception is a NAK that
+    /// reports packets which are only late, see [`Config::nak_hold`].
+    pub fn handle_upstream(
+        &mut self,
+        group: GroupKey,
+        datagram: &[u8],
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        let Some(state) = self.groups.get_mut(&group) else {
+            return;
+        };
+        if !matches!(packet::classify(datagram), Datagram::SrtControl(_)) {
             return;
         }
-        if matches!(packet::classify(datagram), Datagram::SrtControl(_)) {
-            actions.push(Action::Fanout {
-                group,
-                datagram: datagram.to_vec(),
-            });
+        let mut datagram = datagram.to_vec();
+        if self.config.nak_hold {
+            if packet::is_srt_nak(&datagram) {
+                match state.nak_hold.filter(&datagram, now) {
+                    Verdict::Forward => {}
+                    Verdict::Shortened(shorter) => {
+                        self.counters.naks_held += 1;
+                        datagram = shorter;
+                    }
+                    Verdict::Hold => {
+                        self.counters.naks_held += 1;
+                        return;
+                    }
+                }
+            } else if let Some(session) = packet::srt_accepted_session(&datagram) {
+                state.nak_hold.start_session(session);
+            }
         }
+        actions.push(Action::Fanout { group, datagram });
     }
 
     /// Expire links and pending groups.
@@ -1332,6 +1364,7 @@ impl Receiver {
                 link.retrans += 1;
             }
             let sequence = srt_sequence(bytes);
+            group.nak_hold.observe_data(sequence, retransmission, now);
             link.observe_data(bytes.len(), sequence, now, retransmission, unique);
             if unique {
                 link.share_bytes = link.share_bytes.saturating_add(bytes.len() as u64);
@@ -1534,6 +1567,7 @@ impl Receiver {
                 links: HashMap::new(),
                 link_order: Vec::new(),
                 unique_window: SequenceWindow::new(),
+                nak_hold: NakHold::new(),
                 share_start: now,
             },
         );
@@ -2907,7 +2941,7 @@ mod tests {
         let group = only_group(&receiver);
         let datagram = control_packet();
         let mut actions = Actions::new();
-        receiver.handle_upstream(group, &datagram, &mut actions);
+        receiver.handle_upstream(group, &datagram, now, &mut actions);
         assert_eq!(
             actions.as_slice(),
             &[Action::Fanout {
@@ -2927,10 +2961,60 @@ mod tests {
         let mut datagram = control_packet();
         datagram.extend_from_slice(&[0xAA; 32]);
         let mut actions = Actions::new();
-        receiver.handle_upstream(group, &datagram, &mut actions);
+        receiver.handle_upstream(group, &datagram, now, &mut actions);
         match &actions.as_slice()[0] {
             Action::Fanout { datagram: sent, .. } => assert_eq!(sent, &datagram),
             other => panic!("expected fanout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_nak_for_a_late_packet_is_held_unless_the_hold_is_off() {
+        for nak_hold in [true, false] {
+            let (_, now) = harness();
+            let mut receiver = Receiver::new(Config {
+                nak_hold,
+                ..Config::default()
+            });
+            let id = register_link(&mut receiver, addr(1), now);
+            let _ = join_link(&mut receiver, addr(1), &id, now);
+            let _ = join_link(&mut receiver, addr(2), &id, now);
+            let group = only_group(&receiver);
+
+            // The SRT endpoint accepts: latency 2000 ms, periodic NAK.
+            let mut accepted = vec![0u8; 64];
+            accepted[0] = 0x80;
+            accepted[36..40].fill(0xFF);
+            for word in [0x0002_0003u32, 0x0001_0507, 0xBF, 2000 << 16] {
+                accepted.extend_from_slice(&word.to_be_bytes());
+            }
+            receiver.handle_upstream(group, &accepted, now, &mut Actions::new());
+
+            // The second link is 40 ms behind the first.
+            let at = |ms| now + Duration::from_millis(ms);
+            handle(&mut receiver, addr(1), &data_packet(10), at(0));
+            handle(&mut receiver, addr(1), &data_packet(12), at(10));
+            handle(&mut receiver, addr(2), &data_packet(11), at(50));
+            handle(&mut receiver, addr(1), &data_packet(14), at(60));
+
+            let mut nak = vec![0u8; packet::SRT_HEADER_LEN];
+            nak[..2].copy_from_slice(&[0x80, 0x03]);
+            nak.extend_from_slice(&13u32.to_be_bytes());
+            let mut actions = Actions::new();
+            receiver.handle_upstream(group, &nak, at(70), &mut actions);
+            assert_eq!(actions.is_empty(), nak_hold);
+            assert_eq!(receiver.counters().naks_held, u64::from(nak_hold));
+
+            // Still missing after the usual delay: now it is requested.
+            let mut actions = Actions::new();
+            receiver.handle_upstream(group, &nak, at(160), &mut actions);
+            assert_eq!(
+                actions.as_slice(),
+                &[Action::Fanout {
+                    group,
+                    datagram: nak
+                }]
+            );
         }
     }
 
@@ -2959,7 +3043,7 @@ mod tests {
         let from = addr(1);
         let group = one_link(&mut receiver, from, now);
         let mut actions = Actions::new();
-        receiver.handle_upstream(group, &data_packet(1), &mut actions);
+        receiver.handle_upstream(group, &data_packet(1), now, &mut actions);
         assert!(actions.is_empty(), "only control packets are fanned out");
     }
 

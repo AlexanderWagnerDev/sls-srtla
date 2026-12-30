@@ -100,6 +100,64 @@ pub struct SrtlaStatus {
     per_stream: arc_swap::ArcSwap<LinksByStream>,
     /// Local port of a group's upstream socket to the stream it carries.
     stream_of_port: arc_swap::ArcSwap<HashMap<u16, i64>>,
+    /// Told about links that come and go; set once webhooks run.
+    link_hook: LinkHook,
+}
+
+/// A link of a stream started or stopped delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkChange {
+    pub stream_id: i64,
+    /// Same value as [`srtla::receiver::LinkStats::link_id`].
+    pub link_id: u64,
+    pub up: bool,
+}
+
+#[derive(Default)]
+struct LinkHook(std::sync::OnceLock<Box<dyn Fn(LinkChange) + Send + Sync>>);
+
+impl std::fmt::Debug for LinkHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LinkHook(set: {})", self.0.get().is_some())
+    }
+}
+
+/// How often the links are compared with the last known ones. The receiver
+/// thread carries the media, so this does not run after every poll.
+const LINK_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Remembers which links delivered, to report only changes.
+#[derive(Debug, Default)]
+struct LinkWatch {
+    active: std::collections::BTreeSet<(i64, u64)>,
+}
+
+impl LinkWatch {
+    /// Compare with the current links. A stale link counts as down.
+    fn changes(&mut self, links: &LinksByStream) -> Vec<LinkChange> {
+        let active = links
+            .iter()
+            .flat_map(|(stream_id, links)| {
+                links
+                    .iter()
+                    .filter(|link| link.state == srtla::receiver::LinkState::Active)
+                    .map(|link| (*stream_id, link.link_id))
+            })
+            .collect();
+        let previous = std::mem::replace(&mut self.active, active);
+        let change = |up| {
+            move |&(stream_id, link_id): &(i64, u64)| LinkChange {
+                stream_id,
+                link_id,
+                up,
+            }
+        };
+        previous
+            .difference(&self.active)
+            .map(change(false))
+            .chain(self.active.difference(&previous).map(change(true)))
+            .collect()
+    }
 }
 
 /// The links of every bonded stream.
@@ -136,6 +194,12 @@ impl SrtlaStatus {
     #[must_use]
     pub fn links(&self) -> usize {
         self.links.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Install the callback for links that come and go. Only the first one
+    /// counts. It runs on the SRTLA thread and must not block.
+    pub fn set_link_hook(&self, hook: Box<dyn Fn(LinkChange) + Send + Sync>) {
+        let _ = self.link_hook.0.set(hook);
     }
 
     /// Remember that the group behind `local_port` carries `stream_id`.
@@ -244,6 +308,8 @@ pub fn spawn(
             let mut groups = Vec::new();
             let mut links = 0;
             let mut topology = None;
+            let mut link_watch = LinkWatch::default();
+            let mut links_checked: Option<std::time::Instant> = None;
             while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Err(e) = driver.poll_once(Some(Duration::from_millis(100))) {
                     tracing::error!(error = %e, "srtla poll failed");
@@ -277,6 +343,14 @@ pub fn spawn(
                         &groups,
                         &port_to_stream,
                     ));
+                }
+                if let Some(hook) = status_thread.link_hook.0.get()
+                    && links_checked.is_none_or(|at| at.elapsed() >= LINK_CHECK_EVERY)
+                {
+                    links_checked = Some(std::time::Instant::now());
+                    for change in link_watch.changes(&status_thread.per_stream.load()) {
+                        hook(change);
+                    }
                 }
             }
             // Drop every mapping before the driver closes its sockets.
@@ -371,6 +445,44 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn link_changes_are_reported_once_and_a_stale_link_is_down() {
+        use srtla::receiver::{LinkState, LinkStats};
+        let link = |link_id, state| LinkStats {
+            link_id,
+            state,
+            age_ms: 0,
+            uptime_ms: 0,
+            retrans_pkts: 0,
+            rtt_ms: None,
+            duplicate_pkts: 0,
+            throughput_kbit_s: None,
+            unique_kbit_s: None,
+            share_pct: None,
+            jitter_ms: None,
+            owd_rel_ms: None,
+            ack_stride: 10,
+        };
+        let change = |link_id, up| LinkChange {
+            stream_id: 1,
+            link_id,
+            up,
+        };
+        let links = |list: Vec<LinkStats>| LinksByStream::from([(1, Arc::new(list))]);
+        let mut watch = LinkWatch::default();
+        let both = links(vec![link(7, LinkState::Active), link(8, LinkState::Active)]);
+        assert_eq!(watch.changes(&both), [change(7, true), change(8, true)]);
+        assert!(watch.changes(&both).is_empty());
+        let one_stale = links(vec![link(7, LinkState::Active), link(8, LinkState::Stale)]);
+        assert_eq!(watch.changes(&one_stale), [change(8, false)]);
+        assert_eq!(watch.changes(&both), [change(8, true)]);
+        assert_eq!(
+            watch.changes(&LinksByStream::new()),
+            [change(7, false), change(8, false)],
+            "a closed group takes its links down"
+        );
     }
 
     #[test]

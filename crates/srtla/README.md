@@ -47,14 +47,15 @@ it.
 ```rust
 pub struct Config { pending_group_timeout, link_timeout, max_groups,
     max_groups_per_source, max_links_per_group, registration_burst,
-    registration_per_second, rate_limit_slots, ack_throttle }
+    registration_per_second, rate_limit_slots, ack_throttle,
+    nak_hold }
 // Default: 10 s, 10 s, 1024, 64, 32, burst 16, 8/s, 1024 slots, true
 
 pub struct Receiver;
 impl Receiver {
     pub fn new(config: Config) -> Receiver;
     pub fn handle(&mut self, from: SocketAddr, datagram: &[u8], now: Instant, actions: &mut Actions);
-    pub fn handle_upstream(&self, group: GroupKey, datagram: &[u8], actions: &mut Actions);
+    pub fn handle_upstream(&mut self, group: GroupKey, datagram: &[u8], now: Instant, actions: &mut Actions);
     pub fn tick(&mut self, now: Instant, actions: &mut Actions);   // timeouts
     pub fn next_deadline(&self) -> Option<Instant>;
     pub fn link_addresses(&self, group: GroupKey) -> impl Iterator<Item = SocketAddr> + '_;
@@ -220,6 +221,11 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
    `identical_naks_within_the_window_are_suppressed`,
    `an_interleaved_repeat_is_still_suppressed`, `every_live_nak_is_remembered`,
    `a_different_nak_or_other_control_is_never_suppressed`.
+7. **Late packets in a NAK.** Gaps younger than the delay measured between the
+   links are removed from an upstream NAK, or the NAK is dropped when nothing is
+   left. Only for sessions with periodic NAK and without a packet filter, at most
+   300 ms and a quarter of the latency. `Config::nak_hold` (default `true`).
+   Tests: `nak::tests`, `a_nak_for_a_late_packet_is_held_unless_the_hold_is_off`.
 
 ## Other decisions where the spec is silent or ambiguous
 

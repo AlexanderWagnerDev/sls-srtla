@@ -287,6 +287,9 @@ pub struct SrtlaReceiverConfig {
     /// Throttle SRTLA ACKs on links that reorder or duplicate more than their
     /// peers, from local measurements only.
     pub ack_throttle: bool,
+    /// Hold back loss reports for packets that are only late, because one link
+    /// of a group is slower than another.
+    pub nak_hold: bool,
 }
 
 impl SrtlaReceiverConfig {
@@ -303,6 +306,7 @@ impl SrtlaReceiverConfig {
             registration_per_second: self.reg_per_sec,
             rate_limit_slots: self.max_rate_sources,
             ack_throttle: self.ack_throttle,
+            nak_hold: self.nak_hold,
         }
     }
 }
@@ -320,6 +324,7 @@ impl Default for SrtlaReceiverConfig {
             reg_per_sec: base.registration_per_second,
             max_rate_sources: base.rate_limit_slots,
             ack_throttle: base.ack_throttle,
+            nak_hold: base.nak_hold,
         }
     }
 }

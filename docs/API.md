@@ -671,8 +671,12 @@ Events: `publisher.connected`, `publisher.disconnected`, `player.connected`,
 `player.disconnected`, `stream.live`, `stream.offline`, `srtla.link.up`,
 `srtla.link.down`, `server.shutdown`, or `*`. An unknown name answers 400.
 
-`srtla.link.up` and `srtla.link.down` are accepted but not emitted yet; a
-subscription to them receives nothing for now.
+`srtla.link.up` is sent for every SRTLA link of a stream once its publisher is
+accepted, and when a silent link delivers again. `srtla.link.down` is sent when
+nothing arrived on a link for half of `srtla.receiver.link_timeout` (5 s by
+default; the link is `stale` in `stats.v1`), or when it is removed with its
+group. When a publisher stops, its links go down too. A server shutdown sends no
+link events.
 
 Each delivery is a `POST` with a JSON body:
 
@@ -687,7 +691,8 @@ Each delivery is a `POST` with a JSON body:
 | `timestamp` | Unix seconds when the event happened. |
 | `stream` | The publisher key; `null` for `server.shutdown`. |
 | `stream_id` | The stream id; `null` for `server.shutdown`. |
-| `peer`, `detail` | Reserved, currently always `null`. |
+| `peer` | Reserved, currently always `null`. |
+| `detail` | The `link_id` from `stats.v1` for `srtla.link.up` and `srtla.link.down`, otherwise `null`. |
 
 **The URL must be `http://`.** The build has no TLS client, so accepting an `https`
 URL would mean accepting a subscription that never delivers anything. Point the

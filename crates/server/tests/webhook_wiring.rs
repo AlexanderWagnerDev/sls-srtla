@@ -4,6 +4,9 @@
 //! registry transition installed by the server must reach a real HTTP endpoint. A
 //! missing hook would leave every webhook silently dead, which no unit test catches.
 
+#[allow(dead_code)] // Shared helper: this test uses only part of it.
+mod relay;
+
 use server::auth::{Auth, BruteForce};
 use server::config::Config;
 use server::db::Store;
@@ -59,8 +62,11 @@ fn start_server(store: &Arc<Store>) -> server::runtime::Server {
     config.srtla.enabled = false;
     config.server.worker_threads = 1;
     config.server.shutdown_grace = Duration::from_millis(50);
-    config.validate().unwrap();
+    start_with(config, store)
+}
 
+fn start_with(config: Config, store: &Arc<Store>) -> server::runtime::Server {
+    config.validate().unwrap();
     let auth = Arc::new(Auth::new(
         store.snapshot(),
         None,
@@ -240,4 +246,123 @@ fn the_server_shutdown_event_is_delivered_on_shutdown() {
     let request = received.join().unwrap().request;
     assert!(request.contains("server.shutdown"), "{request}");
     drop(shared);
+}
+
+/// Accept requests until `count` arrived and return their JSON bodies.
+fn collect_events(
+    listener: TcpListener,
+    count: usize,
+) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+    std::thread::spawn(move || {
+        (0..count)
+            .map(|_| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(body) = text.split_once("\r\n\r\n").map(|(_, body)| body)
+                        && let Ok(event) = serde_json::from_str(body)
+                    {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .unwrap();
+                        break event;
+                    }
+                    assert!(n > 0, "the request ended early: {text}");
+                }
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn srtla_links_of_a_real_publisher_are_reported_up_and_down() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let events = collect_events(listener, 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(&dir.path().join("l.db"), true, false, false, None).unwrap();
+    let (stream_id, _) = store
+        .create_stream("live_links", None, None, None, None, 1, None, None)
+        .unwrap();
+    store
+        .create_webhook(
+            &hook_url,
+            &["srtla.link.up".to_string(), "srtla.link.down".to_string()],
+            None,
+        )
+        .unwrap();
+
+    let mut config = Config::default();
+    config.ingest.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.egress.listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    config.server.worker_threads = 1;
+    config.server.shutdown_grace = Duration::from_millis(50);
+    let mut server = start_with(config, &store);
+    let receiver = srtla::Config {
+        link_timeout: Duration::from_secs(4),
+        ..srtla::Config::default()
+    };
+    let handle = server::srtla_glue::spawn(
+        relay::loopback(),
+        server.internal_addr().unwrap(),
+        receiver,
+        server.srtla_status(),
+        Arc::clone(&server.shared().real_peer),
+    )
+    .unwrap();
+    let srtla_addr = handle.upstream_addr;
+    server.attach_srtla(handle);
+    let _shared = server.start_webhooks();
+
+    // A real SRT publisher over two bonded links.
+    let relay = relay::Relay::start(srtla_addr, true, relay::Impairment::None);
+    let caller = srt::Socket::new().unwrap();
+    caller
+        .set_int(srt::ffi::SRTO_TRANSTYPE, srt::ffi::SRTT_LIVE)
+        .unwrap();
+    caller
+        .set_string(srt::ffi::SRTO_STREAMID, "live_links")
+        .unwrap();
+    caller.connect(&relay.addr).unwrap();
+    // Long enough for the link check, then both links fall silent.
+    std::thread::sleep(Duration::from_secs(1));
+    relay.finish();
+
+    let events = events.join().unwrap();
+    let field =
+        |name: &str| -> Vec<&serde_json::Value> { events.iter().map(|e| &e[name]).collect() };
+    assert_eq!(
+        field("event"),
+        [
+            "srtla.link.up",
+            "srtla.link.up",
+            "srtla.link.down",
+            "srtla.link.down"
+        ]
+    );
+    assert!(
+        field("stream").iter().all(|v| **v == "live_links"),
+        "{events:?}"
+    );
+    assert!(
+        field("stream_id").iter().all(|v| **v == stream_id),
+        "{events:?}"
+    );
+    let ids = field("detail");
+    assert!(
+        ids.iter()
+            .all(|v| v.as_str().is_some_and(|id| id.len() == 8))
+    );
+    assert_ne!(ids[0], ids[1], "two links, two ids");
+    assert_eq!(ids[..2], ids[2..], "the same links go down");
+    server.shutdown();
 }

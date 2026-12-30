@@ -18,7 +18,12 @@ pub enum Impairment {
     None,
     Reorder,
     PermanentLoss,
+    #[allow(dead_code)] // Not every test binary that shares this file uses it.
+    /// The second link delivers [`SKEW`] later than the first.
+    Skew,
 }
+
+pub const SKEW: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]
 pub struct Injected {
@@ -140,6 +145,7 @@ fn forward(
     let mut held: Option<(usize, Vec<u8>, Instant)> = None;
     let mut reordered = HashSet::new();
     let mut keepalive = Instant::now();
+    let mut delayed: std::collections::VecDeque<(Instant, Vec<u8>)> = Default::default();
 
     while !stop.load(Ordering::Relaxed) {
         // Bound each drain so that return-path ACKs can't be starved.
@@ -173,13 +179,24 @@ fn forward(
                 held = Some((link, data.to_vec(), Instant::now()));
                 continue;
             }
-            links[link].send(data).unwrap();
             injected.forwarded[link] += 1;
+            if matches!(impairment, Impairment::Skew) && link == 1 {
+                delayed.push_back((Instant::now() + SKEW, data.to_vec()));
+                continue;
+            }
+            links[link].send(data).unwrap();
             if let Some((link, held, _)) = held.take() {
                 links[link].send(&held).unwrap();
                 injected.forwarded[link] += 1;
                 injected.swaps += 1;
             }
+        }
+        while delayed
+            .front()
+            .is_some_and(|(due, _)| *due <= Instant::now())
+        {
+            let (_, data) = delayed.pop_front().unwrap();
+            links[1].send(&data).unwrap();
         }
         // Never strand a selected packet if the sender stops or stalls.
         if held

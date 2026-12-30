@@ -416,6 +416,7 @@ impl Server {
             || next.srtla.receiver.reg_per_sec != before.srtla.receiver.reg_per_sec
             || next.srtla.receiver.max_rate_sources != before.srtla.receiver.max_rate_sources
             || next.srtla.receiver.ack_throttle != before.srtla.receiver.ack_throttle
+            || next.srtla.receiver.nak_hold != before.srtla.receiver.nak_hold
             || next.srtla.log_links != before.srtla.log_links;
         if receiver_changed {
             needs_restart.push("srtla.receiver");
@@ -518,6 +519,24 @@ impl Server {
                         );
                     },
                 ));
+
+                let store = Arc::clone(&self.shared.store);
+                let publisher = Arc::clone(&handle);
+                let registry = Arc::clone(&self.shared.registry);
+                self.srtla_status.set_link_hook(Box::new(move |change| {
+                    let kind = if change.up {
+                        crate::webhooks::EventKind::SrtlaLinkUp
+                    } else {
+                        crate::webhooks::EventKind::SrtlaLinkDown
+                    };
+                    let stream = registry
+                        .get(change.stream_id)
+                        .map(|entry| entry.publisher_key.clone());
+                    let mut event =
+                        crate::webhooks::Event::new(kind, stream, Some(change.stream_id));
+                    event.detail = Some(crate::stats::link_id(change.link_id));
+                    publisher.publish(&store, event);
+                }));
 
                 let old = &self.shared;
                 Arc::new(Shared {
