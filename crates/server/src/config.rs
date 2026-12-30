@@ -215,9 +215,9 @@ pub struct EgressConfig {
     /// Player latency is clamped into this range.
     pub min_latency_ms: u32,
     pub max_latency_ms: u32,
-    /// Maximum players per stream; 0 means no limit of its own.
+    /// Maximum players per stream; 0 means no limit.
     pub max_players_per_stream: usize,
-    /// Maximum players across all streams.
+    /// Maximum players across all streams; 0 means no limit.
     pub max_players_total: usize,
     /// Maximum simultaneous sessions of one player key.
     pub max_sessions_per_player_key: usize,
@@ -237,7 +237,7 @@ impl Default for EgressConfig {
             min_latency_ms: 120,
             max_latency_ms: 8000,
             max_players_per_stream: 0,
-            max_players_total: 1024,
+            max_players_total: 0,
             max_sessions_per_player_key: crate::registry::DEFAULT_SESSIONS_PER_PLAYER_KEY,
             slow_player_drop_ratio: 5.0,
             slow_player_window: Duration::from_secs(10),

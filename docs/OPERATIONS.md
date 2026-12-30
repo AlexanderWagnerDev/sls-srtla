@@ -108,9 +108,10 @@ and `net.core.wmem_max`. Raise both host limits as above. Verify with
 
 ### File descriptors
 
-Each publisher, each player and each SRTLA group uses descriptors. With the
-defaults (256 publishers, 1024 players, 1024 SRTLA groups) the theoretical maximum is
-about 2300 (one per publisher, player and group). Set the service limit to at least twice your expected load:
+Each publisher, each player and each SRTLA group uses descriptors, about one each.
+The defaults allow 256 publishers and 1024 SRTLA groups; players are not limited
+unless `egress.max_players_total` is set, so the service limit is what bounds
+them. Set it to at least twice your expected load:
 
 ```ini
 [Service]

@@ -168,6 +168,11 @@ pub enum SlotClaim {
     Full,
 }
 
+/// Read a player limit from the configuration, where 0 means no limit.
+pub(crate) fn limit_or_unlimited(limit: usize) -> usize {
+    if limit == 0 { usize::MAX } else { limit }
+}
+
 /// Default of `egress.max_sessions_per_player_key`.
 pub const DEFAULT_SESSIONS_PER_PLAYER_KEY: usize = 5;
 
@@ -223,7 +228,7 @@ impl Registry {
         Self {
             streams: RwLock::new(HashMap::new()),
             by_publisher_key: RwLock::new(HashMap::new()),
-            max_players_total,
+            max_players_total: limit_or_unlimited(max_players_total),
             max_sessions_per_player_key: DEFAULT_SESSIONS_PER_PLAYER_KEY,
             timers: RwLock::new((publisher_exit_delay, idle_timeout)),
             on_transition: parking_lot::Mutex::new(None),
@@ -1106,6 +1111,22 @@ mod tests {
                 .is_none(),
             "the global limit of 2 must apply"
         );
+    }
+
+    #[test]
+    fn a_total_player_limit_of_zero_means_unlimited() {
+        let r = Registry::new(0, Duration::from_secs(5), Duration::from_secs(30));
+        let e = r.entry(1, "a");
+        *e.state.write() = StreamState::Live;
+        for n in 0..1100 {
+            let key = format!("p{n}");
+            assert!(
+                r.add_player(&e, &key, "10.0.0.1".parse().unwrap(), 1000, 0, usize::MAX)
+                    .is_some(),
+                "player {n} was refused"
+            );
+        }
+        assert_eq!(r.player_total(), 1100);
     }
 
     #[test]

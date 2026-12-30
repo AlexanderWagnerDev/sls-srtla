@@ -13,7 +13,7 @@
 use crate::auth::{Auth, PlayerAuth};
 use crate::db::StreamDef;
 use crate::handshake::Pending;
-use crate::registry::{PlayerSession, Registry, StreamState};
+use crate::registry::{PlayerSession, Registry, StreamState, limit_or_unlimited};
 use crate::worker::WorkerHandle;
 use srt::listener::{HandshakeInfo, Listener};
 use srt::{RejectReason, Socket};
@@ -66,16 +66,11 @@ impl PlayerGate {
         Self {
             auth,
             registry,
-            max_total,
+            max_total: limit_or_unlimited(max_total),
             default_latency_ms,
             min_latency_ms,
             max_latency_ms,
-            // `egress.max_players_per_stream = 0`: only the total limit applies.
-            per_stream_limit: if per_stream_limit == 0 {
-                usize::MAX
-            } else {
-                per_stream_limit
-            },
+            per_stream_limit: limit_or_unlimited(per_stream_limit),
         }
     }
 

@@ -164,8 +164,8 @@ matching caller and rejects a wrong one and an unencrypted one.
 | `latency_ms` | `2000` | Default player latency. |
 | `min_latency_ms` | `120` | Lower clamp for a player-requested latency. |
 | `max_latency_ms` | `8000` | Upper clamp. A hostile peer cannot ask for a longer buffer. The player send buffers are sized for it. |
-| `max_players_per_stream` | `0` | Per-stream player limit. `0` means no limit of its own; `max_players_total` still applies. |
-| `max_players_total` | `1024` | Player limit across all streams. |
+| `max_players_per_stream` | `0` | Per-stream player limit. `0` means no limit. |
+| `max_players_total` | `0` | Player limit across all streams. `0` means no limit. |
 | `max_sessions_per_player_key` | `5` | Players that may use one player key at the same time. The next one is refused; running players stay connected. The number of player keys per stream is not limited. |
 | `slow_player_drop_ratio` | `5.0` | Percent of dropped sends above which a player is disconnected. |
 | `slow_player_window` | `"10s"` | Window for that ratio. |

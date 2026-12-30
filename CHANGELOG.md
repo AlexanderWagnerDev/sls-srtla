@@ -28,10 +28,10 @@ workflow publishes exactly that section as the release notes.
 - `player`: one player key admits at most five players at the same time; the next
   connection is refused and running players stay connected. Raise
   `egress.max_sessions_per_player_key` if more players share a key.
-- `egress`: a stream has no player limit of its own any more:
-  `egress.max_players_per_stream` defaults to 0 (no limit) instead of 16.
-  `egress.max_players_total` (1024) still limits all streams together. A value set
-  in the configuration file still applies.
+- `egress`: the number of players is no longer limited by default.
+  `egress.max_players_per_stream` (was 16) and `egress.max_players_total` (was
+  1024) now default to 0, which means no limit. A value set in the configuration
+  file still applies; set one if the uplink cannot carry every player.
 - `api`: revoking a credential now also ends the sessions that use it. Replacing
   a player key list and moving or deleting a player key disconnect the affected
   players; revoking a legacy publisher alias or changing or clearing a stream
