@@ -111,7 +111,7 @@ come in over SRTLA; a plain SRT publisher talks to libsrt directly.
 - An SRT ACK (`0x8002`) from the upstream goes to **every** link, so the
   retransmission request takes whichever path is fastest.
 - Every other upstream control packet is fanned out to every link as well.
-- A NAK is shortened or dropped when it reports packets that are only late, see
+- A NAK is shortened or dropped when it reports packets that may only be late, see
   below.
 - An exact NAK repeat within 10 ms is forwarded once per group, up to 64
   distinct NAKs of at most 512 bytes. SRT's deliberate retries are spaced
@@ -131,8 +131,10 @@ and removes gaps from a NAK that are younger than that:
   most 300 ms and at most a quarter of the negotiated latency. Without reordering
   it is zero and every NAK passes at once.
 - A delay beyond that maximum is not waited for.
-- Nothing is lost: libsrt repeats the periodic NAK until the gap is closed. The
-  filter is off for a session without periodic NAK or with an SRT packet filter
+- A packet that is really missing is requested later, not never: libsrt repeats the
+  periodic NAK while the gap is open. The later request leaves less of the latency
+  for the retransmission, which is why the wait is capped.
+- The filter is off for a session without periodic NAK or with an SRT packet filter
   (FEC), where a report may come only once. Both are read from the handshake.
 
 `srtla_naks_held_total` counts the affected NAKs. Disable it with

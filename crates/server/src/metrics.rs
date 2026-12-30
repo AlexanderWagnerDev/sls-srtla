@@ -212,7 +212,7 @@ pub fn render(shared: &Shared) -> String {
             ),
             (
                 "srtla_naks_held_total",
-                "SRT loss reports dropped or shortened because the packets were only late",
+                "SRT loss reports dropped or shortened because their gaps were younger than the measured delay between the links",
                 c.naks_held,
             ),
             (

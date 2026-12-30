@@ -49,7 +49,7 @@ pub struct Config { pending_group_timeout, link_timeout, max_groups,
     max_groups_per_source, max_links_per_group, registration_burst,
     registration_per_second, rate_limit_slots, ack_throttle,
     nak_hold }
-// Default: 10 s, 10 s, 1024, 64, 32, burst 16, 8/s, 1024 slots, true
+// Default: 10 s, 10 s, 1024, 64, 32, burst 16, 8/s, 1024 slots, true, true
 
 pub struct Receiver;
 impl Receiver {

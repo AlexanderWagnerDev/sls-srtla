@@ -12,7 +12,7 @@ use server::config::Config;
 use server::db::Store;
 use server::registry::{Registry, TransitionKind};
 use server::webhooks::EventKind;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -248,36 +248,55 @@ fn the_server_shutdown_event_is_delivered_on_shutdown() {
     drop(shared);
 }
 
-/// Accept requests until `count` arrived and return their JSON bodies.
+/// Accept requests until `count` arrived and return their JSON bodies. Fails
+/// with the ones that did arrive when the rest is not there after 30 s.
 fn collect_events(
     listener: TcpListener,
     count: usize,
 ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        (0..count)
-            .map(|_| {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0u8; 8192];
-                loop {
-                    let n = stream.read(&mut buf).unwrap();
-                    request.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&request);
-                    if let Some(body) = text.split_once("\r\n\r\n").map(|(_, body)| body)
-                        && let Ok(event) = serde_json::from_str(body)
-                    {
-                        stream
-                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                            .unwrap();
-                        break event;
-                    }
-                    assert!(n > 0, "the request ended early: {text}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut events = Vec::new();
+        while events.len() < count {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "only {} of {count} events arrived: {events:?}",
+                        events.len()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-            })
-            .collect()
+                Err(e) => panic!("accept: {e}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 8192];
+            let event = loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(body) = text.split_once("\r\n\r\n").map(|(_, body)| body)
+                    && let Ok(event) = serde_json::from_str(body)
+                {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    break event;
+                }
+                assert!(n > 0, "the request ended early: {text}");
+            };
+            events.push(event);
+        }
+        events
     })
 }
 

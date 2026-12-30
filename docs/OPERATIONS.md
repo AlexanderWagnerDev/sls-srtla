@@ -172,7 +172,7 @@ stream id, never a key. Per-stream values for one stream as JSON are in
 | `srtla_data_forwarded_total` | counter | Data packets forwarded to the SRT listener. |
 | `srtla_acks_sent_total` | counter | SRTLA ACKs sent. |
 | `srtla_acks_throttled_total` | counter | ACK batches held back by the link throttle. |
-| `srtla_naks_held_total` | counter | SRT loss reports dropped or shortened because the packets were only late. |
+| `srtla_naks_held_total` | counter | SRT loss reports dropped or shortened because their gaps were younger than the measured delay between the links. |
 | `srtla_keepalives_total` | counter | Keepalives echoed. |
 
 The `srt_webhook_*` lines appear only when webhook delivery started, the
