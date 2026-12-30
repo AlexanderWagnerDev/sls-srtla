@@ -46,9 +46,9 @@ it.
 
 ```rust
 pub struct Config { pending_group_timeout, link_timeout, max_groups,
-    max_links_per_group, registration_burst, registration_per_second,
-    rate_limit_slots, ack_throttle }
-// Default: 10 s, 10 s, 1024, 32, burst 16, 8/s, 1024 slots, true
+    max_groups_per_source, max_links_per_group, registration_burst,
+    registration_per_second, rate_limit_slots, ack_throttle }
+// Default: 10 s, 10 s, 1024, 64, 32, burst 16, 8/s, 1024 slots, true
 
 pub struct Receiver;
 impl Receiver {
@@ -229,7 +229,9 @@ Every `LinkStats` field documents what it actually measures. The honest limits:
   same REG2 again and the group a new deadline, so a late first REG2 stays
   valid. With another sender ID it gets a second group; the first one stays
   until its deadline (TMO-04). Both are bounded by the REG1 rate and
-  `max_groups`.
+  `max_groups`. Each source IP may own at most `max_groups_per_source` groups;
+  when that quota is lower than `max_groups`, one source cannot fill the table
+  and deny other senders.
 - **Pending group completed by SRT data.** The [INF] rule "pending until an SRT
   data packet or a REG2 arrives" is implemented as: SRT data from the REG1
   source registers that address and establishes the group

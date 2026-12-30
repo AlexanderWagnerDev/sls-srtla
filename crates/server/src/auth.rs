@@ -28,6 +28,9 @@ pub enum PublisherAuth {
         takeover: i32,
         /// Passphrase to set on the accepted socket, if the stream requires one.
         passphrase: Option<String>,
+        /// The stream definition from the snapshot this handshake authenticated
+        /// against, including the passphrase revision it used.
+        stream: StreamDef,
     },
     /// Unknown key. Reject with 403; do not reveal whether the stream exists.
     UnknownKey,
@@ -132,6 +135,21 @@ impl BruteForce {
         map.get(&ip)
             .and_then(|entry| entry.banned_until)
             .is_some_and(|until| now < until)
+    }
+
+    /// Check the ban and clear the failure counter on a successful attempt.
+    #[must_use]
+    pub fn accept(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut map = self.failures.lock();
+        if map
+            .get(&ip)
+            .and_then(|entry| entry.banned_until)
+            .is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        map.remove(&ip);
+        true
     }
 
     /// Clear the counter after a success.
@@ -250,7 +268,7 @@ impl Auth {
         let snapshot = self.snapshot.load();
         // The canonical key always wins. Only a miss may consult the optional,
         // exact alias index; disabled snapshots return before hashing the alias.
-        let (stream, publisher_alias_id) = match snapshot.stream_by_publisher(key) {
+        let (stream, publisher_alias_id) = match snapshot.stream_by_publisher_indexed(key) {
             Some(stream) => (stream, None),
             None => match snapshot.stream_by_legacy_publisher_alias(key) {
                 Some((alias_id, stream)) => (stream, Some(alias_id)),
@@ -279,13 +297,16 @@ impl Auth {
                 }
             }
         };
-        self.srt.clear(ip);
+        if !self.srt.accept(ip, now) {
+            return PublisherAuth::Banned;
+        }
         PublisherAuth::Accepted {
             stream_id: stream.id,
             publisher_key: stream.publisher_key.clone(),
             publisher_alias_id,
             takeover: stream.takeover,
             passphrase,
+            stream: stream.clone(),
         }
     }
 
@@ -296,9 +317,11 @@ impl Auth {
             return PlayerAuth::Banned;
         }
         let snapshot = self.snapshot.load();
-        match snapshot.stream_by_player(key) {
+        match snapshot.stream_by_player_key_indexed(key) {
             Some(stream) => {
-                self.srt.clear(ip);
+                if !self.srt.accept(ip, now) {
+                    return PlayerAuth::Banned;
+                }
                 PlayerAuth::Accepted {
                     stream_id: stream.id,
                     publisher_key: stream.publisher_key.clone(),
@@ -320,7 +343,9 @@ impl Auth {
         let snapshot = self.snapshot.load();
         let hash = snapshot.hash_key(token);
         if let Some(key) = snapshot.api_key(&hash).filter(|k| k.active) {
-            self.api.clear(ip);
+            if !self.api.accept(ip, now) {
+                return ApiAuth::Banned;
+            }
             return ApiAuth::Accepted {
                 key_id: key.id,
                 permissions: key.permissions,
@@ -329,7 +354,9 @@ impl Auth {
         }
         match snapshot.legacy_api_key(token) {
             Some(key) if key.active => {
-                self.api.clear(ip);
+                if !self.api.accept(ip, now) {
+                    return ApiAuth::Banned;
+                }
                 ApiAuth::Accepted {
                     key_id: key.id,
                     permissions: key.permissions,
@@ -378,7 +405,11 @@ impl Auth {
         let snapshot = self.snapshot.load();
         let found = snapshot.stream_by_stats_key(key, player_key_as_stats_key);
         match found {
-            Some(_) => self.stats.clear(ip),
+            Some(_) => {
+                if !self.stats.accept(ip, now) {
+                    return None;
+                }
+            }
             None => {
                 self.stats.fail(ip, now);
             }
@@ -524,6 +555,7 @@ mod tests {
     #[test]
     fn a_stored_legacy_alias_does_not_authenticate_while_compatibility_is_disabled() {
         let a = auth_with_alias(false);
+        assert!(!a.snapshot().has_legacy_publisher_alias(1, 23));
         assert_eq!(
             a.publisher("live/stream1", ip(), Instant::now()),
             PublisherAuth::UnknownKey
@@ -540,6 +572,8 @@ mod tests {
     #[test]
     fn an_enabled_legacy_alias_resolves_to_the_canonical_stream_exactly() {
         let a = auth_with_alias(true);
+        assert!(a.snapshot().has_legacy_publisher_alias(1, 23));
+        assert!(!a.snapshot().has_legacy_publisher_alias(1, 24));
         match a.publisher("live/stream1", ip(), Instant::now()) {
             PublisherAuth::Accepted {
                 stream_id,
@@ -642,6 +676,24 @@ mod tests {
             a.publisher("live_test_a", ip(), now),
             PublisherAuth::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn accept_refuses_a_banned_address_and_keeps_the_ban() {
+        let a = auth();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = a.srt.fail(ip(), now);
+        }
+        assert!(
+            !a.srt.accept(ip(), now),
+            "a token validated after a concurrent ban must not log in"
+        );
+        assert!(a.srt.is_banned(ip(), now));
+        let fresh = auth();
+        let _ = fresh.srt.fail(ip(), now);
+        assert!(fresh.srt.accept(ip(), now));
+        assert!(!fresh.srt.is_banned(ip(), now));
     }
 
     #[test]

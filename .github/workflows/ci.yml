@@ -371,7 +371,7 @@ jobs:
       # DEPENDENCY-POLICY §4 requires an SBOM next to the licenses. Generating it
       # from the real lockfile is the only version that cannot drift.
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx --locked
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - name: Generate the SBOM
         run: cargo cyclonedx --format json --spec-version 1.5 --all
       - name: Assert it covers the workspace
@@ -407,7 +407,7 @@ jobs:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Run for 60 seconds with the seed corpus
         run: |
           cd crates/srtla/fuzz

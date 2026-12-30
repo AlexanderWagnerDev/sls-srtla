@@ -270,6 +270,8 @@ pub struct SrtlaReceiverConfig {
     pub max_links_per_group: usize,
     /// Hard bound on groups, pending and established together.
     pub max_groups: usize,
+    /// Hard bound on groups one source IP may own.
+    pub max_groups_per_source: usize,
     /// A link is dropped after this much silence.
     #[serde(with = "crate::duration")]
     pub link_timeout: Duration,
@@ -295,6 +297,7 @@ impl SrtlaReceiverConfig {
             pending_group_timeout: self.group_timeout,
             link_timeout: self.link_timeout,
             max_groups: self.max_groups,
+            max_groups_per_source: self.max_groups_per_source,
             max_links_per_group: self.max_links_per_group,
             registration_burst: self.reg_burst,
             registration_per_second: self.reg_per_sec,
@@ -310,6 +313,7 @@ impl Default for SrtlaReceiverConfig {
         Self {
             max_links_per_group: base.max_links_per_group,
             max_groups: base.max_groups,
+            max_groups_per_source: base.max_groups_per_source,
             link_timeout: base.link_timeout,
             group_timeout: base.pending_group_timeout,
             reg_burst: base.registration_burst,
@@ -518,9 +522,13 @@ impl Config {
                 "srtla.receiver.group_timeout must be at least 4s".into(),
             ));
         }
-        if receiver.max_links_per_group == 0 || receiver.max_groups == 0 {
+        if receiver.max_links_per_group == 0
+            || receiver.max_groups == 0
+            || receiver.max_groups_per_source == 0
+        {
             return Err(ConfigError::Invalid(
-                "srtla.receiver.max_links_per_group and max_groups must be > 0".into(),
+                "srtla.receiver.max_links_per_group, max_groups and max_groups_per_source must be > 0"
+                    .into(),
             ));
         }
         // A zero rate never refills its bucket, so every registration after the
@@ -807,6 +815,10 @@ mod tests {
         cfg.srtla.receiver.reg_per_sec = 0;
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("srtla.receiver"), "{err}");
+        let mut cfg = Config::default();
+        cfg.srtla.receiver.max_groups_per_source = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("max_groups_per_source"), "{err}");
     }
 
     #[test]

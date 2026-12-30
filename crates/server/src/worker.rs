@@ -396,6 +396,13 @@ impl Worker {
 
     /// Read up to a batch from one publisher and fan it out.
     fn pump_publisher(&mut self, stream_id: i64) {
+        if self
+            .publishers
+            .get(&stream_id)
+            .is_some_and(|c| c.session.kick.load(Ordering::Relaxed))
+        {
+            return;
+        }
         let mut read = 0usize;
         let mut read_error = None;
         let mut batch: Vec<(usize, usize)> = Vec::with_capacity(BATCH_PER_PUBLISHER);
@@ -473,12 +480,36 @@ impl Worker {
             }
         }
 
-        // Second pass: fan out from the staging buffer. The payload slice and the
-        // player map are disjoint fields of `self`, so the borrows are split
-        // explicitly instead of going through a method call.
+        self.fan_out_batch(stream_id, batch);
+
+        if let Some(e) = read_error {
+            tracing::debug!(stream = stream_id, error = %e, "publisher read failed");
+            self.remove_publisher(stream_id, Removal::Closed);
+            return;
+        }
+        if read == 0 && !self.publishers.contains_key(&stream_id) {
+            return;
+        }
+        self.check_bitrate(stream_id);
+    }
+
+    /// Fan out a staged read batch from the round buffer to every player.
+    ///
+    /// The payload slice and the player map are disjoint fields of `self`, so
+    /// the borrows are split explicitly instead of going through a method call.
+    /// A publisher kicked while its batch was being read must not forward the
+    /// rest of it.
+    fn fan_out_batch(&mut self, stream_id: i64, batch: Vec<(usize, usize)>) {
+        let publishers = &self.publishers;
+        let round = &self.round;
+        let players = &mut self.players;
         for (offset, len) in batch {
-            let round = &self.round;
-            let players = &mut self.players;
+            if publishers
+                .get(&stream_id)
+                .is_some_and(|c| c.session.kick.load(Ordering::Relaxed))
+            {
+                break;
+            }
             let Some(list) = players.get_mut(&stream_id) else {
                 continue;
             };
@@ -511,16 +542,6 @@ impl Worker {
             }
         }
         self.round.clear();
-
-        if let Some(e) = read_error {
-            tracing::debug!(stream = stream_id, error = %e, "publisher read failed");
-            self.remove_publisher(stream_id, Removal::Closed);
-            return;
-        }
-        if read == 0 && !self.publishers.contains_key(&stream_id) {
-            return;
-        }
-        self.check_bitrate(stream_id);
     }
 
     fn check_bitrate(&mut self, stream_id: i64) {
@@ -815,6 +836,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             rtt_ms: std::sync::atomic::AtomicU64::new(0),
@@ -874,6 +897,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: std::sync::atomic::AtomicU64::new(0),
             packets_received: std::sync::atomic::AtomicU64::new(0),
             rtt_ms: std::sync::atomic::AtomicU64::new(0),
@@ -1029,6 +1054,57 @@ mod tests {
             crate::loss_ttl::SRTLA_MIN_LOSS_MAX_TTL,
             "an SRTLA publisher must not start at the plain SRT 30-packet cap"
         );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_kicked_publisher_forwards_no_queued_media_batch() {
+        let registry = Arc::new(Registry::new(
+            10,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let entry = registry.entry(1, "publish/x");
+        let session = test_session(1);
+        registry.set_publisher(&entry, Arc::clone(&session));
+        let (_tx, rx) = crossbeam_channel::bounded(4);
+        let mut worker = Worker::new(worker_config(7), Arc::clone(&registry), rx).unwrap();
+        let (socket, caller) = connected_sockets();
+        worker.add_publisher(
+            Arc::clone(&entry),
+            Arc::clone(&session),
+            socket,
+            Arc::new(StreamCounters::default()),
+            false,
+        );
+        let payload = vec![0x47u8; 1316];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buffered = false;
+        while Instant::now() < deadline {
+            match caller.send(&payload) {
+                Ok(_) => {}
+                Err(e) if e.is(srt::ffi::SRT_EASYNCSND) => {}
+                Err(e) => panic!("send failed: {e}"),
+            }
+            buffered = worker
+                .publishers
+                .get(&1)
+                .and_then(|c| c.socket.stats().ok())
+                .is_some_and(|s| s.pkt_rcv_buf > 0);
+            if buffered {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(buffered, "the queued media packet did not arrive in time");
+        session.kick.store(true, Ordering::Relaxed);
+        worker.pump_publisher(1);
+        assert_eq!(
+            session.bytes_received.load(Ordering::Relaxed),
+            0,
+            "a kicked publisher must not forward one more queued batch"
+        );
+        assert_eq!(session.packets_received.load(Ordering::Relaxed), 0);
         worker.shutdown();
     }
 

@@ -481,6 +481,7 @@ fn concurrent_free_handshakes_do_not_bypass_the_takeover_policy() {
             srt::Socket::new().unwrap(),
             &registry,
             Arc::clone(&counters),
+            g.auth(),
         );
         server::ingest::hand_off(
             &[],
@@ -488,6 +489,7 @@ fn concurrent_free_handshakes_do_not_bypass_the_takeover_policy() {
             srt::Socket::new().unwrap(),
             &registry,
             Arc::clone(&counters),
+            g.auth(),
         );
         let entry = registry.get(1).expect("entry");
         let current = entry

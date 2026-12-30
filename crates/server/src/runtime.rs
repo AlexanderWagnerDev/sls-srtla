@@ -43,6 +43,8 @@ pub struct Shared {
     pub srtla: Option<Arc<crate::srtla_glue::SrtlaStatus>>,
     /// Webhook queue. `None` only in tests that do not start one.
     pub webhooks: Option<Arc<crate::webhook_delivery::WebhookHandle>>,
+    /// Serialises stream row changes with their registry lifecycle transition.
+    pub stream_lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// Settings a `SIGHUP` may change while the server runs.
     pub api_runtime: Arc<arc_swap::ArcSwap<crate::config::ApiRuntime>>,
 }
@@ -258,6 +260,7 @@ impl Server {
             Arc::clone(&registry),
             Arc::clone(&counters),
             Arc::clone(&stop),
+            Arc::clone(&auth),
         )?);
         if let Some((internal_listener, _addr)) = &internal {
             accept_threads.push(spawn_accept_ingest(
@@ -266,6 +269,7 @@ impl Server {
                 Arc::clone(&registry),
                 Arc::clone(&counters),
                 Arc::clone(&stop),
+                Arc::clone(&auth),
             )?);
         }
         accept_threads.push(spawn_accept_egress(
@@ -292,6 +296,7 @@ impl Server {
                 draining,
                 srtla: shared_srtla,
                 webhooks: None,
+                stream_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
                 api_runtime,
             }),
             workers,
@@ -403,6 +408,8 @@ impl Server {
         let receiver_changed = next.srtla.receiver.max_links_per_group
             != before.srtla.receiver.max_links_per_group
             || next.srtla.receiver.max_groups != before.srtla.receiver.max_groups
+            || next.srtla.receiver.max_groups_per_source
+                != before.srtla.receiver.max_groups_per_source
             || next.srtla.receiver.link_timeout != before.srtla.receiver.link_timeout
             || next.srtla.receiver.group_timeout != before.srtla.receiver.group_timeout
             || next.srtla.receiver.reg_burst != before.srtla.receiver.reg_burst
@@ -471,6 +478,7 @@ impl Server {
     pub fn start_webhooks(&mut self) -> Arc<Shared> {
         match crate::webhook_delivery::spawn(
             self.shared.config.server.webhook_queue,
+            Arc::clone(&self.shared.store),
             std::time::Duration::from_secs(10),
         ) {
             Ok(handle) => {
@@ -525,6 +533,7 @@ impl Server {
                     // sees the same one the internal gate writes to.
                     srtla: old.srtla.clone(),
                     webhooks: Some(handle),
+                    stream_lifecycle: Arc::clone(&old.stream_lifecycle),
                     api_runtime: Arc::clone(&old.api_runtime),
                 })
             }
@@ -658,6 +667,7 @@ fn spawn_accept_ingest(
     registry: Arc<Registry>,
     counters: Arc<CounterMap>,
     stop: Arc<AtomicBool>,
+    auth: Arc<Auth>,
 ) -> Result<std::thread::JoinHandle<()>, StartError> {
     std::thread::Builder::new()
         .name("srt-accept-ingest".into())
@@ -667,7 +677,14 @@ fn spawn_accept_ingest(
                     Ok((socket, accepted, _peer)) => {
                         let handshake = socket.as_raw();
                         let stream_counters = counters.get_or_create(accepted.stream.id);
-                        ingest::hand_off(&workers, &accepted, socket, &registry, stream_counters);
+                        ingest::hand_off(
+                            &workers,
+                            &accepted,
+                            socket,
+                            &registry,
+                            stream_counters,
+                            &auth,
+                        );
                         // Registered now: the publisher holds the slot from here on.
                         ingest.gate().release_slot(handshake);
                     }

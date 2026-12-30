@@ -223,18 +223,20 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/v1/api-keys/{id}", delete(delete_api_key))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/v1/webhooks/{id}", delete(delete_webhook))
+        // Inside the rate limit: an over-limit request costs no token hash and no
+        // access-log row. The rate limit sits inside the legacy CORS layer so a
+        // browser can still read a 429.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            record_access,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit,
         ))
-        // Outside the rate limit, so that a browser can read a 429 as well.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             legacy_stats_cors,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            record_access,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             state.shared.config.api.max_body_bytes,
@@ -1335,35 +1337,42 @@ async fn create_stream(
     } else {
         None
     };
-    let (id, key) = state
-        .shared
-        .store
-        .create_stream_with_stats_key_and_aliases(
-            &publisher_key,
-            body.name.as_deref(),
-            body.description.as_deref(),
-            body.max_bitrate_kbps,
-            body.max_players,
-            takeover,
-            body.passphrase.as_deref(),
-            secrets.as_ref(),
-            stats,
-            &players,
-            &publisher_aliases,
-        )
-        .map_err(|e| match e {
-            crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
-                if msg.contains("UNIQUE") =>
-            {
-                Problem::new(
-                    StatusCode::CONFLICT,
-                    "conflict",
-                    "publisher_key already exists",
-                )
-            }
-            other => store_problem(other),
-        })?;
-    state.shared.auth.reload(state.shared.store.snapshot());
+    let (id, key) = {
+        let _lifecycle = state.shared.stream_lifecycle.lock().await;
+        let (id, key) = state
+            .shared
+            .store
+            .create_stream_with_stats_key_and_aliases(
+                &publisher_key,
+                body.name.as_deref(),
+                body.description.as_deref(),
+                body.max_bitrate_kbps,
+                body.max_players,
+                takeover,
+                body.passphrase.as_deref(),
+                secrets.as_ref(),
+                stats,
+                &players,
+                &publisher_aliases,
+            )
+            .map_err(|e| match e {
+                crate::db::DbError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                    if msg.contains("UNIQUE") =>
+                {
+                    Problem::new(
+                        StatusCode::CONFLICT,
+                        "conflict",
+                        "publisher_key already exists",
+                    )
+                }
+                other => store_problem(other),
+            })?;
+        state.shared.auth.reload(state.shared.store.snapshot());
+        // A deleted stream may have been reactivated under the same row id; clear
+        // the retirement flag set when it was deleted.
+        state.shared.registry.reactivate_stream(id);
+        (id, key)
+    };
     Ok((
         StatusCode::CREATED,
         Json(CreatedStream {
@@ -1461,21 +1470,54 @@ async fn patch_stream(
     } else {
         None
     };
-    state
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
+    let old_passphrase_enc = state
         .shared
-        .store
-        .update_stream(
-            id,
-            body.name.as_ref().map(|v| v.as_deref()),
-            body.description.as_ref().map(|v| v.as_deref()),
-            body.max_bitrate_kbps,
-            body.max_players,
-            body.takeover,
-            body.passphrase.as_ref().map(|v| v.as_deref()),
-            secrets.as_ref(),
-        )
-        .map_err(store_problem)?;
+        .auth
+        .snapshot()
+        .streams()
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| s.passphrase_enc.clone());
+    let passphrase_changed = match body.passphrase.as_ref() {
+        None => false,
+        Some(value) => {
+            let requested = value.as_deref().filter(|p| !p.is_empty());
+            match (old_passphrase_enc.as_deref(), requested) {
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(enc), Some(text)) => {
+                    secrets.as_ref().and_then(|s| s.open(enc).ok()).as_deref() != Some(text)
+                }
+            }
+        }
+    };
+    let passphrase_update = if passphrase_changed {
+        body.passphrase.as_ref().map(|v| v.as_deref())
+    } else {
+        None
+    };
+    let update_result = state.shared.store.update_stream(
+        id,
+        body.name.as_ref().map(|v| v.as_deref()),
+        body.description.as_ref().map(|v| v.as_deref()),
+        body.max_bitrate_kbps,
+        body.max_players,
+        body.takeover,
+        passphrase_update,
+        secrets.as_ref(),
+    );
     state.shared.auth.reload(state.shared.store.snapshot());
+    // Reconcile the live publisher with the committed revision even when the
+    // store reload failed or an identical PATCH retried after a failed reload.
+    let snapshot = state.shared.auth.snapshot();
+    if let Some(current) = snapshot.streams().iter().find(|s| s.id == id) {
+        state
+            .shared
+            .registry
+            .kick_publisher_stale_passphrase(id, current.passphrase_enc.as_deref());
+    }
+    update_result.map_err(store_problem)?;
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
         .streams()
@@ -1492,13 +1534,19 @@ async fn delete_stream(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Admin)?;
-    state.shared.registry.kick_stream(id);
-    state
-        .shared
-        .store
-        .delete_stream(id)
-        .map_err(store_problem)?;
-    state.shared.auth.reload(state.shared.store.snapshot());
+    {
+        let _lifecycle = state.shared.stream_lifecycle.lock().await;
+        state.shared.registry.kick_stream(id);
+        state
+            .shared
+            .store
+            .delete_stream(id)
+            .map_err(store_problem)?;
+        state.shared.auth.reload(state.shared.store.snapshot());
+        // A handshake that authenticated an older snapshot may still be in flight;
+        // retiring the entry makes try_set_publisher refuse it after the delete.
+        state.shared.registry.retire_stream(id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1607,6 +1655,8 @@ async fn delete_publisher_alias(
         .delete_publisher_alias(id, alias_id)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
+    // A revoked alias must stop the publisher that authenticated with it too.
+    state.shared.registry.kick_publisher_alias(id, alias_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1653,12 +1703,14 @@ async fn add_players(
     };
     let (players, player_stats_keys) = resolve_players(&state.shared, player_inputs, Some(id))?;
     let player_keys: Vec<String> = players.iter().map(|p| p.key.clone()).collect();
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
     state
         .shared
         .store
         .set_player_keys(id, &players)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
+    state.shared.registry.kick_removed_players(id, &player_keys);
     Ok(Json(PlayerKeysResult {
         id,
         player_keys,
@@ -1713,12 +1765,20 @@ async fn put_player(
             .transpose()
             .map_err(Problem::bad_request)?
     };
-    let (added, stats) = state
+    let move_player = query.move_player == Some(1);
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
+    let (added, stats, previous_owner) = state
         .shared
         .store
-        .put_player(id, &player, stats, query.move_player == Some(1))
+        .put_player(id, &player, stats, move_player)
         .map_err(store_problem)?;
     state.shared.auth.reload(state.shared.store.snapshot());
+    // A moved key stops authenticating on its old stream; close its session there.
+    if let Some(old) = previous_owner
+        && old != id
+    {
+        state.shared.registry.kick_player(old, &player);
+    }
     Ok((
         if added {
             StatusCode::CREATED
@@ -1743,13 +1803,16 @@ async fn delete_player(
     Path((id, player)): Path<(i64, String)>,
 ) -> Result<StatusCode, Problem> {
     let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    let _lifecycle = state.shared.stream_lifecycle.lock().await;
     state
         .shared
         .store
         .delete_player(id, &player)
         .map_err(store_problem)?;
-    state.shared.registry.kick_player(id, &player);
+    // Reload before the kick scan: admission rechecks after insertion and the
+    // scan then catches every session registered before the reload.
     state.shared.auth.reload(state.shared.store.snapshot());
+    state.shared.registry.kick_player(id, &player);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2385,6 +2448,7 @@ mod tests {
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             srtla: None,
             webhooks: None,
+            stream_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             api_runtime: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::config::ApiRuntime::from_config(&Config::default()),
             )),
@@ -2411,6 +2475,31 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
         req
+    }
+
+    fn test_publisher_session(
+        stream_id: i64,
+        publisher_key: &str,
+        publisher_alias_id: Option<i64>,
+        passphrase_enc: Option<Vec<u8>>,
+    ) -> Arc<crate::registry::PublisherSession> {
+        Arc::new(crate::registry::PublisherSession {
+            stream_id,
+            publisher_key: publisher_key.into(),
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            started: Instant::now(),
+            worker: 0,
+            via_srtla: false,
+            publisher_alias_id,
+            passphrase_enc,
+            bytes_received: 0.into(),
+            packets_received: 0.into(),
+            rtt_ms: 0.into(),
+            latency_ms: None,
+            kick: false.into(),
+            bitrate: crate::stats::BitrateWindow::default(),
+            srt: crate::stats::SrtReceive::default(),
+        })
     }
 
     #[tokio::test]
@@ -2475,6 +2564,8 @@ mod tests {
             started: now.checked_sub(Duration::from_secs(100)).unwrap(),
             worker: 0,
             via_srtla: true,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             // 99.99 kbit/s after 100 s: still 99 if the test takes a second.
             bytes_received: 1_249_875.into(),
             packets_received: 950.into(),
@@ -3097,6 +3188,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rate_limited_request_is_not_written_to_the_access_log() {
+        let (_app, shared, admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 1;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(Arc::clone(&shared));
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let req = with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("authorization", format!("Bearer {admin}")),
+            );
+            statuses.push(call(&app, req).await.0);
+        }
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS],
+            "{statuses:?}"
+        );
+        assert!(shared.store.audit().flush());
+        let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT status FROM access_logs WHERE endpoint = '/api/v1/streams' ORDER BY id",
+            )
+            .unwrap();
+        let logged: Vec<u16> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            logged,
+            [200],
+            "over-limit requests must not reach the access log"
+        );
+    }
+
+    #[tokio::test]
     async fn the_rate_limit_keys_on_the_forwarded_client_when_trusted() {
         let (_app, shared, admin, _dir) = app();
         let mut runtime = *shared.api_runtime.load().as_ref();
@@ -3174,6 +3305,277 @@ mod tests {
         );
         let (status, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn replacing_the_player_list_disconnects_removed_players() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_players_remove","player_keys":["play_keep1","play_remove1"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_players_remove");
+        *entry.state.write() = StreamState::Live;
+        let ip = "127.0.0.1".parse().unwrap();
+        let kept = shared
+            .registry
+            .add_player(&entry, "play_keep1", ip, 1000, 0, 10)
+            .unwrap();
+        let removed = shared
+            .registry
+            .add_player(&entry, "play_remove1", ip, 1000, 0, 10)
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            &format!("/api/v1/streams/{id}/players"),
+            r#"{"player_keys":["play_keep1"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            removed.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "a removed player key must close its running session"
+        );
+        assert!(
+            !kept.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "a kept player key must stay connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_a_player_key_disconnects_its_old_stream_session() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_move_old","player_keys":["play_move1"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let old_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_move_new","player_keys":["play_move_b"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let new_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(old_id, "live_move_old");
+        *entry.state.write() = StreamState::Live;
+        let old_session = shared
+            .registry
+            .add_player(
+                &entry,
+                "play_move1",
+                "127.0.0.1".parse().unwrap(),
+                1000,
+                0,
+                10,
+            )
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PUT",
+            &format!("/api/v1/streams/{new_id}/players/play_move1?move=1"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(
+            old_session.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "moving a player key must close its session on the old stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_a_legacy_alias_kicks_the_publisher_that_used_it() {
+        let (app, shared, admin, _dir) = app_with_compatibility(true);
+        let bearer = format!("Bearer {admin}");
+        let create = Request::builder()
+            .method("POST")
+            .uri("/api/v1/streams")
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"publisher_key":"live_alias_kick","player_keys":[],"publisher_aliases":["group/kick1"]}"#,
+            ))
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(create)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let list = Request::builder()
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases"))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(list)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let alias_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()[0]["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_alias_kick");
+        *entry.state.write() = StreamState::Live;
+        let session = test_publisher_session(id, "live_alias_kick", Some(alias_id), None);
+        shared.registry.set_publisher(&entry, Arc::clone(&session));
+        let delete = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/streams/{id}/publisher-aliases/{alias_id}"))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(&app, attach_conn(delete)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(
+            session.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "a publisher authenticated by the revoked alias must be kicked"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_a_passphrase_kicks_the_running_publisher() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_pass_kick","player_keys":["play_pass1"],"passphrase":"old-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let old_passphrase_enc = shared
+            .auth
+            .snapshot()
+            .streams()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.passphrase_enc.clone());
+        assert!(
+            old_passphrase_enc.is_some(),
+            "the stream needs a passphrase"
+        );
+        let entry = shared.registry.entry(id, "live_pass_kick");
+        *entry.state.write() = StreamState::Live;
+        let publisher = test_publisher_session(id, "live_pass_kick", None, old_passphrase_enc);
+        shared
+            .registry
+            .set_publisher(&entry, Arc::clone(&publisher));
+        let player = shared
+            .registry
+            .add_player(
+                &entry,
+                "play_pass1",
+                "127.0.0.1".parse().unwrap(),
+                1000,
+                0,
+                10,
+            )
+            .unwrap();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            r#"{"passphrase":"new-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            publisher.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "changing the passphrase must disconnect the running publisher"
+        );
+        assert!(
+            !player.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "changing the passphrase must not disconnect players"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_passphrase_keeps_the_publisher_connected() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_pass_same","passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let old_passphrase_enc = shared
+            .auth
+            .snapshot()
+            .streams()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.passphrase_enc.clone());
+        let entry = shared.registry.entry(id, "live_pass_same");
+        *entry.state.write() = StreamState::Live;
+        let publisher = test_publisher_session(id, "live_pass_same", None, old_passphrase_enc);
+        shared
+            .registry
+            .set_publisher(&entry, Arc::clone(&publisher));
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            r#"{"passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !publisher.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "re-sending the same passphrase must not disconnect the publisher"
+        );
+        let stale = test_publisher_session(id, "live_pass_same", None, Some(vec![9, 9, 9]));
+        shared.registry.set_publisher(&entry, Arc::clone(&stale));
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "PATCH",
+            &format!("/api/v1/streams/{id}"),
+            r#"{"passphrase":"same-passphrase-12345"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            stale.kick.load(std::sync::atomic::Ordering::Relaxed),
+            "a publisher on a revoked revision is kicked even when the retry changes nothing"
+        );
     }
 
     #[tokio::test]
@@ -4581,6 +4983,66 @@ mod tests {
         ));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_delete_and_create_wait_for_the_stream_lifecycle_lock() {
+        let (app, shared, admin, _dir) = app();
+        let (status, body) = send_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/streams",
+            r#"{"publisher_key":"live_lock_one"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let guard = shared.stream_lifecycle.lock().await;
+        let delete = {
+            let app = app.clone();
+            let admin = admin.clone();
+            let uri = format!("/api/v1/streams/{id}");
+            tokio::spawn(async move { send_json(&app, &admin, "DELETE", &uri, "").await })
+        };
+        let create = {
+            let app = app.clone();
+            let admin = admin.clone();
+            tokio::spawn(async move {
+                send_json(
+                    &app,
+                    &admin,
+                    "POST",
+                    "/api/v1/streams",
+                    r#"{"publisher_key":"live_lock_two"}"#,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !delete.is_finished(),
+            "delete must wait for the stream lifecycle lock"
+        );
+        assert!(
+            !create.is_finished(),
+            "create must wait for the stream lifecycle lock"
+        );
+        drop(guard);
+        let (delete_status, delete_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delete)
+                .await
+                .unwrap()
+                .unwrap();
+        let (create_status, create_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), create)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(delete_status, StatusCode::NO_CONTENT, "{delete_body}");
+        assert_eq!(create_status, StatusCode::CREATED, "{create_body}");
+    }
+
     #[tokio::test]
     async fn all_publisher_aliases_are_listed_in_one_readable_request() {
         let (app, shared, admin, _dir) = app_with_compatibility(true);
@@ -4720,6 +5182,8 @@ mod tests {
                 started: now.checked_sub(Duration::from_secs(100)).unwrap(),
                 worker: 0,
                 via_srtla: with_srtla,
+                publisher_alias_id: None,
+                passphrase_enc: None,
                 bytes_received: 68_750_000.into(),
                 packets_received: 1000.into(),
                 rtt_ms: 30.0f64.to_bits().into(),

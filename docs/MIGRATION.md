@@ -238,7 +238,8 @@ curl -X POST -H "Authorization: Bearer $SLS_API_KEY" \
 Revoke an alias immediately with
 `DELETE /api/v1/streams/{id}/publisher-aliases/{alias_id}`. Deletion swaps the
 in-memory auth snapshot before answering, so new connections cannot use a
-revoked alias. Deleting a stream also deletes its aliases; recreating the same
+revoked alias, and disconnects a publisher that authenticated with that alias.
+Deleting a stream also deletes its aliases; recreating the same
 stream never revives them. A restart never duplicates aliases.
 
 Supported aliases are exact, case-sensitive, `/`-separated path segments up to

@@ -338,6 +338,13 @@ fn unsupported_legacy_id_leaves_the_database_to_the_old_server() {
     .unwrap();
     drop(conn);
     let before = schema(&path);
+    let conn = Connection::open(&path).unwrap();
+    let journal_before: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    let hash_key = path.with_extension("hashkey");
+    let hash_key_before = hash_key.exists();
     let err = Store::open_with_compatibility(&path, false, true, true, None, true).unwrap_err();
     assert!(matches!(err, DbError::Invalid(_)), "{err}");
     assert!(
@@ -348,6 +355,21 @@ fn unsupported_legacy_id_leaves_the_database_to_the_old_server() {
     assert!(!err.to_string().contains("unsupported,id"), "{err}");
     // The old server could go on with this file: no table was added or renamed.
     assert_eq!(schema(&path), before);
+    // The persistent journal mode and the key file are side effects too.
+    let conn = Connection::open(&path).unwrap();
+    let journal_after: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        journal_after, journal_before,
+        "a refused import must leave the journal mode unchanged"
+    );
+    assert_eq!(
+        hash_key.exists(),
+        hash_key_before,
+        "a refused import must not create a hash key file"
+    );
     let backups = std::fs::read_dir(dir.path())
         .unwrap()
         .filter(|e| {
@@ -359,6 +381,68 @@ fn unsupported_legacy_id_leaves_the_database_to_the_old_server() {
     // Disabled compatibility preserves the original migration behavior.
     let (_store, report) = Store::open(&path, false, true, false, None).unwrap();
     assert!(report.imported_sls);
+}
+
+#[test]
+fn a_refused_valid_publisher_id_that_is_another_streams_player_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DELETE FROM stream_ids; \
+         INSERT INTO stream_ids (publisher, player) VALUES \
+         ('live_shared', 'play_one'), \
+         ('publish/other', 'live_shared');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let checked = server::db::check(&path, false, true, false).unwrap_err();
+    let text = checked.to_string();
+    assert!(text.contains("credential conflict"), "{text}");
+    assert!(!text.contains("live_shared"), "{text}");
+    assert!(matches!(
+        Store::open_with_compatibility(&path, false, true, false, None, false),
+        Err(DbError::Invalid(_))
+    ));
+    assert!(matches!(
+        Store::open_with_compatibility(&path, false, true, false, None, true),
+        Err(DbError::Invalid(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_database_and_its_import_backup_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.db");
+    let (_store, _) = Store::open(&path, true, false, false, None).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "a new database must be owner-only"
+    );
+    drop(_store);
+
+    let sls = dir.path().join("sls.db");
+    sls_fixture(&sls);
+    let original_mode = std::fs::metadata(&sls).unwrap().permissions().mode() & 0o777;
+    let (store, report) =
+        Store::open_with_compatibility(&sls, false, true, true, None, false).unwrap();
+    let backup = report.backup.expect("the import wrote a backup");
+    assert_eq!(
+        std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "a pre-import backup must be owner-only"
+    );
+    drop(store);
+    assert_eq!(
+        std::fs::metadata(&sls).unwrap().permissions().mode() & 0o777,
+        original_mode,
+        "an existing operator-owned database keeps its own mode"
+    );
 }
 
 #[test]
@@ -498,13 +582,17 @@ fn an_admin_key_file_is_used_verbatim() {
     let keyfile = dir.path().join("admin.key");
     std::fs::write(&keyfile, "ak_from_a_docker_secret_1234567890\n").unwrap();
     let (store, report) = Store::open(&path, true, false, false, Some(&keyfile)).unwrap();
-    let key = report.admin_key.unwrap();
-    assert_eq!(
-        key.plaintext, "ak_from_a_docker_secret_1234567890",
-        "the file wins"
+    assert!(
+        report.admin_key.is_none(),
+        "a key loaded from admin_key_file must never be exposed for printing"
     );
-    let hash = store.snapshot().hash_key(&key.plaintext);
-    assert!(store.snapshot().api_key(&hash).is_some());
+    let hash = store
+        .snapshot()
+        .hash_key("ak_from_a_docker_secret_1234567890");
+    assert!(
+        store.snapshot().api_key(&hash).is_some(),
+        "the file key is stored verbatim"
+    );
 }
 
 #[test]
@@ -514,6 +602,50 @@ fn a_short_admin_key_file_is_refused() {
     let keyfile = dir.path().join("admin.key");
     std::fs::write(&keyfile, "short\n").unwrap();
     assert!(Store::open(&path, true, false, false, Some(&keyfile)).is_err());
+}
+
+#[test]
+fn an_imported_api_key_with_legacy_access_logs_can_be_deleted_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.db");
+    sls_fixture(&path);
+    let (store, report) = Store::open(&path, false, true, true, None).unwrap();
+    assert!(report.imported_sls);
+    let key_id = store
+        .snapshot()
+        .legacy_api_key("ak_sls_existing")
+        .expect("the SLS key is imported")
+        .id;
+    store
+        .delete_api_key(key_id)
+        .expect("a legacy FK must not block revoking an imported key");
+    assert!(store.snapshot().legacy_api_key("ak_sls_existing").is_none());
+    let conn = Connection::open(&path).unwrap();
+    let detached: Option<i64> = conn
+        .query_row(
+            "SELECT api_key_id FROM sls_access_logs_legacy LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(detached.is_none(), "the key reference is cleared");
+    conn.execute(
+        "UPDATE sls_access_logs_legacy SET timestamp = datetime('now', '-10 days')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(store.prune_access_logs(1).unwrap(), 1);
+    let conn = Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sls_access_logs_legacy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "legacy access logs follow the retention policy"
+    );
 }
 
 #[test]
@@ -743,7 +875,10 @@ fn unreadable_webhooks_hold_up_neither_a_revocation_nor_a_deletion() {
 
     store.delete_webhook(gone).unwrap();
     let left = store.webhooks_for(live);
-    assert_eq!(left, [("https://b.example/".to_string(), None)]);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].1, "https://b.example/");
+    assert!(left[0].0 > gone);
+    assert_eq!(left[0].2, None);
 
     store.delete_api_key(key).unwrap();
     let known = |id| {
@@ -799,7 +934,9 @@ fn the_webhook_secret_is_encrypted_at_rest() {
 
     let for_event = store.webhooks_for(server::webhooks::EventKind::StreamLive);
     assert_eq!(for_event.len(), 1);
-    assert_eq!(for_event[0].1.as_deref(), Some(b"hmac-secret".as_slice()));
+    assert_eq!(for_event[0].0, id);
+    assert_eq!(for_event[0].1, "https://example.invalid/hook");
+    assert_eq!(for_event[0].2.as_deref(), Some(b"hmac-secret".as_slice()));
 
     assert!(
         store

@@ -51,18 +51,37 @@ pub struct AccessRow {
 
 impl AccessRow {
     /// A row for a request that finished now.
+    ///
+    /// Endpoint and method are bounded before the row is queued, so a long
+    /// attacker-controlled path cannot multiply up to the queue limit.
     #[must_use]
     pub fn now(endpoint: String, method: String, ip: IpAddr, status: u16) -> Self {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         Self {
             api_key_id: None,
-            endpoint,
-            method,
+            endpoint: bounded(endpoint, MAX_ENDPOINT_BYTES),
+            method: bounded(method, MAX_METHOD_BYTES),
             ip: Some(ip),
             status,
             at: since.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
         }
     }
+}
+
+/// Longest endpoint or method kept in one access-log row.
+const MAX_ENDPOINT_BYTES: usize = 512;
+const MAX_METHOD_BYTES: usize = 32;
+
+fn bounded(mut value: String, max: usize) -> String {
+    if value.len() <= max {
+        return value;
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    value
 }
 
 #[derive(Debug)]
@@ -433,6 +452,24 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(ids, [None, Some(1)]);
+    }
+
+    #[test]
+    fn a_long_endpoint_is_bounded_before_it_is_queued() {
+        let endpoint = format!("/{}", "é".repeat(10_000));
+        let row = AccessRow::now(endpoint, "G".repeat(100), "192.0.2.7".parse().unwrap(), 404);
+        assert_eq!(row.endpoint.len(), MAX_ENDPOINT_BYTES - 1);
+        assert!(row.endpoint.is_char_boundary(row.endpoint.len()));
+        assert_eq!(row.method.len(), MAX_METHOD_BYTES);
+        // An input within the bound is kept exactly.
+        let row = AccessRow::now(
+            "/api/v1/streams".into(),
+            "GET".into(),
+            "192.0.2.7".parse().unwrap(),
+            200,
+        );
+        assert_eq!(row.endpoint, "/api/v1/streams");
+        assert_eq!(row.method, "GET");
     }
 
     #[test]

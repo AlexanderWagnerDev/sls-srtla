@@ -13,6 +13,21 @@ workflow publishes exactly that section as the release notes.
 
 ### Fixed
 
+- Shutdown keeps `/healthz` and `/readyz` reporting `draining` during the grace
+  period; refused SLS imports and cross-role SLS credentials leave the database
+  clean; new databases and pre-import backups are owner-only on Unix; player
+  revocation and exit-delay cleanup, publisher handshakes, SRTLA group quotas
+  and link source validation, audit-log limits, deleted webhook deliveries,
+  media key lookups, pinned CI tool installs and Android staging names are
+  hardened. Configuration adds `srtla.receiver.max_groups_per_source` (default
+  64) and rejects cross-role SLS import conflicts even without compatibility
+  aliases. An `admin_key_file` key is no longer printed; replacing a player key
+  list, moving or deleting a key, revoking a legacy publisher alias and changing
+  a stream passphrase close affected live sessions; a second connection with one
+  player key replaces the first; imported SLS API keys can be revoked and their
+  legacy access logs follow retention; closed SRTLA groups clear their stream
+  binding; successful logins recheck a concurrent ban; pending handshake results
+  are capped per source address.
 - `srtla`: the registration rate limit now covers every REG1 and REG2 from a
   source IP, also when the answer is REG_ERR or REG_NGP (`SEC-06`). REG2 has its
   own budget, eight times `reg_burst` and `reg_per_sec`.

@@ -184,6 +184,7 @@ matching caller and rejects a wrong one and an unencrypted one.
 |---|---|---|
 | `max_links_per_group` | `32` | Mandatory limit (`SEC-05`). The registry wants at least 8 accepted (`REG-17`). |
 | `max_groups` | `1024` | Group table limit, pending and established together (`SEC-04`). |
+| `max_groups_per_source` | `64` | Groups one source IP may own, pending and established together. A source above its quota cannot create a group or evict another sender's pending one; the quota isolates sources only when it is lower than `max_groups`. |
 | `link_timeout` | `"10s"` | A link without traffic for this long is removed. At least 4 s is required (`TMO-01`), at least 10 s recommended (`TMO-05`); shorter values are rejected at startup. |
 | `group_timeout` | `"10s"` | Same for a group created by REG1 but never joined (`TMO-04`, `TMO-06`). Also at least 4 s. |
 | `reg_burst` | `16` | REG1 packets one source IP may send at once (`SEC-06` is a MUST, so 0 is rejected). REG2 has its own budget, eight times as large. |
@@ -253,7 +254,7 @@ lowering the limit.
 | `import_sls` | `true` | Import an existing SLS database once. |
 | `backup_before_import` | `true` | Write `streams.db.bak-<ts>` before importing. |
 | `access_log_retention_days` | `30` | `0` keeps logs forever. Every `/stats` and `/api/v1` request is one row of about 100 bytes, so 100 requests/s for 30 days are about 25 GB; lower it if you poll that much. |
-| `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. |
+| `admin_key_file` | unset | Read the admin key from a file instead of generating one. For a systemd credential or a root-only file. The file key is not printed to stderr. |
 
 Two secrets live next to the database, both 32 random bytes with mode `0600`:
 
@@ -369,4 +370,5 @@ Startup fails when any of these is violated. They are not warnings:
 - `shutdown_grace` must not exceed 120 s.
 - `database.path` must not be empty.
 - `[srtla.receiver]`: `link_timeout` and `group_timeout` at least 4 s,
-  `max_links_per_group`, `max_groups`, `reg_burst` and `reg_per_sec` above zero.
+  `max_links_per_group`, `max_groups`, `max_groups_per_source`, `reg_burst` and
+  `reg_per_sec` above zero.

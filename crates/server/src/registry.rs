@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Stream state.
@@ -54,6 +54,10 @@ pub struct PublisherSession {
     pub worker: usize,
     /// Arrived through the internal SRTLA listener.
     pub via_srtla: bool,
+    /// Legacy publisher alias used to authenticate, if any.
+    pub publisher_alias_id: Option<i64>,
+    /// Encrypted passphrase revision this publisher authenticated with.
+    pub passphrase_enc: Option<Vec<u8>>,
     pub bytes_received: AtomicU64,
     pub packets_received: AtomicU64,
     /// libsrt's round-trip time estimate for the publisher socket, as f64 bits.
@@ -114,6 +118,8 @@ pub struct StreamEntry {
     pub publisher: RwLock<Option<Arc<PublisherSession>>>,
     pub players: RwLock<HashMap<u64, Arc<PlayerSession>>>,
     pub last_change: RwLock<Instant>,
+    /// Set when the stream was deleted; no late handshake may publish it.
+    retired: AtomicBool,
     /// Monotonic id for player sessions.
     next_player: AtomicU64,
 }
@@ -122,6 +128,14 @@ impl StreamEntry {
     #[must_use]
     pub fn player_count(&self) -> usize {
         self.players.read().len()
+    }
+
+    #[must_use]
+    pub fn has_player_key(&self, player_key: &str) -> bool {
+        self.players
+            .read()
+            .values()
+            .any(|player| player.player_key == player_key)
     }
 
     #[must_use]
@@ -243,6 +257,7 @@ impl Registry {
             publisher: RwLock::new(None),
             players: RwLock::new(HashMap::new()),
             last_change: RwLock::new(Instant::now()),
+            retired: AtomicBool::new(false),
             next_player: AtomicU64::new(1),
         });
         streams.insert(stream_id, Arc::clone(&entry));
@@ -300,6 +315,12 @@ impl Registry {
         let now = Instant::now();
         let mut slots = self.slots.lock();
         slots.retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+        // Accepted-but-unfinished handshakes wait at most `ttl`; bound the map
+        // anyway so a valid key cannot grow it without limit while it runs.
+        let slot_limit = max_streams.saturating_mul(2).max(64);
+        if !slots.contains_key(&socket) && slots.len() >= slot_limit {
+            return SlotClaim::Full;
+        }
         let takeover = self.takeover(entry, peer_ip, policy);
         match takeover {
             Takeover::Conflict => return SlotClaim::Conflict,
@@ -414,6 +435,9 @@ impl Registry {
         }
         let (previous, was_empty) = {
             let mut publisher = entry.publisher.write();
+            if entry.retired.load(Ordering::Acquire) {
+                return false;
+            }
             if let Some(current) = publisher.as_ref()
                 && !current.kick.load(Ordering::Relaxed)
             {
@@ -501,8 +525,10 @@ impl Registry {
 
     /// Register a player.
     ///
-    /// Returns `None` when the global or per-stream player limit is reached; the
-    /// caller rejects the handshake with 429.
+    /// A second connection with the same player key replaces the first, so one
+    /// key cannot take every player slot of a stream. Returns `None` when the
+    /// global or per-stream player limit is reached; the caller rejects the
+    /// handshake with 429.
     pub fn add_player(
         &self,
         entry: &StreamEntry,
@@ -522,27 +548,57 @@ impl Registry {
         {
             return None;
         }
-        if entry.player_count() >= per_stream_limit {
-            return None;
-        }
-        let total: usize = streams.values().map(|e| e.players.read().len()).sum();
-        if total >= self.max_players_total {
-            return None;
-        }
-        let id = entry.next_player.fetch_add(1, Ordering::Relaxed);
-        let session = Arc::new(PlayerSession {
-            stream_id: entry.stream_id,
-            player_key: player_key.to_string(),
-            peer_ip,
-            started: Instant::now(),
-            latency_ms,
-            worker,
-            bytes_sent: AtomicU64::new(0),
-            packets_dropped: AtomicU64::new(0),
-            kick: std::sync::atomic::AtomicBool::new(false),
-        });
-        entry.players.write().insert(id, Arc::clone(&session));
+        let total_other: usize = streams
+            .iter()
+            .filter(|(id, _)| **id != entry.stream_id)
+            .map(|(_, e)| e.players.read().len())
+            .sum();
+        let mut replaced = false;
+        let session = {
+            let mut players = entry.players.write();
+            let matching: Vec<u64> = players
+                .iter()
+                .filter(|(_, p)| p.player_key == player_key)
+                .map(|(id, _)| *id)
+                .collect();
+            let base = players.len().saturating_sub(matching.len());
+            if base >= per_stream_limit || total_other + base >= self.max_players_total {
+                return None;
+            }
+            for id in matching {
+                if let Some(old) = players.remove(&id) {
+                    old.kick.store(true, Ordering::Relaxed);
+                    replaced = true;
+                }
+            }
+            let id = entry.next_player.fetch_add(1, Ordering::Relaxed);
+            let session = Arc::new(PlayerSession {
+                stream_id: entry.stream_id,
+                player_key: player_key.to_string(),
+                peer_ip,
+                started: Instant::now(),
+                latency_ms,
+                worker,
+                bytes_sent: AtomicU64::new(0),
+                packets_dropped: AtomicU64::new(0),
+                kick: std::sync::atomic::AtomicBool::new(false),
+            });
+            players.insert(id, Arc::clone(&session));
+            // A tick that turned the stream Gone before this insert could not kick
+            // the new session; close that race here.
+            if entry.state() == StreamState::Gone {
+                session.kick.store(true, Ordering::Relaxed);
+            }
+            session
+        };
         drop(streams);
+        if replaced {
+            self.notify(
+                entry.stream_id,
+                &entry.publisher_key,
+                TransitionKind::PlayerDisconnected,
+            );
+        }
         self.notify(
             entry.stream_id,
             &entry.publisher_key,
@@ -572,6 +628,13 @@ impl Registry {
     pub fn player_total(&self) -> usize {
         let entries: Vec<_> = self.streams.read().values().cloned().collect();
         entries.iter().map(|e| e.players.read().len()).sum()
+    }
+
+    /// Whether a live player session with `player_key` exists on any stream.
+    #[must_use]
+    pub fn player_key_connected(&self, player_key: &str) -> bool {
+        let entries: Vec<_> = self.streams.read().values().cloned().collect();
+        entries.iter().any(|e| e.has_player_key(player_key))
     }
 
     /// Streams that have a publisher right now.
@@ -629,6 +692,12 @@ impl Registry {
                 if *current == StreamState::Draining {
                     *current = StreamState::Gone;
                 }
+                drop(current);
+                if entry.state() == StreamState::Gone {
+                    for player in entry.players.read().values() {
+                        player.kick.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             let state_now = entry.state();
             let since_now = now.saturating_duration_since(*entry.last_change.read());
@@ -683,6 +752,96 @@ impl Registry {
         true
     }
 
+    /// Mark only the live publisher of a stream for kick.
+    pub fn kick_publisher(&self, stream_id: i64) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Kick the live publisher of a stream when it authenticated with a
+    /// passphrase revision other than `current_enc`.
+    pub fn kick_publisher_stale_passphrase(
+        &self,
+        stream_id: i64,
+        current_enc: Option<&[u8]>,
+    ) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        if p.passphrase_enc.as_deref() == current_enc {
+            return false;
+        }
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Kick the live publisher of a stream only if it authenticated with
+    /// `passphrase_enc`, the encrypted revision that was revoked.
+    pub fn kick_publisher_passphrase(&self, stream_id: i64, passphrase_enc: Option<&[u8]>) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        if p.passphrase_enc.as_deref() != passphrase_enc {
+            return false;
+        }
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Kick the live publisher of a stream only if it authenticated with `alias_id`.
+    pub fn kick_publisher_alias(&self, stream_id: i64, alias_id: i64) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let publisher = entry.publisher.read();
+        let Some(p) = publisher.as_ref() else {
+            return false;
+        };
+        if p.publisher_alias_id != Some(alias_id) {
+            return false;
+        }
+        p.kick.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Permanently refuse new publishers for a deleted stream and kick what is
+    /// connected now. The flag stays until the stream row is reactivated.
+    pub fn retire_stream(&self, stream_id: i64) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        entry.retired.store(true, Ordering::Release);
+        if let Some(p) = entry.publisher.read().as_ref() {
+            p.kick.store(true, Ordering::Relaxed);
+        }
+        for player in entry.players.read().values() {
+            player.kick.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Clear the deletion flag after the stream row is created/reactivated.
+    pub fn reactivate_stream(&self, stream_id: i64) {
+        if let Some(entry) = self.get(stream_id) {
+            entry.retired.store(false, Ordering::Release);
+        }
+    }
+
     /// No socket is left connected: every player was closed by the server.
     pub fn drop_all_players(&self) {
         for entry in self.streams.read().values() {
@@ -692,17 +851,34 @@ impl Registry {
         }
     }
 
-    /// Kick one player by its key.
+    /// Kick every running player session of a stream whose key is not in `keep`.
+    pub fn kick_removed_players(&self, stream_id: i64, keep: &[String]) -> bool {
+        let Some(entry) = self.get(stream_id) else {
+            return false;
+        };
+        let mut kicked = false;
+        for player in entry.players.read().values() {
+            if !keep.iter().any(|key| key == &player.player_key) {
+                player.kick.store(true, Ordering::Relaxed);
+                kicked = true;
+            }
+        }
+        kicked
+    }
+
+    /// Kick every session using a player key. A key can have several sessions.
     pub fn kick_player(&self, stream_id: i64, player_key: &str) -> bool {
         let Some(entry) = self.get(stream_id) else {
             return false;
         };
-        let players = entry.players.read();
-        let Some(player) = players.values().find(|p| p.player_key == player_key) else {
-            return false;
-        };
-        player.kick.store(true, Ordering::Relaxed);
-        true
+        let mut kicked = false;
+        for player in entry.players.read().values() {
+            if player.player_key == player_key {
+                player.kick.store(true, Ordering::Relaxed);
+                kicked = true;
+            }
+        }
+        kicked
     }
 }
 
@@ -724,6 +900,17 @@ mod tests {
     }
 
     fn test_session() -> Arc<PublisherSession> {
+        test_session_with_credential(None, None)
+    }
+
+    fn test_session_with_alias(publisher_alias_id: Option<i64>) -> Arc<PublisherSession> {
+        test_session_with_credential(publisher_alias_id, None)
+    }
+
+    fn test_session_with_credential(
+        publisher_alias_id: Option<i64>,
+        passphrase_enc: Option<Vec<u8>>,
+    ) -> Arc<PublisherSession> {
         Arc::new(PublisherSession {
             stream_id: 1,
             publisher_key: "pub".into(),
@@ -731,6 +918,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id,
+            passphrase_enc,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -762,6 +951,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -793,6 +984,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -823,6 +1016,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -850,6 +1045,8 @@ mod tests {
                 started: Instant::now(),
                 worker: 0,
                 via_srtla: false,
+                publisher_alias_id: None,
+                passphrase_enc: None,
                 bytes_received: AtomicU64::new(0),
                 packets_received: AtomicU64::new(0),
                 rtt_ms: AtomicU64::new(0),
@@ -951,6 +1148,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -960,11 +1159,75 @@ mod tests {
             srt: crate::stats::SrtReceive::default(),
         });
         r.set_publisher(&e, s);
+        let player = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
         r.clear_publisher(&e);
         assert_eq!(e.state(), StreamState::Draining);
+        assert!(!player.kick.load(Ordering::Relaxed));
         std::thread::sleep(Duration::from_millis(40));
         r.tick();
         assert_eq!(e.state(), StreamState::Gone);
+        assert!(
+            player.kick.load(Ordering::Relaxed),
+            "players kept through the exit delay must be kicked when the stream is Gone"
+        );
+    }
+
+    #[test]
+    fn a_player_added_after_the_stream_is_gone_is_kicked() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        assert_eq!(e.state(), StreamState::Gone);
+        let player = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(
+            player.kick.load(Ordering::Relaxed),
+            "a session inserted after the Gone transition must not stay"
+        );
+    }
+
+    #[test]
+    fn accepted_publisher_handshakes_have_a_slot_map_bound() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let ip = "10.0.0.1".parse().unwrap();
+        let ttl = Duration::from_secs(30);
+        let limit = 1usize.saturating_mul(2).max(64);
+        for socket in 0..limit as i32 {
+            assert!(
+                matches!(
+                    r.claim_publisher_slot(&e, socket, ip, 1, 1, ttl),
+                    SlotClaim::Granted(_)
+                ),
+                "socket {socket} must be within the bound"
+            );
+        }
+        assert_eq!(
+            r.claim_publisher_slot(&e, limit as i32, ip, 1, 1, ttl),
+            SlotClaim::Full,
+            "a handshake beyond the pending slot cap is refused"
+        );
+    }
+
+    #[test]
+    fn a_retired_stream_refuses_a_new_publisher_until_reactivated() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let first = test_session();
+        r.set_publisher(&e, Arc::clone(&first));
+        assert!(r.retire_stream(1));
+        assert!(first.kick.load(Ordering::Relaxed));
+        assert!(
+            !r.try_set_publisher(&e, test_session(), "10.0.0.1".parse().unwrap(), 2),
+            "a deleted stream must refuse a late handshake"
+        );
+        r.reactivate_stream(1);
+        assert!(
+            r.try_set_publisher(&e, test_session(), "10.0.0.1".parse().unwrap(), 2),
+            "reactivating the row clears the deletion flag"
+        );
     }
 
     #[test]
@@ -978,6 +1241,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
@@ -993,6 +1258,135 @@ mod tests {
         assert!(r.kick_stream(1));
         assert!(s.kick.load(Ordering::Relaxed));
         assert!(p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn kicking_a_publisher_leaves_players_connected() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let s = test_session();
+        r.set_publisher(&e, Arc::clone(&s));
+        let p = r
+            .add_player(&e, "pl", "10.1.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(r.kick_publisher(1));
+        assert!(s.kick.load(Ordering::Relaxed));
+        assert!(!p.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn revoking_a_passphrase_kicks_only_the_previous_revision() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let old_enc = [1u8];
+        let old = test_session_with_credential(None, Some(old_enc.to_vec()));
+        r.set_publisher(&e, Arc::clone(&old));
+        assert!(r.kick_publisher_passphrase(1, Some(&old_enc)));
+        assert!(old.kick.load(Ordering::Relaxed));
+        let new_enc = [2u8];
+        let replacement = test_session_with_credential(None, Some(new_enc.to_vec()));
+        r.set_publisher(&e, Arc::clone(&replacement));
+        assert!(!r.kick_publisher_passphrase(1, Some(&old_enc)));
+        assert!(
+            !replacement.kick.load(Ordering::Relaxed),
+            "a replacement authenticated with the new passphrase must stay"
+        );
+        assert!(
+            !r.kick_publisher_stale_passphrase(1, Some(&new_enc)),
+            "a publisher already on the current revision is stale only against another one"
+        );
+        r.set_publisher(&e, Arc::clone(&old));
+        assert!(r.kick_publisher_stale_passphrase(1, Some(&new_enc)));
+        assert!(old.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn revoking_an_alias_kicks_only_the_publisher_that_used_it() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        let aliased = test_session_with_alias(Some(23));
+        r.set_publisher(&e, Arc::clone(&aliased));
+        assert!(r.kick_publisher_alias(1, 23));
+        assert!(aliased.kick.load(Ordering::Relaxed));
+        let other = r.entry(2, "pub2");
+        let canonical = test_session_with_alias(None);
+        r.set_publisher(&other, Arc::clone(&canonical));
+        assert!(!r.kick_publisher_alias(2, 23));
+        assert!(!canonical.kick.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn kicking_a_player_key_marks_every_session_using_it() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        *e.state.write() = StreamState::Live;
+        let first = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        // A session that predates same-key replacement (or races it).
+        let second = Arc::new(PlayerSession {
+            stream_id: 1,
+            player_key: "pl".into(),
+            peer_ip: "10.0.0.3".parse().unwrap(),
+            started: Instant::now(),
+            latency_ms: 1000,
+            worker: 0,
+            bytes_sent: AtomicU64::new(0),
+            packets_dropped: AtomicU64::new(0),
+            kick: std::sync::atomic::AtomicBool::new(false),
+        });
+        e.players.write().insert(99, Arc::clone(&second));
+        let other = r
+            .add_player(&e, "other", "10.0.0.3".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(r.kick_player(1, "pl"));
+        assert!(first.kick.load(Ordering::Relaxed));
+        assert!(second.kick.load(Ordering::Relaxed));
+        assert!(
+            !other.kick.load(Ordering::Relaxed),
+            "another player key must stay connected"
+        );
+    }
+
+    #[test]
+    fn a_second_session_with_the_same_player_key_replaces_the_first() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        *e.state.write() = StreamState::Live;
+        let first = r
+            .add_player(&e, "pl", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        let second = r
+            .add_player(&e, "pl", "10.0.0.3".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(
+            first.kick.load(Ordering::Relaxed),
+            "the old session with the same key must be kicked"
+        );
+        assert!(!second.kick.load(Ordering::Relaxed));
+        assert_eq!(r.player_total(), 1, "one key must hold one slot");
+        assert_eq!(e.player_count(), 1);
+        assert!(e.has_player_key("pl"));
+        assert!(r.player_key_connected("pl"));
+    }
+
+    #[test]
+    fn removed_player_keys_are_kicked_while_kept_ones_stay() {
+        let r = registry();
+        let e = r.entry(1, "pub");
+        *e.state.write() = StreamState::Live;
+        let kept = r
+            .add_player(&e, "kept", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        let removed = r
+            .add_player(&e, "removed", "10.0.0.2".parse().unwrap(), 1000, 0, 4)
+            .unwrap();
+        assert!(r.kick_removed_players(1, &["kept".to_string()]));
+        assert!(removed.kick.load(Ordering::Relaxed));
+        assert!(
+            !kept.kick.load(Ordering::Relaxed),
+            "a kept player must stay connected"
+        );
     }
 
     #[test]
@@ -1038,6 +1432,8 @@ mod tests {
             started: Instant::now(),
             worker: 0,
             via_srtla: false,
+            publisher_alias_id: None,
+            passphrase_enc: None,
             bytes_received: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),

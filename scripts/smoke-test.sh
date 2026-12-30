@@ -109,6 +109,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_API/api/v1
 echo "== SIGTERM and graceful shutdown"
 START=$(date +%s%N)
 kill -TERM "$PID"
+echo "== draining probes during shutdown grace"
+DRAINING=0
+for _ in $(seq 1 40); do
+  code=$(curl -s -o "$WORK/draining.json" -w '%{http_code}' "http://127.0.0.1:$PORT_API/healthz" 2>/dev/null || true)
+  if [[ "$code" = "503" ]] && grep -q '"status":"draining"' "$WORK/draining.json" 2>/dev/null; then
+    DRAINING=1
+    break
+  fi
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.05
+done
+[[ "$DRAINING" = "1" ]] || {
+  echo "healthz did not report draining during shutdown grace"
+  cat "$WORK/draining.json" 2>/dev/null || true
+  exit 1
+}
 wait "$PID" || true
 END=$(date +%s%N)
 PID=

@@ -28,8 +28,11 @@ pub const DEFAULT_PENDING_GROUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// and matches what was measured on an existing receiver (about 11 s).
 pub const DEFAULT_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default bound on the number of groups.
+/// Default bound on the number of groups. A single source IP can own at most
+/// this many, so it cannot fill the whole group table and deny other senders.
 pub const DEFAULT_MAX_GROUPS: usize = 1024;
+/// Default per-source group quota (pending and established).
+pub const DEFAULT_MAX_GROUPS_PER_SOURCE: usize = 64;
 
 /// Default bound on links per group. The specification wants at least 8.
 pub const DEFAULT_MAX_LINKS_PER_GROUP: usize = 32;
@@ -58,6 +61,8 @@ pub struct Config {
     pub link_timeout: Duration,
     /// Hard bound on groups (pending and established together).
     pub max_groups: usize,
+    /// Hard bound on groups one source IP may own (pending and established).
+    pub max_groups_per_source: usize,
     /// Hard bound on links per group.
     pub max_links_per_group: usize,
     /// REG1 packets a new source IP may send at once. REG2 has its own budget,
@@ -78,6 +83,7 @@ impl Default for Config {
             pending_group_timeout: DEFAULT_PENDING_GROUP_TIMEOUT,
             link_timeout: DEFAULT_LINK_TIMEOUT,
             max_groups: DEFAULT_MAX_GROUPS,
+            max_groups_per_source: DEFAULT_MAX_GROUPS_PER_SOURCE,
             max_links_per_group: DEFAULT_MAX_LINKS_PER_GROUP,
             registration_burst: DEFAULT_REGISTRATION_BURST,
             registration_per_second: DEFAULT_REGISTRATION_PER_SECOND,
@@ -590,6 +596,8 @@ enum GroupState {
 /// One SRTLA group.
 #[derive(Debug)]
 struct Group {
+    /// The sender IP that created the group, for the per-source group quota.
+    source_ip: IpAddr,
     /// The sender's half of the group id, as sent in REG1.
     ///
     /// A REG2 must carry both halves. The receiver id travels in the clear to
@@ -1482,6 +1490,16 @@ impl Receiver {
             });
             return;
         }
+        // A source that already owns its quota of groups cannot create another.
+        if self
+            .groups
+            .values()
+            .filter(|group| group.source_ip == from.ip())
+            .count()
+            >= self.config.max_groups_per_source
+        {
+            return;
+        }
         if self.groups.len() >= self.config.max_groups {
             let victim = self
                 .groups
@@ -1509,6 +1527,7 @@ impl Receiver {
         self.groups.insert(
             key,
             Group {
+                source_ip: from.ip(),
                 sender_id: *sender_id,
                 receiver_id,
                 state: GroupState::Pending { deadline, from },
@@ -1572,6 +1591,20 @@ impl Receiver {
         let Some(group) = self.groups.get_mut(&key) else {
             return;
         };
+        // The first link (which becomes the primary uplink used for publisher
+        // authentication) must be the address that sent REG1, not a spoofed
+        // REG2 source. Later links may come from other addresses as usual.
+        if let GroupState::Pending {
+            from: pending_from, ..
+        } = group.state
+            && from != pending_from
+        {
+            actions.push(Action::Send {
+                to: from,
+                datagram: packet::REG_ERR.to_vec(),
+            });
+            return;
+        }
         if group.links.contains_key(&from) {
             actions.push(Action::Send {
                 to: from,
@@ -2300,6 +2333,30 @@ mod tests {
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].1, packet::REG_NGP.to_vec());
         assert_eq!(receiver.link_count(group), 1, "no second link may be added");
+    }
+
+    #[test]
+    fn reg_first_link_must_come_from_the_reg1_source() {
+        let (mut receiver, now) = harness();
+        let id = register_link(&mut receiver, addr(1), now);
+        let actions = join_link(&mut receiver, addr(2), &id, now);
+        let answers = sends(&actions);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].1, packet::REG_ERR.to_vec());
+        assert!(
+            receiver
+                .groups()
+                .iter()
+                .all(|g| receiver.link_count(*g) == 0),
+            "a spoofed REG2 source must not become the primary link"
+        );
+        let actions = join_link(&mut receiver, addr(1), &id, now);
+        assert!(
+            sends(&actions)
+                .iter()
+                .any(|(to, data)| *to == addr(1) && data == &packet::REG3.to_vec())
+        );
+        assert_eq!(receiver.link_count(only_group(&receiver)), 1);
     }
 
     #[test]
@@ -3076,6 +3133,32 @@ mod tests {
             assert!(receiver.groups.len() <= 4, "groups stay bounded");
         }
         assert_eq!(receiver.groups.len(), 4);
+    }
+
+    #[test]
+    fn reg_one_source_cannot_own_more_than_its_group_quota() {
+        let config = Config {
+            max_groups: 8,
+            max_groups_per_source: 2,
+            registration_burst: 100,
+            registration_per_second: 100,
+            ..Config::default()
+        };
+        let (mut receiver, now) = (Receiver::new(config), Instant::now());
+        let request = packet::reg1(&SENDER_ID, &[0u8; ID_LEN]);
+        let mut answered = 0;
+        for port in 1..=8 {
+            let actions = handle(&mut receiver, addr(port), &request, now);
+            if !sends(&actions).is_empty() {
+                answered += 1;
+            }
+        }
+        assert_eq!(answered, 2, "only the quota of REG1 gets a REG2");
+        assert_eq!(receiver.group_count(), 2);
+        // Another source still has its own quota.
+        let actions = handle(&mut receiver, addr6(9), &request, now);
+        assert_eq!(sends(&actions).len(), 1);
+        assert_eq!(receiver.group_count(), 3);
     }
 
     #[test]
