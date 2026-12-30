@@ -28,8 +28,9 @@ workflow publishes exactly that section as the release notes.
   a player key list and moving or deleting a player key disconnect the affected
   players; revoking a legacy publisher alias or changing or clearing a stream
   passphrase disconnects the publisher.
-- `database`: an SLS import with an ID that is a publisher on one stream and a
-  player on another is refused, also without `compatibility.legacy_publisher_aliases`.
+- `database`: an SLS import is refused when a publisher ID that is a valid stream
+  key is also a player ID on another stream, even with all `compatibility` options
+  off. A path-form ID such as `publish/shared` is still refused only with one on.
 
 ### Security
 
@@ -47,7 +48,9 @@ workflow publishes exactly that section as the release notes.
 
 - `server`: `/healthz` and `/readyz` keep answering `draining` during the
   shutdown grace period.
-- `database`: a refused SLS import leaves the old database unchanged.
+- `database`: an SLS import refused by the checks before it starts leaves the old
+  database unchanged. If a later step fails, restore the pre-import backup before
+  going back to the old server.
 - `api`: imported SLS API keys can be revoked, and their legacy access logs follow
   the configured retention. Over-long strings in access-log rows are cut.
 - `player`: players still connected when a stream's exit delay ends are disconnected.
