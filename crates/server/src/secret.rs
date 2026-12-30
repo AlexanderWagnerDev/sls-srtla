@@ -522,6 +522,22 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Characters after a known prefix from which a key counts as long.
+const LONG_KEY_CHARS: usize = 12;
+
+/// Whether a key is too long to be found by trying short names. Every generated
+/// key is; a key such as `myfeed` or `live_myfeed` is not.
+#[must_use]
+pub fn is_long(key: &str) -> bool {
+    [STATS_PREFIX, PUBLISHER_PREFIX, PLAYER_PREFIX, API_PREFIX]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+        .unwrap_or(key)
+        .chars()
+        .count()
+        >= LONG_KEY_CHARS
+}
+
 /// Mask a secret for logs: prefix plus a four-character hint only.
 ///
 /// `?key=...` in a URL, `Authorization` headers and SRT passphrases must never
@@ -592,6 +608,21 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_and_long_own_keys_are_long_and_short_names_are_not() {
+        for kind in [StreamKeyKind::Publisher, StreamKeyKind::Player] {
+            assert!(is_long(&generate_stream_key(kind).unwrap()));
+        }
+        for prefix in [STATS_PREFIX, API_PREFIX] {
+            assert!(is_long(&generate_key(hasher(), prefix).unwrap().plaintext));
+        }
+        assert!(is_long("abcdefghijkl"));
+        assert!(is_long("live_abcdefghijkl"));
+        for short in ["", "myfeed", "abcdefghijk", "live_abcdefghijk"] {
+            assert!(!is_long(short), "{short}");
+        }
+    }
 
     #[test]
     fn generated_keys_are_unique_and_long_enough() {

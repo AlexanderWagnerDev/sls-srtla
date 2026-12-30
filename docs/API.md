@@ -25,11 +25,12 @@ The first start prints an admin key to stderr, once. `database.admin_key_file`
 reads it from a file instead, for a secret mount.
 
 Ten failed authentications from one address within a minute block that address for
-a minute. The block refuses wrong keys only: a valid key keeps working, whether the
-server generated it or you chose it, so senders and players behind one mobile or
-shared address do not lock each other out. The block therefore does not protect a
-short key such as `myfeed` from being guessed; use a long one or let the server
-generate it. SRT handshakes, stats requests and API calls count separately, so an
+a minute. Valid keys with 12 or more characters (not counting a prefix
+such as `live_`) keep working during the block, whether the server generated them or
+you chose them, so senders and players behind one mobile or shared address do not
+lock each other out. A shorter key such as `myfeed` can be guessed: it works during a
+block only from an address where it worked in the last seven days, and since the last
+restart. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)
