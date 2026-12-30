@@ -171,6 +171,19 @@ fn assert_impairment(
     }
 }
 
+fn accept_one(listener: &Listener) -> Socket {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => return socket,
+            Err(e) if e.is(ffi::SRT_EASYNCRCV) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32, count: u32) {
     let _serial = SERIAL
         .lock()
@@ -198,16 +211,7 @@ fn receive_buffer_profile(bonded: bool, impairment: Impairment, latency_ms: i32,
         .unwrap();
     caller.connect(&relay.addr).unwrap();
     caller.set_bool(ffi::SRTO_SNDSYN, false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let receiver = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(e) if e.is(ffi::SRT_EASYNCRCV) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => panic!("accept failed: {e}"),
-        }
-    };
+    let receiver = accept_one(&listener);
     receiver.set_bool(ffi::SRTO_RCVSYN, false).unwrap();
     assert_eq!(receiver.get_int(ffi::SRTO_RCVLATENCY).unwrap(), latency_ms);
 

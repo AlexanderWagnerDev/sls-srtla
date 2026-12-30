@@ -303,31 +303,78 @@ fn collect_events(
 #[test]
 fn srtla_links_that_fall_silent_are_reported_down() {
     // The relay stops, the caller stays connected.
-    assert_link_events(Duration::from_secs(4), |relay, caller| {
+    let events = link_events(Duration::from_secs(4), 4, |server, relay, caller| {
         relay.finish();
-        Some(caller)
+        (server, caller)
     });
+    assert_links_went_up_and_down(&events);
 }
 
 #[test]
 fn srtla_links_are_reported_down_when_their_publisher_disconnects() {
     // The links stay registered and are far from their timeout.
-    assert_link_events(Duration::from_secs(120), |relay, caller| {
+    let events = link_events(Duration::from_secs(120), 4, |server, relay, caller| {
         drop(caller);
-        Some(relay)
+        (server, relay)
     });
+    assert_links_went_up_and_down(&events);
 }
 
-/// A real publisher over two links: both go up, and `stop` takes both down.
-/// What `stop` returns lives until all events arrived.
-fn assert_link_events<T>(
+#[test]
+fn a_server_shutdown_does_not_report_links_down() {
+    let events = link_events(Duration::from_secs(120), 3, |server, relay, caller| {
+        server.request_stop();
+        // The publisher is gone for longer than the link check needs.
+        drop(caller);
+        std::thread::sleep(Duration::from_millis(700));
+        server.shutdown();
+        relay
+    });
+    assert_eq!(
+        event_field(&events, "event"),
+        ["srtla.link.up", "srtla.link.up", "server.shutdown"]
+    );
+}
+
+fn event_field<'a>(events: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json::Value> {
+    events.iter().map(|event| &event[name]).collect()
+}
+
+fn assert_links_went_up_and_down(events: &[serde_json::Value]) {
+    assert_eq!(
+        event_field(events, "event"),
+        [
+            "srtla.link.up",
+            "srtla.link.up",
+            "srtla.link.down",
+            "srtla.link.down"
+        ]
+    );
+    let ids = event_field(events, "detail");
+    assert!(
+        ids.iter()
+            .all(|v| v.as_str().is_some_and(|id| id.len() == 8))
+    );
+    assert_ne!(ids[0], ids[1], "two links, two ids");
+    assert_eq!(ids[..2], ids[2..], "the same links go down");
+    for name in ["stream", "stream_id"] {
+        assert!(events.iter().all(|e| e[name] == events[0][name]));
+    }
+}
+
+/// The first `count` link and shutdown events of a server with a real publisher
+/// over two links, which `stop` ends. What `stop` returns lives until then.
+fn link_events<T>(
     link_timeout: Duration,
-    stop: impl FnOnce(relay::Relay, srt::Socket) -> T,
-) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    count: usize,
+    stop: impl FnOnce(server::runtime::Server, relay::Relay, srt::Socket) -> T,
+) -> Vec<serde_json::Value> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
-    let events = collect_events(listener, 4);
+    let events = collect_events(listener, count);
 
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = Store::open(&dir.path().join("l.db"), true, false, false, None).unwrap();
@@ -337,7 +384,7 @@ fn assert_link_events<T>(
     store
         .create_webhook(
             &hook_url,
-            &["srtla.link.up".to_string(), "srtla.link.down".to_string()],
+            &["srtla.link.up", "srtla.link.down", "server.shutdown"].map(String::from),
             None,
         )
         .unwrap();
@@ -376,34 +423,10 @@ fn assert_link_events<T>(
     caller.connect(&relay.addr).unwrap();
     // Long enough for the link check.
     std::thread::sleep(Duration::from_secs(1));
-    let _alive = stop(relay, caller);
+    let _alive = stop(server, relay, caller);
 
     let events = events.join().unwrap();
-    let field =
-        |name: &str| -> Vec<&serde_json::Value> { events.iter().map(|e| &e[name]).collect() };
-    assert_eq!(
-        field("event"),
-        [
-            "srtla.link.up",
-            "srtla.link.up",
-            "srtla.link.down",
-            "srtla.link.down"
-        ]
-    );
-    assert!(
-        field("stream").iter().all(|v| **v == "live_links"),
-        "{events:?}"
-    );
-    assert!(
-        field("stream_id").iter().all(|v| **v == stream_id),
-        "{events:?}"
-    );
-    let ids = field("detail");
-    assert!(
-        ids.iter()
-            .all(|v| v.as_str().is_some_and(|id| id.len() == 8))
-    );
-    assert_ne!(ids[0], ids[1], "two links, two ids");
-    assert_eq!(ids[..2], ids[2..], "the same links go down");
-    server.shutdown();
+    assert_eq!(events[0]["stream"], "live_links");
+    assert_eq!(events[0]["stream_id"], stream_id);
+    events
 }

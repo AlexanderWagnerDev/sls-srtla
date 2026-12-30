@@ -678,6 +678,8 @@ nothing arrived on a link for half of `srtla.receiver.link_timeout` (5 s by
 default; the link is `stale` in `stats.v1`), or when it is removed with its
 group. When the publisher disconnects, its links are reported down too, even if
 the sender keeps them open. A server shutdown sends no link events.
+Links are compared four times a second, so a change that is undone within that time,
+such as an immediate reconnect, sends nothing.
 
 Each delivery is a `POST` with a JSON body:
 

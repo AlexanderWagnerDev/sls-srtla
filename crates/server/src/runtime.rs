@@ -533,7 +533,12 @@ impl Server {
                         entry.publisher.read().as_ref().is_some_and(|p| p.via_srtla)
                     })
                 };
+                let draining = Arc::clone(&self.shared.draining);
                 let report = move |change: crate::srtla_glue::LinkChange| {
+                    // Shutdown closes the publishers first; that is no link event.
+                    if draining.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let kind = if change.up {
                         crate::webhooks::EventKind::SrtlaLinkUp
                     } else {
