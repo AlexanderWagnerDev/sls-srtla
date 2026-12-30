@@ -839,7 +839,7 @@ mod tests {
     use super::*;
 
     fn brute_force() -> crate::auth::BruteForce {
-        crate::auth::BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60))
+        crate::auth::BruteForce::standard()
     }
 
     #[test]

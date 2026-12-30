@@ -160,9 +160,9 @@ fn main() -> std::process::ExitCode {
     let auth = Arc::new(Auth::new(
         store.snapshot(),
         secrets,
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::standard(),
+        BruteForce::standard(),
+        BruteForce::standard(),
     ));
     let real_peer = server::srtla_glue::RealPeer::new();
 

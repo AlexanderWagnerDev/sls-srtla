@@ -36,9 +36,12 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: an HTTP connection without a request for 60 s is closed, and a request that
   takes longer than 30 s answers 408.
-- `auth`: while an address is blocked for wrong keys, valid keys with 12 or more
-  characters after the prefix keep working there. A shorter key keeps working if it
-  worked from that address in the last seven days.
+- `auth`: ten different wrong keys within ten minutes block an address for a minute,
+  instead of ten failed attempts within one minute. A device that repeats one
+  outdated key no longer blocks its address.
+- `auth`: while an address is blocked, valid keys with 12 or more characters after the
+  prefix keep working there. A shorter key keeps working if it worked from the same
+  network (IPv4 /24, IPv6 /48) in the last 30 days.
 - `api`: `/readyz` answers 503 while the SRTLA receiver does not work.
 
 ### Fixed

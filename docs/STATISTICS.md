@@ -334,8 +334,9 @@ HTTP/1.1 404 Not Found
 ```
 
 A 401 would confirm that a publisher exists, so the modern routes never send
-one. Ten failed stats keys from one address within a minute block that address
-for a minute; while blocked, it gets the same 404 even with the right key. Over
+one. Ten different wrong stats keys from one address within ten minutes block that
+address for a minute; while blocked, it gets the same 404 with a short valid key that
+is new to its network, see [`API.md`](API.md#authentication). Over
 `api.rate_limit_stats` (300 requests per minute per IP by default) the answer
 is 429 with `Retry-After: 1`, for modern and legacy stats requests alike (same
 per-IP bucket). Legacy `legacy_sls_1_5` invalid player/unsafe path answers 404 with

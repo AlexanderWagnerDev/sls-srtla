@@ -36,7 +36,8 @@ The design assumes:
 - Open an SRT handshake to either listener and be rejected. Brute-force attempts
   are counted per source IP and produce a temporary ban. Others
   can cause a ban on a shared or forged address, so a valid key passes it if it has
-  at least 12 characters after its prefix or if it already worked from that IP.
+  at least 12 characters after its prefix or if it already worked from that
+  network.
   Generated keys have at least 128 bits; a long key made of common words can
   still be guessed.
 - Reach the HTTP API and get 401, 404 or 429.

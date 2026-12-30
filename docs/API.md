@@ -24,12 +24,14 @@ once; that first use replaces the stored hash with the keyed one. Permissions ar
 The first start prints an admin key to stderr, once. `database.admin_key_file`
 reads it from a file instead, for a secret mount.
 
-Ten failed authentications from one address within a minute block that address for
-a minute. Valid keys with 12 or more characters (not counting a prefix
-such as `live_`) keep working during the block, whether the server generated them or
-you chose them, so senders and players behind one mobile or shared address do not
-lock each other out. A shorter key such as `myfeed` can be guessed: it works during a
-block only from an address where it worked in the last seven days, and since the last
+Ten different wrong keys from one address within ten minutes block that address for
+one minute. Until the ten minutes are over, each further wrong key blocks it again. A
+device that repeats one outdated key counts once and does not block its address.
+
+Valid keys with 12 or more characters (not counting a prefix such as `live_`) keep
+working during the block, whether the server generated them or you chose them. A
+shorter key such as `myfeed` can be guessed: it works during a block only from a
+network (IPv4 /24, IPv6 /48) where it worked in the last 30 days, and since the last
 restart. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
@@ -488,9 +490,9 @@ as sensitive.
 
 **Without a valid key the answer is 404 with the body `{"status":"error"}`,
 not 401.** A 401 would confirm that a publisher exists. A wrong key and an
-unknown stream are indistinguishable. Ten wrong keys from one address within a
-minute block it for a minute; a blocked address gets the same 404 even with the
-right key.
+unknown stream are indistinguishable. Too many wrong keys block the address
+for a minute ([Authentication](#authentication)); it then gets the same 404 with a
+short valid key that is new to its network.
 
 This deliberately differs from SLS, which serves `/stats` without authentication
 and returns the connected publisher for a player key. The modern routes have no
