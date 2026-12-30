@@ -31,8 +31,9 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: an HTTP connection without a request for 60 s is closed, and a request that
   takes longer than 30 s answers 408.
-- `auth`: a key that worked from an address in the last seven days keeps working
-  while that address is blocked for wrong keys.
+- `auth`: while an address is blocked for wrong keys, valid keys that the server
+  generated keep working there. A key you chose yourself keeps working if it worked
+  from that address in the last seven days.
 - `api`: `/readyz` answers 503 while the SRTLA receiver does not work.
 
 ### Fixed

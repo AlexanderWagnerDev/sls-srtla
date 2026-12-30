@@ -522,6 +522,25 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a key has the form this server generates: a known prefix and at least
+/// 128 bits of base32. Such a key cannot be found by guessing.
+#[must_use]
+pub fn has_generated_form(key: &str) -> bool {
+    const MIN_ENCODED: usize = 26;
+    let Some(encoded) = [STATS_PREFIX, PUBLISHER_PREFIX, PLAYER_PREFIX, API_PREFIX]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let all = |letters: std::ops::RangeInclusive<u8>| {
+        encoded
+            .bytes()
+            .all(|b| letters.contains(&b) || (b'2'..=b'7').contains(&b))
+    };
+    encoded.len() >= MIN_ENCODED && (all(b'a'..=b'z') || all(b'A'..=b'Z'))
+}
+
 /// Mask a secret for logs: prefix plus a four-character hint only.
 ///
 /// `?key=...` in a URL, `Authorization` headers and SRT passphrases must never
@@ -916,6 +935,26 @@ mod tests {
                 .unwrap_err()
                 .contains("decoded")
         );
+    }
+
+    #[test]
+    fn every_generated_key_is_recognised_and_own_keys_are_not() {
+        for kind in [StreamKeyKind::Publisher, StreamKeyKind::Player] {
+            assert!(has_generated_form(&generate_stream_key(kind).unwrap()));
+        }
+        for prefix in [STATS_PREFIX, API_PREFIX] {
+            let key = generate_key(hasher(), prefix).unwrap();
+            assert!(has_generated_form(&key.plaintext));
+        }
+        for own in [
+            "",
+            "live_",
+            "live_feed",
+            "myfeed",
+            "live_my-stream-with-a-long-name",
+        ] {
+            assert!(!has_generated_form(own), "{own}");
+        }
     }
 
     #[test]

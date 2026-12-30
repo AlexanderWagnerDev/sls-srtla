@@ -85,10 +85,11 @@ struct Failure {
 /// SRT handshakes, stats requests and API calls are counted separately: an
 /// attacker hammering one must not lock out a legitimate sender on another.
 ///
-/// A ban stops guessing, not a login that worked before: an address keeps access
-/// with the credential it used successfully in the last [`REMEMBER_LOGIN`]. Other
-/// people can cause failures on an address, through a shared proxy for example.
-/// Every other credential stays refused, so a ban still ends a guessing run.
+/// A ban stops guessing. Other people can cause failures on an address, behind
+/// carrier NAT or a proxy for example, so two valid credentials pass it: one the
+/// server generated, because it cannot be guessed, and one the address used
+/// successfully in the last [`REMEMBER_LOGIN`]. For any other credential the
+/// caller learns nothing during a ban, so a guessing run still ends.
 #[derive(Debug)]
 pub struct BruteForce {
     state: Mutex<Attempts>,
@@ -126,6 +127,11 @@ impl Attempts {
             .get(&credential)
             .and_then(|addresses| addresses.get(&ip))
             .is_some_and(|at| now.saturating_duration_since(*at) < REMEMBER_LOGIN)
+    }
+
+    /// Whether a valid `credential` may log in during a ban of `ip`.
+    fn passes_ban(&self, ip: IpAddr, credential: &str, hash: u64, now: Instant) -> bool {
+        secret::has_generated_form(credential) || self.remembers(ip, hash, now)
     }
 
     fn remember(&mut self, ip: IpAddr, credential: u64, now: Instant) {
@@ -188,25 +194,26 @@ impl BruteForce {
     }
 
     /// Whether the address may log in with this valid `credential` now: it is not
-    /// banned, or it used the same credential before.
+    /// banned, or the credential passes a ban.
     #[must_use]
     pub fn admits(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
         let state = self.state.lock();
-        !state.is_banned(ip, now) || state.remembers(ip, self.hasher.hash_one(credential), now)
+        !state.is_banned(ip, now)
+            || state.passes_ban(ip, credential, self.hasher.hash_one(credential), now)
     }
 
     /// Check the ban on a successful attempt with `credential`. Without a ban the
-    /// failure counter is cleared; a remembered login does not end a ban.
+    /// failure counter is cleared; a login during a ban does not end it.
     #[must_use]
     pub fn accept(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
-        let credential = self.hasher.hash_one(credential);
+        let hash = self.hasher.hash_one(credential);
         let mut state = self.state.lock();
         if !state.is_banned(ip, now) {
             state.failures.remove(&ip);
-        } else if !state.remembers(ip, credential, now) {
+        } else if !state.passes_ban(ip, credential, hash, now) {
             return false;
         }
-        state.remember(ip, credential, now);
+        state.remember(ip, hash, now);
         true
     }
 
@@ -789,6 +796,49 @@ mod tests {
             PublisherAuth::Banned,
             "the exemption belongs to the address that logged in"
         );
+    }
+
+    #[test]
+    fn a_generated_key_works_from_a_banned_address_it_never_used() {
+        let publisher = secret::generate_stream_key(secret::StreamKeyKind::Publisher).unwrap();
+        let player = secret::generate_stream_key(secret::StreamKeyKind::Player).unwrap();
+        let token = secret::generate_key(&hasher(), secret::API_PREFIX).unwrap();
+        let snapshot = AuthSnapshot::default()
+            .with_hasher(hasher())
+            .with_streams(vec![stream(1, &publisher, &[&player])])
+            .with_api_key(
+                token.hash_hex.clone(),
+                ApiKey {
+                    id: 7,
+                    name: "panel".into(),
+                    permissions: Permissions::Read,
+                    active: true,
+                    last_used: None,
+                },
+            );
+        let a = Auth {
+            snapshot: ArcSwap::new(Arc::new(snapshot)),
+            ..auth()
+        };
+        let now = Instant::now();
+        for _ in 0..4 {
+            let _ = a.publisher("wrong", ip(), now);
+            let _ = a.api("wrong", ip(), now);
+        }
+        let unknown = secret::generate_stream_key(secret::StreamKeyKind::Publisher).unwrap();
+        assert_eq!(a.publisher(&unknown, ip(), now), PublisherAuth::Banned);
+        assert!(matches!(
+            a.publisher(&publisher, ip(), now),
+            PublisherAuth::Accepted { .. }
+        ));
+        assert!(matches!(
+            a.player(&player, ip(), now),
+            PlayerAuth::Accepted { .. }
+        ));
+        assert!(matches!(
+            a.api(&token.plaintext, ip(), now),
+            ApiAuth::Accepted { .. }
+        ));
     }
 
     #[test]

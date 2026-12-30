@@ -25,8 +25,10 @@ The first start prints an admin key to stderr, once. `database.admin_key_file`
 reads it from a file instead, for a secret mount.
 
 Ten failed authentications from one address within a minute block that address for
-a minute. A key that worked from that address in the last seven days, and since the
-last restart, keeps working during the block; every other key is refused. SRT handshakes, stats requests and API calls count separately, so an
+a minute. Valid keys that the server generated keep working during the block, so
+senders and players behind one mobile or shared address do not lock each other out.
+A key you chose yourself may be guessable: it works during a block only from an
+address where it worked in the last seven days, and since the last restart. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)
