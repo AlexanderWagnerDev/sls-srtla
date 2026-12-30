@@ -11,23 +11,48 @@ workflow publishes exactly that section as the release notes.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-30
+
+### Added
+
+- `srtla`: `srtla.receiver.max_groups_per_source` (default 64) limits how many
+  SRTLA groups one source IP may own, pending and established together. A REG1
+  beyond it gets no answer. Raise it if more than 64 bonded senders share one
+  public address.
+
+### Changed
+
+- `player`: a player key has at most one live session per stream. A second
+  connection with the same key replaces the first; give every player its own key.
+- `api`: revoking a credential now also ends the sessions that use it. Replacing
+  a player key list and moving or deleting a player key disconnect the affected
+  players; revoking a legacy publisher alias or changing or clearing a stream
+  passphrase disconnects the publisher.
+- `database`: an SLS import with an ID that is a publisher on one stream and a
+  player on another is refused, also without `compatibility.legacy_publisher_aliases`.
+
+### Security
+
+- `database`: new databases and pre-import backups are readable only by their
+  owner on Unix.
+- `server`: a key read from `database.admin_key_file` is no longer printed at
+  startup.
+- `auth`: a successful login rechecks a ban that a concurrent request set.
+- `srtla`: the first link of a pending group must come from the address that sent
+  its REG1.
+- `ingest`: pending handshake results are capped per source address, and accepted
+  publisher handshakes that are not registered yet are bounded.
+
 ### Fixed
 
-- Shutdown keeps `/healthz` and `/readyz` reporting `draining` during the grace
-  period; refused SLS imports and cross-role SLS credentials leave the database
-  clean; new databases and pre-import backups are owner-only on Unix; player
-  revocation and exit-delay cleanup, publisher handshakes, SRTLA group quotas
-  and link source validation, audit-log limits, deleted webhook deliveries,
-  media key lookups, pinned CI tool installs and Android staging names are
-  hardened. Configuration adds `srtla.receiver.max_groups_per_source` (default
-  64) and rejects cross-role SLS import conflicts even without compatibility
-  aliases. An `admin_key_file` key is no longer printed; replacing a player key
-  list, moving or deleting a key, revoking a legacy publisher alias and changing
-  a stream passphrase close affected live sessions; a second connection with one
-  player key replaces the first; imported SLS API keys can be revoked and their
-  legacy access logs follow retention; closed SRTLA groups clear their stream
-  binding; successful logins recheck a concurrent ban; pending handshake results
-  are capped per source address.
+- `server`: `/healthz` and `/readyz` keep answering `draining` during the
+  shutdown grace period.
+- `database`: a refused SLS import leaves the old database unchanged.
+- `api`: imported SLS API keys can be revoked, and their legacy access logs follow
+  the configured retention. Over-long strings in access-log rows are cut.
+- `player`: players still connected when a stream's exit delay ends are disconnected.
+- `webhooks`: a deleted webhook gets no further queued deliveries.
+- `srtla`: a closed group no longer stays bound to its stream in the status.
 - `srtla`: the registration rate limit now covers every REG1 and REG2 from a
   source IP, also when the answer is REG_ERR or REG_NGP (`SEC-06`). REG2 has its
   own budget, eight times `reg_burst` and `reg_per_sec`.
@@ -601,7 +626,8 @@ See `docs/IMPLEMENTATION-STATUS.md` for what is measured and what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the
   reordering measurement are still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.2...v0.1.3
