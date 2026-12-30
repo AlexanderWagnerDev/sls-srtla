@@ -211,6 +211,9 @@ RUST_LOG=server=debug,libsrt=debug  # libsrt internals, very loud
 RUST_LOG=server::worker=trace       # per-socket detail
 ```
 
+Client addresses appear as [`privacy.ip_addresses`](CONFIGURATION.md#privacy) says.
+libsrt's own lines are an exception: with `debug` they contain full addresses.
+
 Keys are never logged in full; at most a masked form such as `play_abcd…` appears. A stats key in a query string and every credential path
 under `/stats/` are stripped before the line is written, so
 `GET /stats?key=sts_…`, `GET /stats/play_feed1` and
@@ -231,7 +234,7 @@ The SRT rejection reason carries an HTTP-like status:
 | 403 | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, a player key used on the ingest port, or a stream without a passphrase while `ingest.allow_unencrypted` is `false` and `ingest.passphrase` is unset (the log says so). |
 | 404 | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting). |
 | 409 | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address). |
-| 429 | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban (ten wrong keys from one address in a minute, for a minute; a key the server generated always works, an own key if it worked from there before). |
+| 429 | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban (ten wrong keys from one address in a minute, for a minute; a valid key still works). |
 | 503 | A passphrase is configured but the encryption key is missing. The server also logs an error then. |
 
 A player that keeps retrying an offline stream produces one 404 per attempt.

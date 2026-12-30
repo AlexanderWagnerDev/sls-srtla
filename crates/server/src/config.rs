@@ -8,7 +8,7 @@
 //! silent fallback (`NFR-03`).
 
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ pub struct Config {
     pub server: ServerConfig,
     /// Bitrate and player limits applied to every stream unless overridden.
     pub limits: LimitsConfig,
+    /// How much of addresses and keys is shown.
+    pub privacy: PrivacyConfig,
     /// Optional compatibility with legacy publisher stream IDs.
     pub compatibility: CompatibilityConfig,
 }
@@ -44,6 +46,7 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
             limits: LimitsConfig::default(),
+            privacy: PrivacyConfig::default(),
             compatibility: CompatibilityConfig::default(),
         }
     }
@@ -448,6 +451,66 @@ impl Default for ServerConfig {
     }
 }
 
+/// How much of client addresses and stream keys the server shows.
+///
+/// Reloadable. Only for output: authentication, bans, rate limits and the
+/// takeover check always use the full values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrivacyConfig {
+    /// Client addresses in the API, the log and the stored access log.
+    pub ip_addresses: IpDisplay,
+    /// Publisher and player keys for `read` API keys and in webhooks. `write` and
+    /// `admin` keys always see them in full, the log never does.
+    pub keys: KeyDisplay,
+}
+
+/// How a publisher or player key is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyDisplay {
+    /// `live_abcd…`
+    #[default]
+    Masked,
+    /// The whole key. Whoever reads it can publish or play.
+    Full,
+}
+
+/// How much of a client IP address is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpDisplay {
+    /// `100.100.100.6`
+    #[default]
+    Full,
+    /// `100.100.100.0`; an IPv6 address keeps its first 48 bits.
+    HideLast,
+    /// `100.100.0.0`; an IPv6 address keeps its first 32 bits.
+    HideLastTwo,
+}
+
+impl IpDisplay {
+    /// The address to show for `ip`.
+    #[must_use]
+    pub fn apply(self, ip: IpAddr) -> IpAddr {
+        let (v4_bits, v6_bits) = match self {
+            Self::Full => return ip,
+            Self::HideLast => (24, 48),
+            Self::HideLastTwo => (16, 32),
+        };
+        // An IPv4 client of a dual-stack listener arrives as `::ffff:a.b.c.d`,
+        // where the first 48 bits say nothing.
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from_bits(
+                v4.to_bits() & (u32::MAX << (32 - v4_bits)),
+            )),
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(
+                v6.to_bits() & (u128::MAX << (128 - v6_bits)),
+            )),
+        }
+    }
+}
+
 /// Defaults for per-stream limits.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -734,6 +797,32 @@ mod tests {
             assert_eq!(cfg.ingest.latency_ms, 120);
             assert_eq!(cfg.server.publisher_exit_delay, Duration::from_secs(60));
             assert_eq!(cfg.server.idle_streams_timeout, Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn privacy_defaults_and_values() {
+        let default = toml::from_str::<Config>("").unwrap().privacy;
+        assert_eq!(default.ip_addresses, IpDisplay::Full);
+        assert_eq!(default.keys, KeyDisplay::Masked);
+        let set = "[privacy]\nip_addresses = \"hide_last_two\"\nkeys = \"full\"\n";
+        let set = toml::from_str::<Config>(set).unwrap().privacy;
+        assert_eq!(set.ip_addresses, IpDisplay::HideLastTwo);
+        assert_eq!(set.keys, KeyDisplay::Full);
+        assert!(toml::from_str::<Config>("[privacy]\nip_addresses = \"none\"\n").is_err());
+    }
+
+    #[test]
+    fn a_shown_address_loses_its_last_parts() {
+        for (ip, last, last_two) in [
+            ("100.100.100.6", "100.100.100.0", "100.100.0.0"),
+            ("::ffff:100.100.100.6", "100.100.100.0", "100.100.0.0"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1::", "2001:db8::"),
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(IpDisplay::Full.apply(ip), ip);
+            assert_eq!(IpDisplay::HideLast.apply(ip).to_string(), last);
+            assert_eq!(IpDisplay::HideLastTwo.apply(ip).to_string(), last_two);
         }
     }
 

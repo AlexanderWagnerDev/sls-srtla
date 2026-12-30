@@ -178,7 +178,7 @@ impl PublisherGate {
                 if self.require_stream_passphrase && passphrase.is_none() {
                     tracing::warn!(
                         stream = stream.id,
-                        peer = %peer_ip,
+                        peer = %self.registry.shown_ip(peer_ip),
                         "rejecting publisher: ingest.allow_unencrypted is false and neither \
                          the stream nor the listener has a passphrase"
                     );
@@ -293,9 +293,11 @@ impl Ingest {
         // Keyed by socket, not by order: libsrt may run several hooks before an
         // accept returns, and may refuse a handshake after its hook accepted it.
         let hook_gate = Arc::clone(&gate);
-        let pending =
-            crate::handshake::install_hook(&mut listener, move |info| hook_gate.authenticate(info))
-                .inspect_err(|e| tracing::error!(error = %e, "SRT listen callback failed"))?;
+        let hook_registry = Arc::clone(&gate.registry);
+        let pending = crate::handshake::install_hook(&mut listener, hook_registry, move |info| {
+            hook_gate.authenticate(info)
+        })
+        .inspect_err(|e| tracing::error!(error = %e, "SRT listen callback failed"))?;
         listener
             .listen(backlog)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "SRT listen failed"))?;
@@ -350,7 +352,7 @@ impl Ingest {
                     accepted.negotiated_latency_ms = Some(ms);
                     if self.max_latency_ms > 0 && ms > self.max_latency_ms {
                         tracing::warn!(
-                            peer = %accepted.peer_ip,
+                            peer = %self.gate.registry.shown_ip(accepted.peer_ip),
                             latency_ms = ms,
                             max_latency_ms = self.max_latency_ms,
                             "rejecting publisher: latency {ms} ms exceeds maximum {} ms",
@@ -362,7 +364,7 @@ impl Ingest {
                     }
                     if ms > self.buffer_latency_ms {
                         tracing::warn!(
-                            peer = %accepted.peer_ip,
+                            peer = %self.gate.registry.shown_ip(accepted.peer_ip),
                             latency_ms = ms,
                             buffer_latency_ms = self.buffer_latency_ms,
                             "publisher latency {ms} ms exceeds the {} ms the receive buffer is \
@@ -373,7 +375,7 @@ impl Ingest {
                 }
                 Err(e) => {
                     tracing::debug!(
-                        peer = %accepted.peer_ip,
+                        peer = %self.gate.registry.shown_ip(accepted.peer_ip),
                         error = %e,
                         "could not read the negotiated latency; accepting"
                     );
@@ -381,7 +383,7 @@ impl Ingest {
             }
             if !publisher_still_current(&self.gate.auth.snapshot(), &accepted) {
                 tracing::info!(
-                    peer = %accepted.peer_ip,
+                    peer = %self.gate.registry.shown_ip(accepted.peer_ip),
                     stream = accepted.stream.id,
                     "publisher credential changed before accept; closing the connection"
                 );
@@ -488,7 +490,7 @@ pub fn hand_off(
     // recheck and this insertion; recheck the inserted session and drop it.
     if !publisher_still_current(&auth.snapshot(), accepted) {
         tracing::info!(
-            peer = %accepted.peer_ip,
+            peer = %registry.shown_ip(accepted.peer_ip),
             stream = accepted.stream.id,
             "publisher credential changed during hand-off; closing the connection"
         );

@@ -88,8 +88,8 @@ pub struct Event {
     pub event: String,
     /// Unix seconds.
     pub timestamp: u64,
-    /// The publisher key, masked: it is a credential and webhooks use plain HTTP.
-    /// `stream_id` identifies the stream.
+    /// The publisher key, masked unless `privacy.keys` is `full`: it is a
+    /// credential and webhooks use plain HTTP. `stream_id` identifies the stream.
     pub stream: Option<String>,
     pub stream_id: Option<i64>,
     pub peer: Option<String>,
@@ -99,13 +99,24 @@ pub struct Event {
 impl Event {
     /// Build an event with the current time for the stream of `publisher_key`.
     #[must_use]
-    pub fn new(kind: EventKind, publisher_key: Option<String>, stream_id: Option<i64>) -> Self {
+    pub fn new(
+        kind: EventKind,
+        publisher_key: Option<String>,
+        stream_id: Option<i64>,
+        full_key: bool,
+    ) -> Self {
         Self {
             event: kind.as_str().to_string(),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
-            stream: publisher_key.as_deref().map(crate::secret::redact),
+            stream: publisher_key.map(|key| {
+                if full_key {
+                    key
+                } else {
+                    crate::secret::redact(&key)
+                }
+            }),
             stream_id,
             peer: None,
             detail: None,
@@ -226,8 +237,17 @@ mod tests {
     }
 
     #[test]
-    fn an_event_carries_the_publisher_key_only_masked() {
-        let event = Event::new(EventKind::StreamLive, Some("live_abcdefgh".into()), Some(3));
+    fn an_event_carries_the_publisher_key_masked_unless_configured() {
+        let event = |full_key| {
+            Event::new(
+                EventKind::StreamLive,
+                Some("live_abcdefgh".into()),
+                Some(3),
+                full_key,
+            )
+        };
+        assert_eq!(event(true).stream.as_deref(), Some("live_abcdefgh"));
+        let event = event(false);
         assert_eq!(event.stream.as_deref(), Some("live_abcd…"));
         assert_eq!(event.stream_id, Some(3));
     }
@@ -262,7 +282,7 @@ mod tests {
     fn backoff_grows_and_is_capped() {
         let make = |attempts| Delivery {
             subscription_id: 1,
-            event: Event::new(EventKind::StreamLive, None, None),
+            event: Event::new(EventKind::StreamLive, None, None, false),
             body: Vec::new(),
             url: String::new(),
             secret: None,

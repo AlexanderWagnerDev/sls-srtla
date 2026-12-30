@@ -364,7 +364,7 @@ async fn record_access(
             let mut row = AccessRow::now(
                 crate::secret::redacted_url(&path).to_owned(),
                 method,
-                ip,
+                state.shared.registry.shown_ip(ip),
                 response.status().as_u16(),
             );
             row.api_key_id = api_key_id;
@@ -485,14 +485,16 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 #[derive(Debug, Clone, Copy)]
 struct Caller {
     key_id: i64,
-    permissions: Permissions,
+    /// Sees publisher and player keys in full.
+    full_keys: bool,
 }
 
 impl Caller {
     /// A publisher or player key as this caller may see it. Whoever has one can
-    /// publish or play, so a `read` key gets it masked.
+    /// publish or play, so a `read` key gets it masked unless `privacy.keys` is
+    /// `full`.
     fn stream_key(&self, key: &str) -> String {
-        if self.permissions.allows(Permissions::Write) {
+        if self.full_keys {
             key.to_owned()
         } else {
             crate::secret::redact(key)
@@ -534,7 +536,8 @@ fn authenticate(
             state.shared.store.api_key_used(key_id, Instant::now());
             Ok(Caller {
                 key_id,
-                permissions,
+                full_keys: permissions.allows(Permissions::Write)
+                    || state.shared.registry.shows_full_keys(),
             })
         }
         crate::auth::ApiAuth::Invalid => Err(Problem::unauthorized()),
@@ -2003,16 +2006,20 @@ async fn list_sessions(
             .registry
             .all()
             .into_iter()
-            .map(|e| session_view(&e, &caller))
+            .map(|e| session_view(&e, &caller, &state.shared.registry))
             .collect(),
     ))
 }
 
-fn session_view(e: &Arc<crate::registry::StreamEntry>, caller: &Caller) -> SessionView {
+fn session_view(
+    e: &Arc<crate::registry::StreamEntry>,
+    caller: &Caller,
+    registry: &crate::registry::Registry,
+) -> SessionView {
     let publisher = e.publisher.read().as_ref().map(|p| PublisherView {
         stream_id: p.stream_id,
         publisher_key: caller.stream_key(&p.publisher_key),
-        peer_ip: p.peer_ip.to_string(),
+        peer_ip: registry.shown_ip(p.peer_ip).to_string(),
         uptime_s: p.uptime().as_secs(),
         worker: p.worker,
         bytes_received: p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
@@ -2025,7 +2032,7 @@ fn session_view(e: &Arc<crate::registry::StreamEntry>, caller: &Caller) -> Sessi
             id: *id,
             stream_id: p.stream_id,
             player_key: caller.stream_key(&p.player_key),
-            peer_ip: p.peer_ip.to_string(),
+            peer_ip: registry.shown_ip(p.peer_ip).to_string(),
             uptime_s: p.uptime().as_secs(),
             latency_ms: p.latency_ms,
             bytes_sent: p.bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
@@ -2054,7 +2061,7 @@ async fn get_session(
         .registry
         .get(id)
         .ok_or_else(|| Problem::not_found("session"))?;
-    Ok(Json(session_view(&entry, &caller)))
+    Ok(Json(session_view(&entry, &caller, &state.shared.registry)))
 }
 
 async fn kick_session(
@@ -3370,6 +3377,64 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_privacy_settings_apply_to_sessions_streams_and_the_access_log() {
+        let (app, shared, admin, _dir) = app();
+        let (id, _) = shared
+            .store
+            .create_stream("live_abcdefgh", None, None, None, 1, None, None)
+            .unwrap();
+        let (_, read) = shared
+            .store
+            .create_api_key("test", Permissions::Read)
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_abcdefgh");
+        shared.registry.set_publisher(
+            &entry,
+            test_publisher_session(id, "live_abcdefgh", None, None),
+        );
+        let get = |path: String, token: &str| {
+            let request = Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"));
+            call(&app, with_conn(request))
+        };
+        let session = || format!("/api/v1/sessions/{id}");
+        let full_ip = entry.publisher.read().as_ref().unwrap().peer_ip.to_string();
+        assert!(get(session(), &admin).await.1.contains(&full_ip));
+
+        shared.registry.set_privacy(crate::config::PrivacyConfig {
+            ip_addresses: crate::config::IpDisplay::HideLastTwo,
+            keys: crate::config::KeyDisplay::Full,
+        });
+        for path in [session(), "/api/v1/sessions".to_string()] {
+            let (_, body) = get(path, &admin).await;
+            assert!(!body.contains(&full_ip), "{body}");
+            assert!(body.contains(".0.0\""), "{body}");
+        }
+        for path in [session(), format!("/api/v1/streams/{id}")] {
+            let (_, body) = get(path, &read.plaintext).await;
+            assert!(body.contains("live_abcdefgh"), "{body}");
+        }
+
+        shared.store.audit().flush();
+        let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT ip_address FROM access_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.ends_with(".0.0"), "{stored}");
+        assert_eq!(
+            entry.publisher.read().as_ref().unwrap().peer_ip.to_string(),
+            full_ip,
+            "the takeover check keeps the full address"
+        );
     }
 
     #[tokio::test]

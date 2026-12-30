@@ -237,9 +237,11 @@ impl Egress {
         // Keyed by socket, not by order: libsrt may run several hooks before an
         // accept returns, and may refuse a handshake after its hook accepted it.
         let hook_gate = Arc::clone(&gate);
-        let pending =
-            crate::handshake::install_hook(&mut listener, move |info| hook_gate.authenticate(info))
-                .inspect_err(|e| tracing::error!(error = %e, "egress listen callback failed"))?;
+        let hook_registry = Arc::clone(&gate.registry);
+        let pending = crate::handshake::install_hook(&mut listener, hook_registry, move |info| {
+            hook_gate.authenticate(info)
+        })
+        .inspect_err(|e| tracing::error!(error = %e, "egress listen callback failed"))?;
         listener
             .listen(backlog)
             .inspect_err(|e| tracing::error!(%addr, error = %e, "egress listen failed"))?;

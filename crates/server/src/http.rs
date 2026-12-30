@@ -124,6 +124,7 @@ async fn serve_with(shared: Arc<Shared>, listener: TcpListener, idle_timeout: Du
     }
     let connections = Connections::new(max);
     let api_runtime = Arc::clone(&shared.api_runtime);
+    let registry = Arc::clone(&shared.registry);
     let mut services =
         crate::api::router(shared).into_make_service_with_connect_info::<SocketAddr>();
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -148,7 +149,7 @@ async fn serve_with(shared: Arc<Shared>, listener: TcpListener, idle_timeout: Du
             if refused_logged.is_none_or(|at| at.elapsed() >= REFUSED_LOG_EVERY) {
                 refused_logged = Some(Instant::now());
                 tracing::warn!(
-                    peer = %peer.ip(),
+                    peer = %registry.shown_ip(peer.ip()),
                     max_connections = max,
                     "refusing HTTP connections: too many are open"
                 );

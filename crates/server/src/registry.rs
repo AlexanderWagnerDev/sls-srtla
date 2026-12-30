@@ -10,6 +10,7 @@
 //! reconnect seamless: players stay connected for `publisher_exit_delay` after the
 //! publisher leaves, so a new publisher takes over the same player sockets.
 
+use crate::config::{KeyDisplay, PrivacyConfig};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -185,6 +186,8 @@ pub struct Registry {
     /// `server.publisher_exit_delay` and `server.idle_streams_timeout`, read
     /// together so a SIGHUP cannot mix an old and a new value; reloadable.
     timers: RwLock<(Duration, Duration)>,
+    /// The `[privacy]` section; reloadable.
+    privacy: RwLock<PrivacyConfig>,
     /// Called on every state transition a webhook cares about.
     ///
     /// The registry does not know about webhooks; the server installs a callback.
@@ -231,6 +234,7 @@ impl Registry {
             max_players_total: limit_or_unlimited(max_players_total),
             max_sessions_per_player_key: DEFAULT_SESSIONS_PER_PLAYER_KEY,
             timers: RwLock::new((publisher_exit_delay, idle_timeout)),
+            privacy: RwLock::new(PrivacyConfig::default()),
             on_transition: parking_lot::Mutex::new(None),
             slots: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -742,6 +746,23 @@ impl Registry {
     /// (`docs/CONFIGURATION.md` › Reloading with `SIGHUP`).
     pub fn set_timers(&self, publisher_exit_delay: Duration, idle_timeout: Duration) {
         *self.timers.write() = (publisher_exit_delay, idle_timeout);
+    }
+
+    /// Set how much of addresses and keys is shown, at start and on `SIGHUP`.
+    pub fn set_privacy(&self, privacy: PrivacyConfig) {
+        *self.privacy.write() = privacy;
+    }
+
+    /// Whether `read` API keys and webhooks get stream keys in full.
+    #[must_use]
+    pub fn shows_full_keys(&self) -> bool {
+        self.privacy.read().keys == KeyDisplay::Full
+    }
+
+    /// The form of a client address for the API, the log and the access log.
+    #[must_use]
+    pub fn shown_ip(&self, ip: IpAddr) -> IpAddr {
+        self.privacy.read().ip_addresses.apply(ip)
     }
 
     /// Kick every player of a stream and the publisher.

@@ -234,6 +234,7 @@ next request. A request that takes longer than 30 s, its body included, answers 
   `api.player_key_as_stats_key`
 - the auth snapshot, so a stream or key added by another process becomes visible
 - `server.publisher_exit_delay`, `server.idle_streams_timeout` on the next transition
+- `privacy.ip_addresses`, `privacy.keys`
 
 These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
@@ -295,6 +296,21 @@ that would invalidate them all.
 
 Which publisher may replace a live one is set per stream, through the stream
 API (see `docs/API.md`): never, from the same source address, or always.
+
+## `[privacy]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ip_addresses` | `"full"` | How client addresses appear in the API (`peer_ip`), the log and the stored access log. `"full"`: `100.100.100.6`. `"hide_last"`: `100.100.100.0`. `"hide_last_two"`: `100.100.0.0`. An IPv6 address keeps its first 48 or 32 bits. |
+| `keys` | `"masked"` | How publisher and player keys appear for `read` API keys and in webhooks: `"masked"` (`live_abcd…`) or `"full"`. Whoever sees a full key can publish or play. `write` and `admin` keys always see them in full, the log never does. |
+
+Both change only what is shown. Bans, rate limits and the takeover policy use the
+full address, which stays in memory while it is needed. Access log rows that are
+already stored keep their address until `database.access_log_retention_days`
+removes them. libsrt's own log lines at `debug` level contain full addresses.
+
+Shortened addresses and a short retention reduce the personal data you store. They
+do not make a setup compliant with the GDPR by themselves.
 
 ## `[compatibility]`
 

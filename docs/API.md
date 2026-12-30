@@ -25,10 +25,11 @@ The first start prints an admin key to stderr, once. `database.admin_key_file`
 reads it from a file instead, for a secret mount.
 
 Ten failed authentications from one address within a minute block that address for
-a minute. Valid keys that the server generated keep working during the block, so
-senders and players behind one mobile or shared address do not lock each other out.
-A key you chose yourself may be guessable: it works during a block only from an
-address where it worked in the last seven days, and since the last restart. SRT handshakes, stats requests and API calls count separately, so an
+a minute. The block refuses wrong keys only: a valid key keeps working, whether the
+server generated it or you chose it, so senders and players behind one mobile or
+shared address do not lock each other out. The block therefore does not protect a
+short key such as `myfeed` from being guessed; use a long one or let the server
+generate it. SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)
@@ -134,7 +135,8 @@ gives the same hint for each player's own stats key.
 
 A caller with a `read` key gets every `publisher_key` and `player_key` masked, as
 in `live_hsgi…`, here and under [sessions](#sessions): whoever has the full key can
-publish or play. `write` and `admin` keys see them in full. Identify a stream by its
+publish or play. `write` and `admin` keys see them in full. [`privacy.keys`](CONFIGURATION.md#privacy)
+`= "full"` shows them in full to `read` keys too. Identify a stream by its
 `id`, not by its key.
 
 ### `POST /api/v1/streams`
@@ -381,6 +383,7 @@ Requires `read`. Every stream the server currently knows at runtime.
 
 Keys are masked for a `read` caller, as in the stream list. The responses contain
 client IP addresses, so give `read` keys only to tools that need them.
+[`privacy.ip_addresses`](CONFIGURATION.md#privacy) shortens them.
 
 ### `GET /api/v1/sessions/{id}`
 
@@ -700,7 +703,7 @@ Each delivery is a `POST` with a JSON body:
 |---|---|
 | `event` | The event name. |
 | `timestamp` | Unix seconds when the event happened. |
-| `stream` | The publisher key, masked; `null` for `server.shutdown`. Use `stream_id` to identify the stream. |
+| `stream` | The publisher key, masked unless [`privacy.keys`](CONFIGURATION.md#privacy) is `"full"`; `null` for `server.shutdown`. Use `stream_id` to identify the stream. |
 | `stream_id` | The stream id; `null` for `server.shutdown`. |
 | `peer` | Reserved, currently always `null`. |
 | `detail` | The `link_id` from `stats.v1` for `srtla.link.up` and `srtla.link.down`, otherwise `null`. |

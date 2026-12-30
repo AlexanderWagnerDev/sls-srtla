@@ -82,6 +82,7 @@ check_struct_keys DatabaseConfig path create_if_missing import_sls \
 check_struct_keys ServerConfig shutdown_grace worker_threads control_threads \
   publisher_exit_delay idle_streams_timeout webhook_queue
 check_struct_keys LimitsConfig max_bitrate_kbps bitrate_window bitrate_action
+check_struct_keys PrivacyConfig ip_addresses keys
 check_struct_keys CompatibilityConfig legacy_publisher_aliases legacy_stats_mode
 
 # limits.takeover was removed: the policy is per stream, set through the API.
@@ -114,6 +115,7 @@ top = {
     "database": "DatabaseConfig",
     "server": "ServerConfig",
     "limits": "LimitsConfig",
+    "privacy": "PrivacyConfig",
     "compatibility": "CompatibilityConfig",
 }
 errors = []

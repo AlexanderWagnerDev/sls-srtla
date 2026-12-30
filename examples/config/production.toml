@@ -107,6 +107,13 @@ max_bitrate_kbps = 0
 bitrate_window = "5s"
 bitrate_action = "warn"
 
+[privacy]
+# Client addresses in the API, the log and the access log: "full" (100.100.100.6),
+# "hide_last" (100.100.100.0) or "hide_last_two" (100.100.0.0).
+ip_addresses = "full"
+# Publisher and player keys for read API keys and in webhooks: "masked" or "full".
+keys = "masked"
+
 [compatibility]
 # Accept stored legacy path-based publisher aliases as alternate credentials for
 # canonical streams. Off by default; changing it requires a restart. Alias CRUD

@@ -34,9 +34,10 @@ The design assumes:
   keepalives from registered links, and ACKs to registered links; everything else
   is dropped with a counter.
 - Open an SRT handshake to either listener and be rejected. Brute-force attempts
-  are counted per source IP and produce a temporary ban. A valid key passes the
-  ban if the server generated it (128 bits or more, so it cannot be guessed) or if it
-  already worked from that IP.
+  are counted per source IP and produce a temporary ban. The ban
+  applies to wrong keys only, because others can cause it on a shared or forged
+  address. A short key you chose yourself can therefore be guessed; generated
+  keys have at least 128 bits.
 - Reach the HTTP API and get 401, 404 or 429.
 
 ### What an attacker cannot do

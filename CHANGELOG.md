@@ -15,9 +15,9 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: a `read` API key gets publisher and player keys only masked
   (`live_abcd…`) from `/api/v1/streams` and `/api/v1/sessions`. A tool that needs
-  the full keys needs a `write` key.
+  the full keys needs a `write` key, or set `privacy.keys = "full"`.
 - `webhooks`: the `stream` field carries the publisher key masked. Identify the
-  stream by `stream_id`, which is unchanged.
+  stream by `stream_id`, which is unchanged, or set `privacy.keys = "full"`.
 - `ingest`: with `ingest.allow_unencrypted = false` and no `ingest.passphrase`, a
   publisher of a stream without a passphrase is refused, as documented. Give the
   stream a passphrase or set `ingest.passphrase`.
@@ -26,14 +26,17 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: `api.max_connections` limits the open HTTP connections. The default `0`
   takes half of the process's open file limit.
+- `privacy`: `privacy.ip_addresses` shortens client addresses in the API, the log and
+  the access log to `100.100.100.0` (`"hide_last"`) or `100.100.0.0`
+  (`"hide_last_two"`). The default `"full"` shows them as before.
+- `privacy`: `privacy.keys = "full"` shows publisher and player keys in full to
+  `read` API keys and in webhooks. The default is `"masked"`.
 
 ### Changed
 
 - `api`: an HTTP connection without a request for 60 s is closed, and a request that
   takes longer than 30 s answers 408.
-- `auth`: while an address is blocked for wrong keys, valid keys that the server
-  generated keep working there. A key you chose yourself keeps working if it worked
-  from that address in the last seven days.
+- `auth`: while an address is blocked for wrong keys, valid keys keep working there.
 - `api`: `/readyz` answers 503 while the SRTLA receiver does not work.
 
 ### Fixed
