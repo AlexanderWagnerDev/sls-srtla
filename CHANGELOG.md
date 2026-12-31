@@ -37,7 +37,8 @@ the release notes.
 
 ### Changed
 
-- `api`: an idle HTTP connection is closed, and a request that takes too long answers 408.
+- `api`: an HTTP connection that is idle or whose client does not read the response is closed, and a
+  request that takes too long answers 408.
 - `auth`: ten different wrong keys within ten minutes block an address for a minute, instead of ten
   failed attempts within one minute. A device that repeats one outdated key no longer blocks its
   address.

@@ -102,9 +102,10 @@ Verify with `ss -unm 'sport = :5000'` and look at the receive and send queues.
 Publishers and players connected over SRT need no descriptor of their own: libsrt serves all of them
 through the listener's UDP socket (measured: 33 descriptors with 0 and with 100 players). Each SRTLA
 group (at most `max_groups`, 1024 by default) uses one for its upstream socket, and each open HTTP
-connection uses one. The limit comes from the operating system, often 1024. HTTP connections take at
-most half of it (`api.max_connections`), so they cannot use up what SRTLA needs. A service limit of
-16384 leaves ample room:
+connection uses one. The limit comes from the operating system, often 1024. With
+`api.max_connections = 0` (the default) HTTP connections take at most half of it, so they cannot use
+up what SRTLA needs. A value you set yourself is used as it is and must leave room for SRTLA. A
+service limit of 16384 leaves ample room:
 
 ```ini
 [Service]
@@ -213,14 +214,14 @@ still log URLs it sends; treat those logs as sensitive.
 
 The SRT rejection reason carries an HTTP-like status:
 
-| Status | Cause                                                                                                                                                                                                                                                                            |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 401    | No stream id.                                                                                                                                                                                                                                                                    |
-| 403    | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, a player key used on the ingest port, or a stream without a passphrase while `ingest.allow_unencrypted` is `false` and `ingest.passphrase` is unset (the log says so).         |
-| 404    | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting).                                                                                                                                         |
-| 409    | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address).                                                                                                                                         |
-| 429    | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban (ten different wrong keys from one address in ten minutes, for a minute; a valid key of 12 or more characters still works, a shorter one if it worked from that network before). |
-| 503    | A passphrase is configured but the encryption key is missing. The server also logs an error then.                                                                                                                                                                                |
+| Status | Cause                                                                                                                                                                                                                                                                                                            |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | No stream id.                                                                                                                                                                                                                                                                                                    |
+| 403    | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, a player key used on the ingest port, or a stream without a passphrase while `ingest.allow_unencrypted` is `false` and `ingest.passphrase` is unset (the log says so).                                         |
+| 404    | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting).                                                                                                                                                                         |
+| 409    | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address).                                                                                                                                                                         |
+| 429    | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban (ten different wrong keys from one address in ten minutes, for a minute; a valid key with 12 or more characters after its prefix still works, a shorter one if it worked from that network in the last 30 days). |
+| 503    | A passphrase is configured but the encryption key is missing. The server also logs an error then.                                                                                                                                                                                                                |
 
 A player that keeps retrying an offline stream produces one 404 per attempt. That is expected and
 logged at debug level only (`handshake rejected` with the peer and the status); libsrt's own two

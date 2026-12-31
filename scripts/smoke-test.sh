@@ -17,6 +17,8 @@ PORT_SRTLA=15000
 cleanup() {
   if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
     kill -TERM "$PID" 2>/dev/null || true
+    # A stopped process handles SIGTERM only after it resumes.
+    kill -CONT "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   fi
   rm -rf "$WORK"

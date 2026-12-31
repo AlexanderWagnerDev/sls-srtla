@@ -4,17 +4,24 @@
 //!
 //! An HTTP connection takes a file descriptor of the process, and so does every
 //! SRTLA group. The number of connections is therefore limited, and a connection
-//! that sends no request is closed after `api.idle_timeout`.
+//! that sends no request, or does not read its response, is closed after
+//! `api.idle_timeout`.
 
 use crate::runtime::Shared;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Sleep;
 use tower::Service;
 
 /// Connections when the file limit is unknown: half of the usual 1024.
@@ -108,6 +115,79 @@ impl Drop for Slot {
     }
 }
 
+/// A connection whose writes fail once the client has taken no data for `timeout`.
+///
+/// Hyper has no write timeout, so a client that never reads its response would
+/// keep its slot for good.
+struct WriteDeadline {
+    stream: TcpStream,
+    timeout: Duration,
+    /// Runs while a write waits for the client.
+    blocked: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteDeadline {
+    /// Pass on the result of a write, or fail it when it waited too long.
+    fn check(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if written.is_ready() {
+            self.blocked = None;
+            return written;
+        }
+        let timeout = self.timeout;
+        self.blocked
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)))
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for WriteDeadline {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteDeadline {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.check(cx, written)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.check(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// Serve the API on `listener` until the task is dropped.
 pub async fn serve(shared: Arc<Shared>, listener: TcpListener) {
     let idle_timeout = shared.config.api.idle_timeout;
@@ -157,6 +237,11 @@ async fn serve_with(shared: Arc<Shared>, listener: TcpListener, idle_timeout: Du
             Ok(service) => service,
             Err(never) => match never {},
         };
+        let stream = WriteDeadline {
+            stream,
+            timeout: idle_timeout,
+            blocked: None,
+        };
         let connection =
             builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
         tokio::spawn(async move {
@@ -182,7 +267,6 @@ fn is_connection_error(e: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -282,5 +366,27 @@ mod tests {
             assert!(Instant::now() < deadline, "the slot was never freed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_reads_its_responses_loses_the_slot() {
+        let (addr, _dir) = start(1, Duration::from_millis(300)).await;
+        let mut stuck = TcpStream::connect(addr).await.unwrap();
+        // Requests without reading, until neither side can write any more.
+        let requests = b"GET /metrics HTTP/1.1\r\nhost: test\r\n\r\n".repeat(1000);
+        let send = async { while stuck.write_all(&requests).await.is_ok() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(3), send).await;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let mut next = TcpStream::connect(addr).await.unwrap();
+            let request = b"GET /healthz HTTP/1.1\r\nhost: test\r\n\r\n";
+            let mut byte = [0u8; 1];
+            if next.write_all(request).await.is_ok() && next.read_exact(&mut byte).await.is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the slot was never freed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(stuck);
     }
 }

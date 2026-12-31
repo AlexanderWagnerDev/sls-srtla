@@ -548,6 +548,10 @@ pub fn redact(secret: &str) -> String {
         .copied()
         .unwrap_or("");
     let rest = &secret[prefix.len()..];
+    // A supplied key may be nothing but the prefix, which is then the whole key.
+    if rest.is_empty() {
+        return "…".into();
+    }
     // Never show the whole credential, even when a supplied or imported key is
     // shorter than the four-character hint.
     let keep = rest.chars().count().saturating_sub(1).min(4);
@@ -959,5 +963,6 @@ mod tests {
             !masked.contains("watch"),
             "a short unprefixed credential must not be logged whole: {masked}"
         );
+        assert_eq!(redact("live_"), "…");
     }
 }
