@@ -313,7 +313,7 @@ jobs:
         if: matrix.client == 'srtla_send'
         env:
           # renovate: datasource=git-refs depName=srtla_send packageName=https://github.com/irlserver/srtla_send branch=main
-          SRTLA_SEND_REF: b7ef1a67939676646a4c1da8977d2e09e22360c4
+          SRTLA_SEND_REF: 3fd172798b57c2e1358b9d197532b0f8a78c1cd5
         run: |
           git init -q "$RUNNER_TEMP/srtla_send"
           git -C "$RUNNER_TEMP/srtla_send" fetch -q --depth 1 https://github.com/irlserver/srtla_send.git "$SRTLA_SEND_REF"
@@ -410,7 +410,7 @@ jobs:
         with:
           repository: eerimoq/moblin
           # renovate: datasource=git-refs depName=moblin packageName=https://github.com/eerimoq/moblin branch=main
-          ref: 4d99662e0479fc69fa2d6b391d363d5fa70f942d
+          ref: 66162ede0ae341e3bb7ac66f94c354b5de565cb7
           path: moblin
       - name: Select Xcode 26.3
         if: matrix.client == 'moblin'
@@ -471,7 +471,7 @@ jobs:
           # renovate: datasource=npm depName=appium
           APPIUM_VERSION: 4.1.0
           # renovate: datasource=npm depName=appium-xcuitest-driver
-          XCUITEST_DRIVER_VERSION: 13.16.0
+          XCUITEST_DRIVER_VERSION: 13.16.1
         run: |
           npm install -g --ignore-scripts "appium@$APPIUM_VERSION"
           appium driver install "xcuitest@$XCUITEST_DRIVER_VERSION"

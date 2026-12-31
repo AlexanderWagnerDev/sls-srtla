@@ -63,6 +63,20 @@
       "matchStrings": [
         "# renovate: datasource=(?<datasource>npm) depName=(?<depName>\\S+)\\s+[\\w-]+:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
       ]
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned rumdl binary version in the Markdown workflow",
+      "managerFilePatterns": [
+        "/^\\.github\\/workflows\\/format-markdown\\.yml$/"
+      ],
+      "matchStrings": [
+        "version:\\s*\"(?<currentValue>[^\"]+)\"\\s*# renovate: rumdl"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "rvben/rumdl",
+      "extractVersionTemplate": "^v(?<version>.+)$",
+      "versioningTemplate": "semver"
     }
   ],
   "packageRules": [
@@ -150,6 +164,14 @@
       "prBodyNotes": [
         "The interop matrix runs on this PR. For Moblin, a red build usually means `scripts/patch-moblin-source.py` or `scripts/patch-moblin-vrmkit.py` needs an update."
       ]
+    },
+    {
+      "description": "Keep the rumdl installer action and native binary version together",
+      "matchPackageNames": [
+        "rvben/rumdl"
+      ],
+      "groupName": "rumdl",
+      "automerge": false
     }
   ]
 }
