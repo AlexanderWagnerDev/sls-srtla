@@ -11,6 +11,51 @@ the release notes.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `api`: a `read` API key gets publisher and player keys only masked (`live_abcd…`) from
+  `/api/v1/streams` and `/api/v1/sessions`. A tool that needs the full keys needs a `write` key, or
+  set `privacy.keys = "full"`.
+- `webhooks`: the `stream` field carries the publisher key masked. Identify the stream by
+  `stream_id`, which is unchanged, or set `privacy.keys = "full"`.
+- `ingest`: with `ingest.allow_unencrypted = false` and no `ingest.passphrase`, a publisher of a
+  stream without a passphrase is refused, as documented. Give the stream a passphrase or set
+  `ingest.passphrase`.
+
+### Added
+
+- `api`: `api.max_connections` limits the open HTTP connections. The default `0` takes half of the
+  process's open file limit.
+- `auth`: the new `[auth]` section sets when wrong keys block an address and which valid keys keep
+  working there.
+- `api`: `api.idle_timeout` (default 60 s) and `api.request_timeout` (default 30 s).
+- `privacy`: `privacy.ip_addresses` shortens client addresses in the API, the log and the access log
+  to `100.100.100.0` (`"hide_last"`) or `100.100.0.0` (`"hide_last_two"`). The default `"full"`
+  shows them as before.
+- `privacy`: `privacy.keys = "full"` shows publisher and player keys in full to `read` API keys and
+  in webhooks. The default is `"masked"`.
+
+### Changed
+
+- `api`: an HTTP connection that is idle or whose client does not read the response is closed, and a
+  request that takes too long answers 408.
+- `auth`: ten different wrong keys within ten minutes block an address for a minute, instead of ten
+  failed attempts within one minute. A device that repeats one outdated key no longer blocks its
+  address.
+- `auth`: while an address is blocked, valid keys with 12 or more characters after the prefix keep
+  working there. A shorter key keeps working if it worked from the same network (IPv4 /24, IPv6 /48)
+  in the last 30 days.
+- `api`: `/readyz` answers 503 while the SRTLA receiver does not work.
+
+### Fixed
+
+- `srtla`: the receiver keeps running after an interrupted or failed poll.
+- `worker`: the log line about a slow player masks the player key.
+
+### Security
+
+- Security fixes in the SRT, SRTLA and HTTP listeners.
+
 ## [0.1.6] - 2026-12-30
 
 ### Added

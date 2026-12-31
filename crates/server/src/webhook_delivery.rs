@@ -382,7 +382,12 @@ mod tests {
         let handle = spawn(16, Arc::clone(&store), Duration::from_secs(1)).unwrap();
         handle.publish(
             &store,
-            Event::new(webhooks::EventKind::StreamLive, Some("x".into()), Some(1)),
+            Event::new(
+                webhooks::EventKind::StreamLive,
+                Some("x".into()),
+                Some(1),
+                false,
+            ),
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(handle.counters().snapshot().0, 0);
@@ -421,6 +426,7 @@ mod tests {
                 webhooks::EventKind::StreamLive,
                 Some("live_test_a".into()),
                 Some(1),
+                false,
             ),
         );
 
@@ -474,7 +480,7 @@ mod tests {
         let other_owner = Arc::clone(&handle);
         handle.publish(
             &store,
-            Event::new(webhooks::EventKind::ServerShutdown, None, None),
+            Event::new(webhooks::EventKind::ServerShutdown, None, None, false),
         );
         handle.shutdown();
         assert_eq!(
@@ -493,7 +499,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(true)),
             until: Cell::new(Some(Instant::now())),
         };
-        let event = Event::new(webhooks::EventKind::ServerShutdown, None, None);
+        let event = Event::new(webhooks::EventKind::ServerShutdown, None, None, false);
         let delivery = Delivery {
             subscription_id: 1,
             body: Vec::new(),
@@ -535,7 +541,7 @@ mod tests {
         for _ in 0..3 {
             handle.publish(
                 &store,
-                Event::new(webhooks::EventKind::StreamLive, None, None),
+                Event::new(webhooks::EventKind::StreamLive, None, None, false),
             );
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -561,7 +567,7 @@ mod tests {
         let handle = spawn(16, Arc::clone(&store), Duration::from_millis(200)).unwrap();
         handle.publish(
             &store,
-            Event::new(webhooks::EventKind::StreamOffline, None, None),
+            Event::new(webhooks::EventKind::StreamOffline, None, None, false),
         );
         // Retries back off 1, 2, 4, 8 s; wait long enough for the first two and
         // assert the loop is still alive rather than hanging.
@@ -586,7 +592,7 @@ mod tests {
         for _ in 0..10_000 {
             handle.publish(
                 &store,
-                Event::new(webhooks::EventKind::StreamLive, None, None),
+                Event::new(webhooks::EventKind::StreamLive, None, None, false),
             );
         }
         let (queued, _delivered, _failed, dropped) = handle.counters().snapshot();
@@ -635,7 +641,7 @@ mod tests {
         let handle = spawn(16, Arc::clone(&store), Duration::from_millis(200)).unwrap();
         handle.publish(
             &store,
-            Event::new(webhooks::EventKind::StreamLive, None, None),
+            Event::new(webhooks::EventKind::StreamLive, None, None, false),
         );
         // Wait for the first attempt, which answers 500 and would retry in 2 s.
         for _ in 0..100 {

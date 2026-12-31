@@ -250,7 +250,13 @@ impl Driver {
             poll_timeout(timeout, self.receiver.next_deadline(), Instant::now())
         };
 
-        self.poll.poll(&mut self.events, timeout)?;
+        // An interrupted wait reports no events. That is not a failure: stopping
+        // and resuming the process interrupts it even without a signal handler.
+        if let Err(error) = self.poll.poll(&mut self.events, timeout)
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            return Err(error);
+        }
         self.tokens.clear();
         self.tokens
             .extend(self.events.iter().map(mio::event::Event::token));

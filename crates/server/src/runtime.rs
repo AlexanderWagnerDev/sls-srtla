@@ -133,6 +133,7 @@ impl Server {
             )
             .with_sessions_per_player_key(config.egress.max_sessions_per_player_key),
         );
+        registry.set_privacy(config.privacy);
         let stop = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let counters: Arc<CounterMap> = Arc::new(CounterMap::default());
@@ -164,13 +165,16 @@ impl Server {
 
         // Ingest listener. The public listener sees real client addresses, so the
         // gate uses them directly.
-        let gate = Arc::new(PublisherGate::new(
-            Arc::clone(&auth),
-            Arc::clone(&registry),
-            Arc::clone(&real_peer),
-            crate::ingest::GateKind::Public,
-            config.ingest.max_streams,
-        ));
+        let gate = Arc::new(
+            PublisherGate::new(
+                Arc::clone(&auth),
+                Arc::clone(&registry),
+                Arc::clone(&real_peer),
+                crate::ingest::GateKind::Public,
+                config.ingest.max_streams,
+            )
+            .with_stream_passphrase_required(config.stream_passphrase_required()),
+        );
         let ingest = Ingest::bind(
             config.ingest.listen,
             &config.ingest_options(),
@@ -229,6 +233,7 @@ impl Server {
                     crate::ingest::GateKind::Internal,
                     config.ingest.max_streams,
                 )
+                .with_stream_passphrase_required(config.stream_passphrase_required())
                 .with_srtla_status(Arc::clone(&srtla_status)),
             );
             let listener = Ingest::bind(
@@ -333,6 +338,7 @@ impl Server {
             next.server.publisher_exit_delay,
             next.server.idle_streams_timeout,
         );
+        self.shared.registry.set_privacy(next.privacy);
 
         let mut needs_restart = Vec::new();
         if next.ingest.listen != before.ingest.listen {
@@ -352,6 +358,17 @@ impl Server {
         }
         if next.api.max_body_bytes != before.api.max_body_bytes {
             needs_restart.push("api.max_body_bytes");
+        }
+        if next.api.max_connections != before.api.max_connections {
+            needs_restart.push("api.max_connections");
+        }
+        if next.api.idle_timeout != before.api.idle_timeout
+            || next.api.request_timeout != before.api.request_timeout
+        {
+            needs_restart.push("api timeouts");
+        }
+        if next.auth != before.auth {
+            needs_restart.push("auth");
         }
         if next.ingest.latency_ms != before.ingest.latency_ms
             || next.ingest.max_latency_ms != before.ingest.max_latency_ms
@@ -492,6 +509,8 @@ impl Server {
 
                 let store = Arc::clone(&self.shared.store);
                 let publisher = Arc::clone(&handle);
+                // Weak: the registry owns this hook.
+                let hook_registry = Arc::downgrade(&self.shared.registry);
                 self.shared.registry.set_transition_hook(Arc::new(
                     move |t: crate::registry::Transition| {
                         use crate::registry::TransitionKind;
@@ -513,12 +532,16 @@ impl Server {
                                 crate::webhooks::EventKind::PlayerDisconnected
                             }
                         };
+                        let full_keys = hook_registry
+                            .upgrade()
+                            .is_some_and(|registry| registry.shows_full_keys());
                         publisher.publish(
                             &store,
                             crate::webhooks::Event::new(
                                 kind,
                                 Some(t.publisher_key),
                                 Some(t.stream_id),
+                                full_keys,
                             ),
                         );
                     },
@@ -547,8 +570,12 @@ impl Server {
                     let stream = registry
                         .get(change.stream_id)
                         .map(|entry| entry.publisher_key.clone());
-                    let mut event =
-                        crate::webhooks::Event::new(kind, stream, Some(change.stream_id));
+                    let mut event = crate::webhooks::Event::new(
+                        kind,
+                        stream,
+                        Some(change.stream_id),
+                        registry.shows_full_keys(),
+                    );
                     event.detail = Some(crate::stats::link_id(change.link_id));
                     publisher.publish(&store, event);
                 };
@@ -593,7 +620,12 @@ impl Server {
         if let Some(handle) = &self.webhooks {
             handle.publish(
                 &self.shared.store,
-                crate::webhooks::Event::new(kind, stream, stream_id),
+                crate::webhooks::Event::new(
+                    kind,
+                    stream,
+                    stream_id,
+                    self.shared.registry.shows_full_keys(),
+                ),
             );
         }
     }
@@ -815,7 +847,7 @@ mod tests {
     use super::*;
 
     fn brute_force() -> crate::auth::BruteForce {
-        crate::auth::BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60))
+        crate::auth::BruteForce::from_config(&crate::config::AuthConfig::default())
     }
 
     #[test]
@@ -859,14 +891,24 @@ mod tests {
             next.ingest.peer_latency_ms += 1;
             next.egress.min_latency_ms += 1;
             next.api.max_body_bytes += 1;
+            next.auth.ban_after_wrong_keys += 1;
             next.limits.max_bitrate_kbps += 1;
             next.compatibility.legacy_publisher_aliases = true;
             next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::LegacySls15;
+            next.privacy.ip_addresses = crate::config::IpDisplay::HideLast;
+            next.privacy.keys = crate::config::KeyDisplay::Full;
             let needs_restart = server.apply_reload(&next);
+            assert_eq!(
+                shared.registry.shown_ip("192.0.2.7".parse().unwrap()),
+                "192.0.2.0".parse::<std::net::IpAddr>().unwrap(),
+                "the privacy settings apply without a restart"
+            );
+            assert!(shared.registry.shows_full_keys());
             assert!(
                 needs_restart.iter().any(|name| name.contains("latency")),
                 "a latency change must be reported: {needs_restart:?}"
             );
+            assert!(needs_restart.contains(&"auth"), "{needs_restart:?}");
             assert!(
                 needs_restart.contains(&"api.max_body_bytes"),
                 "a body limit change must be reported: {needs_restart:?}"

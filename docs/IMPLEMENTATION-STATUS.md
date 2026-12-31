@@ -185,16 +185,26 @@ claimed publisher slot; a player key admits `egress.max_sessions_per_player_key`
 kicks the publisher that used it; imported SLS API keys can be deleted despite legacy access-log
 foreign keys and legacy logs follow retention; closed SRTLA groups clear stream status bindings;
 successful authentication rechecks a ban that a concurrent request set; pending handshake results
-are capped per source address; API, migration, auth, registry, SRTLA and migration tests | | Player
-limits per key only by default | done | `egress.max_sessions_per_player_key` (5) refuses the next
-player of a key, `egress.max_players_per_stream` and `egress.max_players_total` default to 0 (no
-limit), the never enforced `max_players` stream field is gone from the API; its database column
-stays unused for a return to an earlier release; unit and end-to-end tests | | SRTLA2 rule gaps |
-fixed | checked against the SRTLA2 draft of 2026-12-05: every REG1 and REG2 is rate limited
-(`SEC-06`), a KEEPALIVE of any length is echoed (`KA-02`, `TMO-01`), an unknown group gets REG_NGP
-from a pending address too (`REG-05`), a repeated REG1 keeps the pending group (`TMO-04`); unit
-tests. Known deviations that stay: the ACK throttle (`ACK-02`, `ACK-05`) and the filler for
-header-only control packets (`DATA-02`) |
+are capped per source address; API, migration, auth, registry, SRTLA and migration tests | |
+Hardening of listeners, bans and key visibility | done | HTTP connections are capped
+(`api.max_connections`, a quarter per address except for loopback and behind a trusted proxy) and
+closed when idle; ten different wrong keys in ten minutes block an address (`[auth]`), which keeps
+long keys and the short keys that worked from its network; the SRTLA receiver survives a failed poll
+and `/readyz` reports it; `allow_unencrypted = false` refuses a stream without any passphrase; the
+last `X-Forwarded-For` line counts; `read` API keys, webhooks and logs get stream keys only masked;
+unit, end-to-end and smoke tests | | Privacy settings | done | `[privacy]`, reloadable:
+`ip_addresses` shortens client addresses in the API, the log and the access log, `keys` decides
+whether `read` API keys and webhooks get stream keys in full; bans and takeover use the full
+address; unit tests | | Player limits per key only by default | done |
+`egress.max_sessions_per_player_key` (5) refuses the next player of a key,
+`egress.max_players_per_stream` and `egress.max_players_total` default to 0 (no limit), the never
+enforced `max_players` stream field is gone from the API; its database column stays unused for a
+return to an earlier release; unit and end-to-end tests | | SRTLA2 rule gaps | fixed | checked
+against the SRTLA2 draft of 2026-12-05: every REG1 and REG2 is rate limited (`SEC-06`), a KEEPALIVE
+of any length is echoed (`KA-02`, `TMO-01`), an unknown group gets REG_NGP from a pending address
+too (`REG-05`), a repeated REG1 keeps the pending group (`TMO-04`); unit tests. Known deviations
+that stay: the ACK throttle (`ACK-02`, `ACK-05`) and the filler for header-only control packets
+(`DATA-02`) |
 
 ## Verified by running
 

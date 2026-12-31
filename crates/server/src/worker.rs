@@ -601,7 +601,7 @@ impl Worker {
                 } else if player.slow.evaluate(now) {
                     tracing::info!(
                         stream = *stream_id,
-                        player = %player.session.player_key,
+                        player = %crate::secret::redact(&player.session.player_key),
                         "disconnecting a slow player"
                     );
                     player.session.kick.store(true, Ordering::Relaxed);

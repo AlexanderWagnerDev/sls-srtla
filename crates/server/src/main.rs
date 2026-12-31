@@ -160,9 +160,9 @@ fn main() -> std::process::ExitCode {
     let auth = Arc::new(Auth::new(
         store.snapshot(),
         secrets,
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
-        BruteForce::new(10, Duration::from_secs(60), Duration::from_secs(60)),
+        BruteForce::from_config(&config.auth),
+        BruteForce::from_config(&config.auth),
+        BruteForce::from_config(&config.auth),
     ));
     let real_peer = server::srtla_glue::RealPeer::new();
 
@@ -240,7 +240,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(EXIT_CONFIG);
         }
     };
-    let api_handle = rt.spawn(serve_api(Arc::clone(&shared), api_listener));
+    let api_handle = rt.spawn(server::http::serve(Arc::clone(&shared), api_listener));
 
     // Signals: SIGTERM and SIGINT both begin the graceful path, SIGHUP reloads the
     // settings that can change without rebinding.
@@ -460,25 +460,6 @@ fn ctrlc_lite(handler: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
     static HANDLER: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
     let _ = HANDLER.set(handler);
     Ok(())
-}
-
-async fn serve_api(
-    shared: Arc<server::runtime::Shared>,
-    listener: tokio::net::TcpListener,
-) -> std::io::Result<()> {
-    let router = server::api::router(shared);
-    if let Ok(addr) = listener.local_addr() {
-        tracing::info!(%addr, "HTTP API listening");
-    }
-    let result = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await;
-    if let Err(e) = &result {
-        tracing::error!(error = %e, "HTTP API stopped");
-    }
-    result
 }
 
 #[cfg(test)]

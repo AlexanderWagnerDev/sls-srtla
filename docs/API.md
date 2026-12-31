@@ -22,9 +22,16 @@ the keyed one. Permissions are ordered: `read` < `write` < `admin`.
 The first start prints an admin key to stderr, once. `database.admin_key_file` reads it from a file
 instead, for a secret mount.
 
-Ten failed authentications from one address within a minute block that address for a minute. SRT
-handshakes, stats requests and API calls count separately, so an attacker hammering the API cannot
-lock out a sender.
+Ten different wrong keys from one address within ten minutes block that address for one minute.
+Until the ten minutes are over, each further wrong key blocks it again. A device that repeats one
+outdated key counts once and does not block its address.
+
+Valid keys with 12 or more characters (not counting a prefix such as `live_`) keep working during
+the block, whether the server generated them or you chose them. A shorter key such as `myfeed` can
+be guessed: it works during a block only from a network (IPv4 /24, IPv6 /48) where it worked in the
+last 30 days, and since the last restart. The values are the defaults of
+[`[auth]`](CONFIGURATION.md#auth). SRT handshakes, stats requests and API calls count separately, so
+an attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)
 
@@ -67,8 +74,8 @@ No authentication. Returns 200 while serving, 503 while draining.
 
 ### `GET /readyz`
 
-No authentication. 200 `ready` only when the database answers and the server is not draining; 503
-otherwise. Use this for load-balancer readiness.
+No authentication. 200 `ready` only when the database answers, the SRTLA receiver works (if enabled)
+and the server is not draining; 503 otherwise. Use this for load-balancer readiness.
 
 ### `GET /metrics`
 
@@ -142,6 +149,11 @@ Requires `read`. Returns every active definition with its runtime state.
 `players` is the number connected right now. `stats_key_hint` is the first four characters of the
 stats key, after `sts_` if it has one; the key itself is never returned again.
 `player_stats_key_hints` gives the same hint for each player's own stats key.
+
+A caller with a `read` key gets every `publisher_key` and `player_key` masked, as in `live_hsgi…`,
+here and under [sessions](#sessions): whoever has the full key can publish or play. `write` and
+`admin` keys see them in full. [`privacy.keys`](CONFIGURATION.md#privacy) `= "full"` shows them in
+full to `read` keys too. Identify a stream by its `id`, not by its key.
 
 ### `POST /api/v1/streams`
 
@@ -399,7 +411,9 @@ Requires `read`. Every stream the server currently knows at runtime.
 | `players[].bytes_sent`      | Payload bytes sent to this player.                                                                                        |
 | `players[].packets_dropped` | Packets not sent because the player was behind; drives the slow-player eviction.                                          |
 
-These responses contain client IP addresses and keys; give `read` keys only to tools that need them.
+Keys are masked for a `read` caller, as in the stream list. The responses contain client IP
+addresses, so give `read` keys only to tools that need them.
+[`privacy.ip_addresses`](CONFIGURATION.md#privacy) shortens them.
 
 ### `GET /api/v1/sessions/{id}`
 
@@ -542,9 +556,9 @@ support or proof of end-to-end compatibility. See [NOALBS integration plan](NOAL
 Existing NOALBS adapters may log the full stats URL on errors; treat their logs as sensitive.
 
 **Without a valid key the answer is 404 with the body `{"status":"error"}`, not 401.** A 401 would
-confirm that a publisher exists. A wrong key and an unknown stream are indistinguishable. Ten wrong
-keys from one address within a minute block it for a minute; a blocked address gets the same 404
-even with the right key.
+confirm that a publisher exists. A wrong key and an unknown stream are indistinguishable. Too many
+wrong keys block the address for a minute ([Authentication](#authentication)); it then gets the same
+404 with a short valid key that is new to its network.
 
 This deliberately differs from SLS, which serves `/stats` without authentication and returns the
 connected publisher for a player key. The modern routes have no unauthenticated mode; a player key
@@ -795,21 +809,21 @@ Each delivery is a `POST` with a JSON body:
 {
   "event": "stream.live",
   "timestamp": 1765575600,
-  "stream": "live_hsgif789",
+  "stream": "live_hsgi…",
   "stream_id": 1,
   "peer": null,
   "detail": null
 }
 ```
 
-| Field       | Meaning                                                                                    |
-| ----------- | ------------------------------------------------------------------------------------------ |
-| `event`     | The event name.                                                                            |
-| `timestamp` | Unix seconds when the event happened.                                                      |
-| `stream`    | The publisher key; `null` for `server.shutdown`.                                           |
-| `stream_id` | The stream id; `null` for `server.shutdown`.                                               |
-| `peer`      | Reserved, currently always `null`.                                                         |
-| `detail`    | The `link_id` from `stats.v1` for `srtla.link.up` and `srtla.link.down`, otherwise `null`. |
+| Field       | Meaning                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `event`     | The event name.                                                                                                                                                |
+| `timestamp` | Unix seconds when the event happened.                                                                                                                          |
+| `stream`    | The publisher key, masked unless [`privacy.keys`](CONFIGURATION.md#privacy) is `"full"`; `null` for `server.shutdown`. Use `stream_id` to identify the stream. |
+| `stream_id` | The stream id; `null` for `server.shutdown`.                                                                                                                   |
+| `peer`      | Reserved, currently always `null`.                                                                                                                             |
+| `detail`    | The `link_id` from `stats.v1` for `srtla.link.up` and `srtla.link.down`, otherwise `null`.                                                                     |
 
 **The URL must be `http://`.** The build has no TLS client, so accepting an `https` URL would mean
 accepting a subscription that never delivers anything. Point the webhook at a local relay that

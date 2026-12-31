@@ -31,7 +31,10 @@ The design assumes:
 - Send arbitrary UDP to the SRTLA port. The receiver answers only REG1, REG2, keepalives from
   registered links, and ACKs to registered links; everything else is dropped with a counter.
 - Open an SRT handshake to either listener and be rejected. Brute-force attempts are counted per
-  source IP and produce a temporary ban.
+  source IP and produce a temporary ban. Others can cause a ban on a shared or forged address, so a
+  valid key passes it if it has at least 12 characters after its prefix or if it already worked from
+  that network. Generated keys have at least 128 bits; a long key made of common words can still be
+  guessed.
 - Reach the HTTP API and get 401, 404 or 429.
 
 ### What an attacker cannot do
@@ -50,7 +53,8 @@ The design assumes:
 - Find a key in a log: every request path is stripped of its query string before a log line or
   metric label is written.
 - Grow memory without bound: the SRTLA group, link, pending-group and rate-source tables are all
-  capped, and the registration rate is enforced per source IP.
+  capped, and the registration rate is enforced per source IP. HTTP connections are capped in total
+  and per source IP, and idle ones are closed.
 
 ### Opt-in legacy compatibility
 

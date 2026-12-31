@@ -158,10 +158,16 @@ impl ApiState {
     ///
     /// The rightmost entry is the address the trusted proxy appended. Anything
     /// left of it is whatever the client sent, so using the first entry would
-    /// let a client pick its own bucket (and its own brute-force counter).
+    /// let a client pick its own bucket (and its own brute-force counter). The
+    /// proxy may append its address as a header line of its own, so the last line
+    /// counts.
     fn client_ip(&self, conn: &SocketAddr, headers: &HeaderMap) -> IpAddr {
         if self.shared.api_runtime.load().trust_forwarded_for
-            && let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(v) = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()
+                .and_then(|v| v.to_str().ok())
             && let Some(appended) = v.rsplit(',').next()
             && let Ok(ip) = appended.trim().parse()
         {
@@ -174,6 +180,7 @@ impl ApiState {
 /// Build the router.
 #[must_use]
 pub fn router(shared: Arc<Shared>) -> Router {
+    let request_timeout = shared.config.api.request_timeout;
     let limiter = Arc::new(RateLimiter::new());
     let state = ApiState { shared, limiter };
     Router::new()
@@ -240,6 +247,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             state.shared.config.api.max_body_bytes,
+        ))
+        // A client that never finishes its body must not hold its connection.
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            request_timeout,
         ))
         .with_state(state)
 }
@@ -350,7 +362,7 @@ async fn record_access(
             let mut row = AccessRow::now(
                 crate::secret::redacted_url(&path).to_owned(),
                 method,
-                ip,
+                state.shared.registry.shown_ip(ip),
                 response.status().as_u16(),
             );
             row.api_key_id = api_key_id;
@@ -434,8 +446,8 @@ impl IntoResponse for Problem {
 /// TCP keepalive is set on the listener, and accepted connections inherit it. A
 /// client that vanished without closing (a phone that lost its network) would
 /// otherwise keep its socket and its task for as long as the server runs. The
-/// probes are answered by the peer's kernel, so a client that is only idle or
-/// slow is never cut off, however long it takes.
+/// probes are answered by the peer's kernel; [`crate::http::serve`] closes
+/// connections that are only idle.
 ///
 /// The accept queue is as long as the kernel allows (`net.core.somaxconn`, 4096
 /// on Linux), up to 4096. `TcpListener::bind` asks for 128: when more clients than that
@@ -471,6 +483,21 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 #[derive(Debug, Clone, Copy)]
 struct Caller {
     key_id: i64,
+    /// Sees publisher and player keys in full.
+    full_keys: bool,
+}
+
+impl Caller {
+    /// A publisher or player key as this caller may see it. Whoever has one can
+    /// publish or play, so a `read` key gets it masked unless `privacy.keys` is
+    /// `full`.
+    fn stream_key(&self, key: &str) -> String {
+        if self.full_keys {
+            key.to_owned()
+        } else {
+            crate::secret::redact(key)
+        }
+    }
 }
 
 /// Extract and verify the bearer token.
@@ -505,7 +532,11 @@ fn authenticate(
                 return Err(Problem::forbidden());
             }
             state.shared.store.api_key_used(key_id, Instant::now());
-            Ok(Caller { key_id })
+            Ok(Caller {
+                key_id,
+                full_keys: permissions.allows(Permissions::Write)
+                    || state.shared.registry.shows_full_keys(),
+            })
         }
         crate::auth::ApiAuth::Invalid => Err(Problem::unauthorized()),
         crate::auth::ApiAuth::Banned => Err(Problem::new(
@@ -552,8 +583,8 @@ async fn healthz(State(state): State<ApiState>) -> Response {
 }
 
 async fn readyz(State(state): State<ApiState>) -> Response {
-    // Readiness requires the database to answer a cheap query; a degraded database
-    // must take the instance out of rotation instead of failing requests.
+    // Readiness requires the database to answer a cheap query and SRTLA to work; a
+    // degraded instance must leave the rotation instead of failing requests.
     match state.shared.store.data_version() {
         Ok(_)
             if !state
@@ -561,6 +592,13 @@ async fn readyz(State(state): State<ApiState>) -> Response {
                 .draining
                 .load(std::sync::atomic::Ordering::Relaxed) =>
         {
+            if state.shared.srtla.as_ref().is_some_and(|s| s.failed()) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "srtla receiver unavailable",
+                )
+                    .into_response();
+            }
             (StatusCode::OK, "ready").into_response()
         }
         Ok(_) => (StatusCode::SERVICE_UNAVAILABLE, "draining").into_response(),
@@ -1036,26 +1074,30 @@ struct PlayerStatsHint {
 }
 
 impl StreamView {
-    fn from(shared: &Shared, s: &StreamDef) -> Self {
+    fn from(shared: &Shared, s: &StreamDef, caller: &Caller) -> Self {
         let (state, players) = match shared.registry.get(s.id) {
             Some(e) => (e.state().as_str().to_string(), e.player_count()),
             None => ("gone".to_string(), 0),
         };
         Self {
             id: s.id,
-            publisher_key: s.publisher_key.clone(),
+            publisher_key: caller.stream_key(&s.publisher_key),
             name: s.name.clone(),
             description: s.description.clone(),
             stats_key_hint: s.stats_key_hint.clone(),
             max_bitrate_kbps: s.max_bitrate_kbps,
             takeover: s.takeover,
             active: s.active,
-            player_keys: s.player_keys.iter().map(|p| p.key.clone()).collect(),
+            player_keys: s
+                .player_keys
+                .iter()
+                .map(|p| caller.stream_key(&p.key))
+                .collect(),
             player_stats_key_hints: s
                 .player_keys
                 .iter()
                 .map(|p| PlayerStatsHint {
-                    player_key: p.key.clone(),
+                    player_key: caller.stream_key(&p.key),
                     stats_key_hint: p.stats_key_hint.clone(),
                 })
                 .collect(),
@@ -1070,13 +1112,13 @@ async fn list_streams(
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<StreamView>>, Problem> {
-    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
     let snapshot = state.shared.auth.snapshot();
     Ok(Json(
         snapshot
             .streams()
             .iter()
-            .map(|s| StreamView::from(&state.shared, s))
+            .map(|s| StreamView::from(&state.shared, s, &caller))
             .collect(),
     ))
 }
@@ -1388,14 +1430,14 @@ async fn get_stream(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<StreamView>, Problem> {
-    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
     let snapshot = state.shared.auth.snapshot();
     let stream = snapshot
         .streams()
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| Problem::not_found("stream"))?;
-    Ok(Json(StreamView::from(&state.shared, stream)))
+    Ok(Json(StreamView::from(&state.shared, stream, &caller)))
 }
 
 /// A PATCH body: an omitted field stays as it is, `null` clears it.
@@ -1429,7 +1471,7 @@ async fn patch_stream(
     Path(id): Path<i64>,
     Json(body): Json<PatchStream>,
 ) -> Result<Json<StreamView>, Problem> {
-    let _caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
+    let caller = authenticate(&state, &conn, &headers, Permissions::Write)?;
     if let Some(t) = body.takeover
         && !(0..=2).contains(&t)
     {
@@ -1518,7 +1560,7 @@ async fn patch_stream(
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| Problem::not_found("stream"))?;
-    Ok(Json(StreamView::from(&state.shared, stream)))
+    Ok(Json(StreamView::from(&state.shared, stream, &caller)))
 }
 
 async fn delete_stream(
@@ -1955,23 +1997,27 @@ async fn list_sessions(
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SessionView>>, Problem> {
-    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
     Ok(Json(
         state
             .shared
             .registry
             .all()
             .into_iter()
-            .map(|e| session_view(&e))
+            .map(|e| session_view(&e, &caller, &state.shared.registry))
             .collect(),
     ))
 }
 
-fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
+fn session_view(
+    e: &Arc<crate::registry::StreamEntry>,
+    caller: &Caller,
+    registry: &crate::registry::Registry,
+) -> SessionView {
     let publisher = e.publisher.read().as_ref().map(|p| PublisherView {
         stream_id: p.stream_id,
-        publisher_key: p.publisher_key.clone(),
-        peer_ip: p.peer_ip.to_string(),
+        publisher_key: caller.stream_key(&p.publisher_key),
+        peer_ip: registry.shown_ip(p.peer_ip).to_string(),
         uptime_s: p.uptime().as_secs(),
         worker: p.worker,
         bytes_received: p.bytes_received.load(std::sync::atomic::Ordering::Relaxed),
@@ -1983,8 +2029,8 @@ fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
         .map(|(id, p)| PlayerView {
             id: *id,
             stream_id: p.stream_id,
-            player_key: p.player_key.clone(),
-            peer_ip: p.peer_ip.to_string(),
+            player_key: caller.stream_key(&p.player_key),
+            peer_ip: registry.shown_ip(p.peer_ip).to_string(),
             uptime_s: p.uptime().as_secs(),
             latency_ms: p.latency_ms,
             bytes_sent: p.bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
@@ -1994,7 +2040,7 @@ fn session_view(e: &Arc<crate::registry::StreamEntry>) -> SessionView {
     players.sort_by_key(|p| p.id);
     SessionView {
         stream_id: e.stream_id,
-        publisher_key: e.publisher_key.clone(),
+        publisher_key: caller.stream_key(&e.publisher_key),
         state: e.state().as_str().to_string(),
         publisher,
         players,
@@ -2007,13 +2053,13 @@ async fn get_session(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<SessionView>, Problem> {
-    let _caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
+    let caller = authenticate(&state, &conn, &headers, Permissions::Read)?;
     let entry = state
         .shared
         .registry
         .get(id)
         .ok_or_else(|| Problem::not_found("session"))?;
-    Ok(Json(session_view(&entry)))
+    Ok(Json(session_view(&entry, &caller, &state.shared.registry)))
 }
 
 async fn kick_session(
@@ -2291,7 +2337,7 @@ async fn delete_webhook(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::{Auth, BruteForce};
     use crate::config::Config;
@@ -2372,7 +2418,7 @@ mod tests {
         assert_eq!(body.passphrase, None);
     }
 
-    fn app() -> (Router, Arc<Shared>, String, tempfile::TempDir) {
+    pub(crate) fn app() -> (Router, Arc<Shared>, String, tempfile::TempDir) {
         app_with_compatibility(false)
     }
 
@@ -3263,6 +3309,150 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "the appended address is the client, not the spoofable prefix"
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_x_forwarded_for_line_is_the_proxys() {
+        let (_app, shared, _admin, _dir) = app();
+        let mut runtime = *shared.api_runtime.load().as_ref();
+        runtime.rate_limit = 1;
+        runtime.trust_forwarded_for = true;
+        shared.api_runtime.store(Arc::new(runtime));
+        let app = router(shared);
+        // Some proxies add a header line instead of extending the client's.
+        let request = |claimed: &str| {
+            with_conn(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .header("x-forwarded-for", claimed)
+                    .header("x-forwarded-for", "198.51.100.1"),
+            )
+        };
+        let (status, _) = call(&app, request("203.0.113.99")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&app, request("203.0.113.100")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_read_key_sees_stream_and_player_keys_only_masked() {
+        let (app, shared, admin, _dir) = app();
+        let (id, _) = shared
+            .store
+            .create_stream("live_abcdefgh", None, None, None, 1, None, None)
+            .unwrap();
+        shared
+            .store
+            .set_player_keys_generated(id, &["play_abcdefgh"])
+            .unwrap();
+        let token = |permissions| {
+            let (_, key) = shared.store.create_api_key("test", permissions).unwrap();
+            key.plaintext
+        };
+        let (read, write) = (token(Permissions::Read), token(Permissions::Write));
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_abcdefgh");
+        shared.registry.set_publisher(
+            &entry,
+            test_publisher_session(id, "live_abcdefgh", None, None),
+        );
+        let ip = "127.0.0.1".parse().unwrap();
+        shared
+            .registry
+            .add_player(&entry, "play_abcdefgh", ip, 120, 0, 10)
+            .unwrap();
+        for path in [
+            "/api/v1/streams".to_string(),
+            format!("/api/v1/streams/{id}"),
+            "/api/v1/sessions".to_string(),
+            format!("/api/v1/sessions/{id}"),
+        ] {
+            for (token, visible) in [(&read, false), (&write, true), (&admin, true)] {
+                let request = Request::builder()
+                    .uri(&path)
+                    .header("authorization", format!("Bearer {token}"));
+                let (status, body) = call(&app, with_conn(request)).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert_eq!(body.contains("live_abcdefgh"), visible, "{path}: {body}");
+                assert!(body.contains("live_abcd"), "{path}: {body}");
+                assert_eq!(body.contains("play_abcdefgh"), visible, "{path}: {body}");
+                assert!(body.contains("play_abcd"), "{path}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_privacy_settings_apply_to_sessions_streams_and_the_access_log() {
+        let (app, shared, admin, _dir) = app();
+        let (id, _) = shared
+            .store
+            .create_stream("live_abcdefgh", None, None, None, 1, None, None)
+            .unwrap();
+        let (_, read) = shared
+            .store
+            .create_api_key("test", Permissions::Read)
+            .unwrap();
+        shared.auth.reload(shared.store.snapshot());
+        let entry = shared.registry.entry(id, "live_abcdefgh");
+        shared.registry.set_publisher(
+            &entry,
+            test_publisher_session(id, "live_abcdefgh", None, None),
+        );
+        let get = |path: String, token: &str| {
+            let request = Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"));
+            call(&app, with_conn(request))
+        };
+        let session = || format!("/api/v1/sessions/{id}");
+        let full_ip = entry.publisher.read().as_ref().unwrap().peer_ip.to_string();
+        assert!(get(session(), &admin).await.1.contains(&full_ip));
+
+        shared.registry.set_privacy(crate::config::PrivacyConfig {
+            ip_addresses: crate::config::IpDisplay::HideLastTwo,
+            keys: crate::config::KeyDisplay::Full,
+        });
+        for path in [session(), "/api/v1/sessions".to_string()] {
+            let (_, body) = get(path, &admin).await;
+            assert!(!body.contains(&full_ip), "{body}");
+            assert!(body.contains(".0.0\""), "{body}");
+        }
+        for path in [session(), format!("/api/v1/streams/{id}")] {
+            let (_, body) = get(path, &read.plaintext).await;
+            assert!(body.contains("live_abcdefgh"), "{body}");
+        }
+
+        shared.store.audit().flush();
+        let conn = rusqlite::Connection::open(shared.store.path()).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT ip_address FROM access_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.ends_with(".0.0"), "{stored}");
+        assert_eq!(
+            entry.publisher.read().as_ref().unwrap().peer_ip.to_string(),
+            full_ip,
+            "the takeover check keeps the full address"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_while_the_srtla_receiver_does_not_work() {
+        let (router_of_app, shared, _admin, _dir) = app();
+        drop(router_of_app);
+        let mut shared = Arc::into_inner(shared).unwrap();
+        let status = Arc::new(crate::srtla_glue::SrtlaStatus::default());
+        shared.srtla = Some(Arc::clone(&status));
+        let app = router(Arc::new(shared));
+        let ready = || call(&app, with_conn(Request::builder().uri("/readyz")));
+        assert_eq!(ready().await.0, StatusCode::OK);
+        status.set_failed(true);
+        assert_eq!(ready().await.0, StatusCode::SERVICE_UNAVAILABLE);
+        status.set_failed(false);
+        assert_eq!(ready().await.0, StatusCode::OK);
     }
 
     #[tokio::test]

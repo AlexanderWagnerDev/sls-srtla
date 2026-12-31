@@ -16,6 +16,7 @@
 //! An entry whose handshake was refused is never taken. It expires after
 //! [`PENDING_TTL`], and at most [`PENDING_MAX`] entries are kept.
 
+use crate::registry::Registry;
 use parking_lot::Mutex;
 use srt::RejectReason;
 use srt::listener::{Decision, HandshakeInfo, Listener};
@@ -149,6 +150,7 @@ pub trait Admitted {
 /// Fails when libsrt refuses the listen callback.
 pub fn install_hook<T, F>(
     listener: &mut Listener,
+    registry: Arc<Registry>,
     authenticate: F,
 ) -> Result<Arc<Pending<T>>, srt::SrtError>
 where
@@ -159,7 +161,7 @@ where
     let hook_pending = Arc::clone(&pending);
     listener.set_hook(Arc::new(move |info: &HandshakeInfo| {
         let source = info.peer.map(|a| a.ip());
-        match authenticate(info) {
+        let decision = match authenticate(info) {
             Ok(accepted) => {
                 let decision = match (accepted.passphrase(), accepted.latency_ms()) {
                     (Some(passphrase), _) => Decision::AcceptWithPassphrase(passphrase.to_owned()),
@@ -175,7 +177,18 @@ where
                 }
             }
             Err(reason) => Decision::Reject(reason),
+        };
+        if let Decision::Reject(reason) = &decision {
+            // The record of the decision; libsrt's own echo of it is lowered to
+            // debug by the log bridge. The stream id carries a key, so it stays
+            // out of the log.
+            tracing::debug!(
+                peer = ?source.map(|ip| registry.shown_ip(ip)),
+                status = reason.status(),
+                "handshake rejected"
+            );
         }
+        decision
     }))?;
     Ok(pending)
 }

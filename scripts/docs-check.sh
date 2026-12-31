@@ -76,12 +76,16 @@ check_struct_keys SrtlaReceiverConfig max_links_per_group max_groups \
   max_groups_per_source link_timeout \
   group_timeout reg_burst reg_per_sec max_rate_sources ack_throttle nak_hold
 check_struct_keys ApiConfig listen rate_limit rate_limit_stats \
-  trust_forwarded_for player_key_as_stats_key max_body_bytes
+  trust_forwarded_for player_key_as_stats_key max_body_bytes max_connections \
+  idle_timeout request_timeout
+check_struct_keys AuthConfig ban_after_wrong_keys ban_window ban_duration \
+  long_key_length remember_network
 check_struct_keys DatabaseConfig path create_if_missing import_sls \
   backup_before_import access_log_retention_days admin_key_file
 check_struct_keys ServerConfig shutdown_grace worker_threads control_threads \
   publisher_exit_delay idle_streams_timeout webhook_queue
 check_struct_keys LimitsConfig max_bitrate_kbps bitrate_window bitrate_action
+check_struct_keys PrivacyConfig ip_addresses keys
 check_struct_keys CompatibilityConfig legacy_publisher_aliases legacy_stats_mode
 
 # limits.takeover was removed: the policy is per stream, set through the API.
@@ -114,6 +118,8 @@ top = {
     "database": "DatabaseConfig",
     "server": "ServerConfig",
     "limits": "LimitsConfig",
+    "auth": "AuthConfig",
+    "privacy": "PrivacyConfig",
     "compatibility": "CompatibilityConfig",
 }
 errors = []

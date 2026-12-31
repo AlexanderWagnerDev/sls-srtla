@@ -100,6 +100,8 @@ pub struct SrtlaStatus {
     per_stream: arc_swap::ArcSwap<LinksByStream>,
     /// Local port of a group's upstream socket to the stream it carries.
     stream_of_port: arc_swap::ArcSwap<HashMap<u16, i64>>,
+    /// The receiver is not forwarding media; `/readyz` reports it.
+    failed: std::sync::atomic::AtomicBool,
     /// Told about links that come and go; set once webhooks run.
     link_hook: std::sync::OnceLock<LinkHook>,
 }
@@ -190,6 +192,18 @@ impl SrtlaStatus {
             .store(links, std::sync::atomic::Ordering::Relaxed);
         self.throttled
             .store(throttled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record whether the receiver works.
+    pub fn set_failed(&self, failed: bool) {
+        self.failed
+            .store(failed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the receiver stopped working.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[must_use]
@@ -284,6 +298,20 @@ impl SrtlaHandle {
     }
 }
 
+/// Marks the receiver as failed when its thread panics.
+struct FailOnPanic(Arc<SrtlaStatus>);
+
+impl Drop for FailOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.set_failed(true);
+        }
+    }
+}
+
+/// Pause between two attempts while the receiver cannot poll its sockets.
+const POLL_RETRY: Duration = Duration::from_millis(100);
+
 /// Start the SRTLA receiver on its own thread.
 ///
 /// The upstream target is the internal loopback SRT listener. After every poll the
@@ -314,6 +342,7 @@ pub fn spawn(
     let thread = std::thread::Builder::new()
         .name("srtla-rx".into())
         .spawn(move || {
+            let _fail_on_panic = FailOnPanic(Arc::clone(&status_thread));
             // Ports currently bound to a group.
             let mut known: std::collections::HashSet<u16> = std::collections::HashSet::new();
             let mut groups = Vec::new();
@@ -323,8 +352,17 @@ pub fn spawn(
             let mut links_checked: Option<std::time::Instant> = None;
             while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Err(e) = driver.poll_once(Some(Duration::from_millis(100))) {
-                    tracing::error!(error = %e, "srtla poll failed");
-                    break;
+                    // Ending the thread would end SRTLA until a restart.
+                    if !status_thread.failed() {
+                        tracing::error!(error = %e, "srtla poll failed; retrying");
+                        status_thread.set_failed(true);
+                    }
+                    std::thread::sleep(POLL_RETRY);
+                    continue;
+                }
+                if status_thread.failed() {
+                    tracing::info!("srtla receiver works again");
+                    status_thread.set_failed(false);
                 }
                 // This runs after every poll, in the path of the media, so what
                 // only changes with a group or a link is not rebuilt until then.

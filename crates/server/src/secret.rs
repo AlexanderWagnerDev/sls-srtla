@@ -522,6 +522,19 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a key has at least `min` characters after a known prefix, so that it is
+/// not found by trying short names.
+#[must_use]
+pub fn is_long(key: &str, min: usize) -> bool {
+    [STATS_PREFIX, PUBLISHER_PREFIX, PLAYER_PREFIX, API_PREFIX]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+        .unwrap_or(key)
+        .chars()
+        .count()
+        >= min
+}
+
 /// Mask a secret for logs: prefix plus a four-character hint only.
 ///
 /// `?key=...` in a URL, `Authorization` headers and SRT passphrases must never
@@ -535,6 +548,10 @@ pub fn redact(secret: &str) -> String {
         .copied()
         .unwrap_or("");
     let rest = &secret[prefix.len()..];
+    // A supplied key may be nothing but the prefix, which is then the whole key.
+    if rest.is_empty() {
+        return "…".into();
+    }
     // Never show the whole credential, even when a supplied or imported key is
     // shorter than the four-character hint.
     let keep = rest.chars().count().saturating_sub(1).min(4);
@@ -592,6 +609,24 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_and_long_own_keys_are_long_and_short_names_are_not() {
+        for kind in [StreamKeyKind::Publisher, StreamKeyKind::Player] {
+            assert!(is_long(&generate_stream_key(kind).unwrap(), 12));
+        }
+        for prefix in [STATS_PREFIX, API_PREFIX] {
+            assert!(is_long(
+                &generate_key(hasher(), prefix).unwrap().plaintext,
+                12
+            ));
+        }
+        assert!(is_long("abcdefghijkl", 12));
+        assert!(is_long("live_abcdefghijkl", 12));
+        for short in ["", "myfeed", "abcdefghijk", "live_abcdefghijk"] {
+            assert!(!is_long(short, 12), "{short}");
+        }
+    }
 
     #[test]
     fn generated_keys_are_unique_and_long_enough() {
@@ -928,5 +963,6 @@ mod tests {
             !masked.contains("watch"),
             "a short unprefixed credential must not be logged whole: {masked}"
         );
+        assert_eq!(redact("live_"), "…");
     }
 }

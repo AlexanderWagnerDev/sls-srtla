@@ -8,7 +8,7 @@
 //! silent fallback (`NFR-03`).
 
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -30,6 +30,10 @@ pub struct Config {
     pub server: ServerConfig,
     /// Bitrate and player limits applied to every stream unless overridden.
     pub limits: LimitsConfig,
+    /// When wrong keys block an address.
+    pub auth: AuthConfig,
+    /// How much of addresses and keys is shown.
+    pub privacy: PrivacyConfig,
     /// Optional compatibility with legacy publisher stream IDs.
     pub compatibility: CompatibilityConfig,
 }
@@ -44,6 +48,8 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
             limits: LimitsConfig::default(),
+            auth: AuthConfig::default(),
+            privacy: PrivacyConfig::default(),
             compatibility: CompatibilityConfig::default(),
         }
     }
@@ -363,6 +369,14 @@ pub struct ApiConfig {
     pub player_key_as_stats_key: bool,
     /// Maximum request body.
     pub max_body_bytes: usize,
+    /// Maximum open HTTP connections; 0 takes half of the process's file limit.
+    pub max_connections: usize,
+    /// A connection without a request is closed after this long.
+    #[serde(with = "crate::duration")]
+    pub idle_timeout: Duration,
+    /// Time for one request, its body included.
+    #[serde(with = "crate::duration")]
+    pub request_timeout: Duration,
 }
 
 impl Default for ApiConfig {
@@ -374,6 +388,9 @@ impl Default for ApiConfig {
             trust_forwarded_for: false,
             player_key_as_stats_key: true,
             max_body_bytes: 64 * 1024,
+            max_connections: 0,
+            idle_timeout: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -441,6 +458,100 @@ impl Default for ServerConfig {
             publisher_exit_delay: Duration::from_secs(60),
             idle_streams_timeout: Duration::from_secs(60),
             webhook_queue: 10_000,
+        }
+    }
+}
+
+/// When wrong keys block an address, and which valid keys still work there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthConfig {
+    /// Different wrong keys from one address within `ban_window` that block it;
+    /// 0 never blocks.
+    pub ban_after_wrong_keys: usize,
+    /// Window in which wrong keys are counted.
+    #[serde(with = "crate::duration")]
+    pub ban_window: Duration,
+    /// How long a block lasts.
+    #[serde(with = "crate::duration")]
+    pub ban_duration: Duration,
+    /// Characters after a prefix such as `live_` from which a valid key works
+    /// during a block; 0 lets every valid key through.
+    pub long_key_length: usize,
+    /// How long a shorter key keeps working during a block from a network where it
+    /// was used.
+    #[serde(with = "crate::duration")]
+    pub remember_network: Duration,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            ban_after_wrong_keys: 10,
+            ban_window: Duration::from_secs(10 * 60),
+            ban_duration: Duration::from_secs(60),
+            long_key_length: 12,
+            remember_network: Duration::from_secs(30 * 24 * 60 * 60),
+        }
+    }
+}
+
+/// How much of client addresses and stream keys the server shows.
+///
+/// Reloadable. Only for output: authentication, bans, rate limits and the
+/// takeover check always use the full values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrivacyConfig {
+    /// Client addresses in the API, the log and the stored access log.
+    pub ip_addresses: IpDisplay,
+    /// Publisher and player keys for `read` API keys and in webhooks. `write` and
+    /// `admin` keys always see them in full, the log never does.
+    pub keys: KeyDisplay,
+}
+
+/// How a publisher or player key is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyDisplay {
+    /// `live_abcd…`
+    #[default]
+    Masked,
+    /// The whole key. Whoever reads it can publish or play.
+    Full,
+}
+
+/// How much of a client IP address is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpDisplay {
+    /// `100.100.100.6`
+    #[default]
+    Full,
+    /// `100.100.100.0`; an IPv6 address keeps its first 48 bits.
+    HideLast,
+    /// `100.100.0.0`; an IPv6 address keeps its first 32 bits.
+    HideLastTwo,
+}
+
+impl IpDisplay {
+    /// The address to show for `ip`.
+    #[must_use]
+    pub fn apply(self, ip: IpAddr) -> IpAddr {
+        let (v4_bits, v6_bits) = match self {
+            Self::Full => return ip,
+            Self::HideLast => (24, 48),
+            Self::HideLastTwo => (16, 32),
+        };
+        // An IPv4 client of a dual-stack listener arrives as `::ffff:a.b.c.d`,
+        // where the first 48 bits say nothing.
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from_bits(
+                v4.to_bits() & (u32::MAX << (32 - v4_bits)),
+            )),
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(
+                v6.to_bits() & (u128::MAX << (128 - v6_bits)),
+            )),
         }
     }
 }
@@ -604,6 +715,27 @@ impl Config {
         if self.database.path.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("database.path must be set".into()));
         }
+        // Both bound the wrong keys kept per address: after the threshold each
+        // further one costs a block.
+        const BAN: std::ops::RangeInclusive<Duration> =
+            Duration::from_secs(1)..=Duration::from_secs(24 * 60 * 60);
+        if !BAN.contains(&self.auth.ban_window) || !BAN.contains(&self.auth.ban_duration) {
+            return Err(ConfigError::Invalid(
+                "auth.ban_window and auth.ban_duration must be 1s..=24h".into(),
+            ));
+        }
+        if self.auth.ban_after_wrong_keys > 1000 {
+            return Err(ConfigError::Invalid(
+                "auth.ban_after_wrong_keys must be at most 1000".into(),
+            ));
+        }
+        if self.api.idle_timeout < Duration::from_secs(1)
+            || self.api.request_timeout < Duration::from_secs(1)
+        {
+            return Err(ConfigError::Invalid(
+                "api.idle_timeout and api.request_timeout must be at least 1s".into(),
+            ));
+        }
         if self.server.worker_threads > 64 {
             return Err(ConfigError::Invalid(
                 "server.worker_threads above 64 is not useful".into(),
@@ -620,6 +752,13 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a publisher needs a passphrase of its stream: unencrypted ingest is
+    /// off and the listener has no passphrase that covers every stream.
+    #[must_use]
+    pub fn stream_passphrase_required(&self) -> bool {
+        !self.ingest.allow_unencrypted && self.ingest.effective_passphrase().is_none()
     }
 
     /// Effective SRT options for the publisher listener.
@@ -724,6 +863,47 @@ mod tests {
             assert_eq!(cfg.ingest.latency_ms, 120);
             assert_eq!(cfg.server.publisher_exit_delay, Duration::from_secs(60));
             assert_eq!(cfg.server.idle_streams_timeout, Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn ban_and_timeout_values_are_validated() {
+        let check = |text: &str| toml::from_str::<Config>(text).unwrap().validate();
+        assert!(check("[auth]\nban_after_wrong_keys = 0\nban_window = \"5m\"\n").is_ok());
+        for bad in [
+            "[auth]\nban_window = \"0s\"\n",
+            "[auth]\nban_duration = \"25h\"\n",
+            "[auth]\nban_after_wrong_keys = 1001\n",
+            "[api]\nidle_timeout = \"0s\"\n",
+            "[api]\nrequest_timeout = \"500ms\"\n",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn privacy_defaults_and_values() {
+        let default = toml::from_str::<Config>("").unwrap().privacy;
+        assert_eq!(default.ip_addresses, IpDisplay::Full);
+        assert_eq!(default.keys, KeyDisplay::Masked);
+        let set = "[privacy]\nip_addresses = \"hide_last_two\"\nkeys = \"full\"\n";
+        let set = toml::from_str::<Config>(set).unwrap().privacy;
+        assert_eq!(set.ip_addresses, IpDisplay::HideLastTwo);
+        assert_eq!(set.keys, KeyDisplay::Full);
+        assert!(toml::from_str::<Config>("[privacy]\nip_addresses = \"none\"\n").is_err());
+    }
+
+    #[test]
+    fn a_shown_address_loses_its_last_parts() {
+        for (ip, last, last_two) in [
+            ("100.100.100.6", "100.100.100.0", "100.100.0.0"),
+            ("::ffff:100.100.100.6", "100.100.100.0", "100.100.0.0"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1::", "2001:db8::"),
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(IpDisplay::Full.apply(ip), ip);
+            assert_eq!(IpDisplay::HideLast.apply(ip).to_string(), last);
+            assert_eq!(IpDisplay::HideLastTwo.apply(ip).to_string(), last_two);
         }
     }
 

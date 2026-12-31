@@ -102,7 +102,10 @@ Verify with `ss -unm 'sport = :5000'` and look at the receive and send queues.
 Publishers and players connected over SRT need no descriptor of their own: libsrt serves all of them
 through the listener's UDP socket (measured: 33 descriptors with 0 and with 100 players). Each SRTLA
 group (at most `max_groups`, 1024 by default) uses one for its upstream socket, and each open HTTP
-connection uses one. A service limit of 16384 leaves ample room:
+connection uses one. The limit comes from the operating system, often 1024. With
+`api.max_connections = 0` (the default) HTTP connections take at most half of it, so they cannot use
+up what SRTLA needs. A value you set yourself is used as it is and must leave room for SRTLA. A
+service limit of 16384 leaves ample room:
 
 ```ini
 [Service]
@@ -181,8 +184,8 @@ Suggested alerts:
 | `rate(srtla_links_removed_total[5m])` high while streams stay live | Links flap; check the sender's uplinks.                                                                       |
 
 `GET /healthz` is for liveness, `GET /readyz` for readiness. Readiness requires the database to
-answer, so a degraded database takes the instance out of rotation instead of failing requests. The
-legacy SLS `/health` path is not served; update probes to `/healthz` or `/readyz`.
+answer and the SRTLA receiver to work, so a degraded instance leaves the rotation instead of failing
+requests. The legacy SLS `/health` path is not served; update probes to `/healthz` or `/readyz`.
 
 ## Logging
 
@@ -195,12 +198,15 @@ RUST_LOG=server=debug,libsrt=debug  # libsrt internals, very loud
 RUST_LOG=server::worker=trace       # per-socket detail
 ```
 
-Keys are never logged. A stats key in a query string and every credential path under `/stats/` are
-stripped before the line is written, so `GET /stats?key=sts_…`, `GET /stats/play_feed1` and
-`GET /stats/srt-handy/live_123456?legacy=1` all appear as `GET /stats`. Access-log rows and
-Prometheus labels contain only `/stats` or numeric stream ids, including for the opt-in legacy stats
-endpoints. Client software (such as NOALBS) can still log URLs it sends; treat those logs as
-sensitive.
+Client addresses appear as [`privacy.ip_addresses`](CONFIGURATION.md#privacy) says. libsrt's own
+lines are an exception: with `debug` they contain full addresses.
+
+Keys are never logged in full; at most a masked form such as `play_abcd…` appears. A stats key in a
+query string and every credential path under `/stats/` are stripped before the line is written, so
+`GET /stats?key=sts_…`, `GET /stats/play_feed1` and `GET /stats/srt-handy/live_123456?legacy=1` all
+appear as `GET /stats`. Access-log rows and Prometheus labels contain only `/stats` or numeric
+stream ids, including for the opt-in legacy stats endpoints. Client software (such as NOALBS) can
+still log URLs it sends; treat those logs as sensitive.
 
 ## Troubleshooting
 
@@ -208,14 +214,14 @@ sensitive.
 
 The SRT rejection reason carries an HTTP-like status:
 
-| Status | Cause                                                                                                                                      |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 401    | No stream id.                                                                                                                              |
-| 403    | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, or a player key used on the ingest port. |
-| 404    | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting).   |
-| 409    | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address).   |
-| 429    | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban.                                           |
-| 503    | A passphrase is configured but the encryption key is missing. The server also logs an error then.                                          |
+| Status | Cause                                                                                                                                                                                                                                                                                                            |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | No stream id.                                                                                                                                                                                                                                                                                                    |
+| 403    | Unknown publisher key, unknown/revoked legacy alias (or compatibility disabled), inactive stream, a player key used on the ingest port, or a stream without a passphrase while `ingest.allow_unencrypted` is `false` and `ingest.passphrase` is unset (the log says so).                                         |
+| 404    | A player asked with an unknown key, or for a stream that is not live (never published since start, publisher gone, or still connecting).                                                                                                                                                                         |
+| 409    | A second publisher with the same key from a different IP, when the stream's takeover policy is `0` (never) or `1` (same source address).                                                                                                                                                                         |
+| 429    | The stream limit, the player limit, the limit of sessions per player key or the brute-force ban (ten different wrong keys from one address in ten minutes, for a minute; a valid key with 12 or more characters after its prefix still works, a shorter one if it worked from that network in the last 30 days). |
+| 503    | A passphrase is configured but the encryption key is missing. The server also logs an error then.                                                                                                                                                                                                                |
 
 A player that keeps retrying an offline stream produces one 404 per attempt. That is expected and
 logged at debug level only (`handshake rejected` with the peer and the status); libsrt's own two
