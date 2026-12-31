@@ -310,15 +310,21 @@ mod tests {
         (addr, dir)
     }
 
-    /// Send a request on an open connection and read its response head.
+    /// Send a request on an open connection and read its whole response.
     async fn healthz(client: &mut TcpStream) -> String {
         client
             .write_all(b"GET /healthz HTTP/1.1\r\nhost: test\r\n\r\n")
             .await
             .unwrap();
-        let mut buffer = [0u8; 1024];
-        let read = client.read(&mut buffer).await.unwrap();
-        String::from_utf8_lossy(&buffer[..read]).into_owned()
+        let mut response = String::new();
+        // One read may return only a part; the body is one flat JSON object.
+        while !response.ends_with('}') {
+            let mut buffer = [0u8; 1024];
+            let read = client.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "closed after {response:?}");
+            response.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
+        }
+        response
     }
 
     /// Wait until the server closed the connection.

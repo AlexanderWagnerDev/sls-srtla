@@ -3356,6 +3356,11 @@ pub(crate) mod tests {
             &entry,
             test_publisher_session(id, "live_abcdefgh", None, None),
         );
+        let ip = "127.0.0.1".parse().unwrap();
+        shared
+            .registry
+            .add_player(&entry, "play_abcdefgh", ip, 120, 0, 10)
+            .unwrap();
         for path in [
             "/api/v1/streams".to_string(),
             format!("/api/v1/streams/{id}"),
@@ -3370,9 +3375,8 @@ pub(crate) mod tests {
                 assert_eq!(status, StatusCode::OK, "{path}");
                 assert_eq!(body.contains("live_abcdefgh"), visible, "{path}: {body}");
                 assert!(body.contains("live_abcd"), "{path}: {body}");
-                if path.contains("streams") {
-                    assert_eq!(body.contains("play_abcdefgh"), visible, "{path}: {body}");
-                }
+                assert_eq!(body.contains("play_abcdefgh"), visible, "{path}: {body}");
+                assert!(body.contains("play_abcd"), "{path}: {body}");
             }
         }
     }
