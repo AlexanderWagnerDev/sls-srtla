@@ -69,7 +69,7 @@ RFC 9457 `application/problem+json`:
 No authentication. Returns 200 while serving, 503 while draining.
 
 ```json
-{ "status": "ok", "version": "0.1.6", "libsrt": "1.5.7", "schema": "stats.v1", "uptime_s": 68 }
+{ "status": "ok", "version": "0.2.0", "libsrt": "1.5.7", "schema": "stats.v1", "uptime_s": 68 }
 ```
 
 ### `GET /readyz`
@@ -88,7 +88,7 @@ Requires `read`. Version, libsrt version, uptime, limits, listener addresses and
 
 ```json
 {
-  "version": "0.1.6",
+  "version": "0.2.0",
   "libsrt": "1.5.7",
   "schema": "stats.v1",
   "uptime_s": 68,

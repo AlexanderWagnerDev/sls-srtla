@@ -1,7 +1,7 @@
 # Implementation status
 
 What works, what is verified by running, and what is still open. The honest short version, as of
-0.1.6 (alpha): the server works and is tested on real sockets and with real clients; NOALBS reads it
+0.2.0 (alpha): the server works and is tested on real sockets and with real clients; NOALBS reads it
 through its existing SLS and OpenIRL adapters. A native NOALBS adapter and dedicated-hardware
 measurements remain open.
 
