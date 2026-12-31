@@ -11,6 +11,8 @@ the release notes.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Breaking changes
 
 - `api`: a `read` API key gets publisher and player keys only masked (`live_abcd…`) from
@@ -25,7 +27,8 @@ the release notes.
 ### Added
 
 - `api`: `api.max_connections` limits the open HTTP connections. The default `0` takes half of the
-  process's open file limit.
+  process's open file limit. One address gets at most a quarter of them, except loopback and, with
+  `api.trust_forwarded_for`, every address.
 - `auth`: the new `[auth]` section sets when wrong keys block an address and which valid keys keep
   working there.
 - `api`: `api.idle_timeout` (default 60 s) and `api.request_timeout` (default 30 s).
@@ -54,7 +57,10 @@ the release notes.
 
 ### Security
 
-- Security fixes in the SRT, SRTLA and HTTP listeners.
+- `api`: idle or stalled HTTP connections can no longer use up the process's open files.
+- `api`: with `api.trust_forwarded_for`, a client can no longer choose the address used for rate
+  limits and blocks when the proxy adds its own `X-Forwarded-For` header line.
+- `auth`: a successful login no longer resets the count of wrong keys of its address.
 
 ## [0.1.6] - 2026-12-30
 
@@ -605,7 +611,8 @@ what is not.
 - Throughput on dedicated hardware with `tc netem`, a long soak, and the reordering measurement are
   still open; see `docs/IMPLEMENTATION-STATUS.md`.
 
-[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlexanderWagnerDev/sls-srtla/compare/v0.1.3...v0.1.4
