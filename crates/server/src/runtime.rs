@@ -362,6 +362,14 @@ impl Server {
         if next.api.max_connections != before.api.max_connections {
             needs_restart.push("api.max_connections");
         }
+        if next.api.idle_timeout != before.api.idle_timeout
+            || next.api.request_timeout != before.api.request_timeout
+        {
+            needs_restart.push("api timeouts");
+        }
+        if next.auth != before.auth {
+            needs_restart.push("auth");
+        }
         if next.ingest.latency_ms != before.ingest.latency_ms
             || next.ingest.max_latency_ms != before.ingest.max_latency_ms
             || next.ingest.peer_latency_ms != before.ingest.peer_latency_ms
@@ -839,7 +847,7 @@ mod tests {
     use super::*;
 
     fn brute_force() -> crate::auth::BruteForce {
-        crate::auth::BruteForce::standard()
+        crate::auth::BruteForce::from_config(&crate::config::AuthConfig::default())
     }
 
     #[test]
@@ -883,6 +891,7 @@ mod tests {
             next.ingest.peer_latency_ms += 1;
             next.egress.min_latency_ms += 1;
             next.api.max_body_bytes += 1;
+            next.auth.ban_after_wrong_keys += 1;
             next.limits.max_bitrate_kbps += 1;
             next.compatibility.legacy_publisher_aliases = true;
             next.compatibility.legacy_stats_mode = crate::config::LegacyStatsMode::LegacySls15;
@@ -899,6 +908,7 @@ mod tests {
                 needs_restart.iter().any(|name| name.contains("latency")),
                 "a latency change must be reported: {needs_restart:?}"
             );
+            assert!(needs_restart.contains(&"auth"), "{needs_restart:?}");
             assert!(
                 needs_restart.contains(&"api.max_body_bytes"),
                 "a body limit change must be reported: {needs_restart:?}"

@@ -26,6 +26,9 @@ workflow publishes exactly that section as the release notes.
 
 - `api`: `api.max_connections` limits the open HTTP connections. The default `0`
   takes half of the process's open file limit.
+- `auth`: the new `[auth]` section sets when wrong keys block an address and which
+  valid keys keep working there.
+- `api`: `api.idle_timeout` (default 60 s) and `api.request_timeout` (default 30 s).
 - `privacy`: `privacy.ip_addresses` shortens client addresses in the API, the log and
   the access log to `100.100.100.0` (`"hide_last"`) or `100.100.0.0`
   (`"hide_last_two"`). The default `"full"` shows them as before.
@@ -34,8 +37,8 @@ workflow publishes exactly that section as the release notes.
 
 ### Changed
 
-- `api`: an HTTP connection without a request for 60 s is closed, and a request that
-  takes longer than 30 s answers 408.
+- `api`: an idle HTTP connection is closed, and a request that takes too long answers
+  408.
 - `auth`: ten different wrong keys within ten minutes block an address for a minute,
   instead of ten failed attempts within one minute. A device that repeats one
   outdated key no longer blocks its address.

@@ -6,6 +6,7 @@
 //! and no allocation (`NFR-02`). The listen callback runs on a libsrt thread, so
 //! this module must be lock-free on the read path and bounded in time.
 
+use crate::config::AuthConfig;
 use crate::db::{AuthSnapshot, Permissions, StreamDef};
 use crate::secret;
 use arc_swap::ArcSwap;
@@ -91,7 +92,7 @@ struct Failure {
 /// carrier NAT or a proxy for example, so two valid credentials pass it: a long
 /// one ([`secret::is_long`]), generated or chosen, and a short one that was used
 /// successfully from the same network ([`network`]) in the last
-/// [`REMEMBER_LOGIN`]. For any other credential the caller learns nothing during a
+/// `auth.remember_network`. For any other credential the caller learns nothing during a
 /// ban, so a guessing run still ends.
 ///
 /// Only different wrong credentials count: guessing needs many, while a device with
@@ -104,10 +105,10 @@ pub struct BruteForce {
     max_failures: usize,
     window: Duration,
     ban: Duration,
+    long_key_length: usize,
+    /// How long a network stays exempt from a ban for a credential used there.
+    remember: Duration,
 }
-
-/// How long a network stays exempt from a ban for a credential used there.
-const REMEMBER_LOGIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The network a login is remembered for: /24 for IPv4 and /48 for IPv6. A mobile
 /// device often gets another address of the same one.
@@ -134,16 +135,11 @@ impl Attempts {
             .is_some_and(|until| now < until)
     }
 
-    fn remembers(&self, ip: IpAddr, credential: u64, now: Instant) -> bool {
+    fn remembers(&self, ip: IpAddr, credential: u64, remember: Duration, now: Instant) -> bool {
         self.logins
             .get(&credential)
             .and_then(|networks| networks.get(&network(ip)))
-            .is_some_and(|at| now.saturating_duration_since(*at) < REMEMBER_LOGIN)
-    }
-
-    /// Whether a valid `credential` may log in during a ban of `ip`.
-    fn passes_ban(&self, ip: IpAddr, credential: &str, hash: u64, now: Instant) -> bool {
-        secret::is_long(credential) || self.remembers(ip, hash, now)
+            .is_some_and(|at| now.saturating_duration_since(*at) < remember)
     }
 
     fn remember(&mut self, ip: IpAddr, credential: u64, now: Instant) {
@@ -163,29 +159,42 @@ impl Attempts {
 }
 
 impl BruteForce {
-    /// The limits the server uses: ten different wrong credentials within ten
-    /// minutes ban the address for one minute, and until the ten minutes are over
-    /// each further one bans it again.
+    /// The limits of the `[auth]` section.
     #[must_use]
-    pub fn standard() -> Self {
-        Self::new(10, Duration::from_secs(600), Duration::from_secs(60))
+    pub fn from_config(config: &AuthConfig) -> Self {
+        Self {
+            long_key_length: config.long_key_length,
+            remember: config.remember_network,
+            ..Self::new(
+                config.ban_after_wrong_keys,
+                config.ban_window,
+                config.ban_duration,
+            )
+        }
     }
 
     /// `max_failures` different wrong credentials within `window` ban the address
-    /// for `ban`.
+    /// for `ban`, and until the window is over each further one bans it again.
+    /// 0 never bans.
     #[must_use]
     pub fn new(max_failures: usize, window: Duration, ban: Duration) -> Self {
+        let defaults = AuthConfig::default();
         Self {
             state: Mutex::new(Attempts::default()),
             hasher: RandomState::new(),
             max_failures,
             window,
             ban,
+            long_key_length: defaults.long_key_length,
+            remember: defaults.remember_network,
         }
     }
 
     /// Record a wrong `credential` and report whether the address is now banned.
     pub fn fail(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
+        if self.max_failures == 0 {
+            return false;
+        }
         let hash = self.hasher.hash_one(credential);
         let mut state = self.state.lock();
         let entry = state.failures.entry(ip).or_insert(Failure {
@@ -225,7 +234,26 @@ impl BruteForce {
     pub fn admits(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
         let state = self.state.lock();
         !state.is_banned(ip, now)
-            || state.passes_ban(ip, credential, self.hasher.hash_one(credential), now)
+            || self.passes_ban(
+                &state,
+                ip,
+                credential,
+                self.hasher.hash_one(credential),
+                now,
+            )
+    }
+
+    /// Whether a valid `credential` may log in during a ban of `ip`.
+    fn passes_ban(
+        &self,
+        state: &Attempts,
+        ip: IpAddr,
+        credential: &str,
+        hash: u64,
+        now: Instant,
+    ) -> bool {
+        secret::is_long(credential, self.long_key_length)
+            || state.remembers(ip, hash, self.remember, now)
     }
 
     /// Check the ban on a successful attempt with `credential`.
@@ -236,7 +264,7 @@ impl BruteForce {
     pub fn accept(&self, ip: IpAddr, credential: &str, now: Instant) -> bool {
         let hash = self.hasher.hash_one(credential);
         let mut state = self.state.lock();
-        if state.is_banned(ip, now) && !state.passes_ban(ip, credential, hash, now) {
+        if state.is_banned(ip, now) && !self.passes_ban(&state, ip, credential, hash, now) {
             return false;
         }
         state.remember(ip, hash, now);
@@ -252,7 +280,7 @@ impl BruteForce {
                 || now.saturating_duration_since(entry.window_start) < keep_for
         });
         state.logins.retain(|_, addresses| {
-            addresses.retain(|_, at| now.saturating_duration_since(*at) < REMEMBER_LOGIN);
+            addresses.retain(|_, at| now.saturating_duration_since(*at) < self.remember);
             !addresses.is_empty()
         });
     }
@@ -759,6 +787,30 @@ mod tests {
     }
 
     #[test]
+    fn the_auth_section_sets_the_ban() {
+        let now = Instant::now();
+        let limiter = |change: fn(&mut AuthConfig)| {
+            let mut config = AuthConfig {
+                ban_after_wrong_keys: 1,
+                ..AuthConfig::default()
+            };
+            change(&mut config);
+            BruteForce::from_config(&config)
+        };
+        let short_only = limiter(|c| c.long_key_length = 6);
+        assert!(short_only.fail(ip(), "wrong", now));
+        assert!(short_only.accept(ip(), "myfeed", now));
+        assert!(!short_only.accept(ip(), "feed1", now));
+        let off = limiter(|c| c.ban_after_wrong_keys = 0);
+        assert!(!off.fail(ip(), "wrong", now));
+        assert!(!off.is_banned(ip(), now));
+        let forgetful = limiter(|c| c.remember_network = Duration::ZERO);
+        assert!(forgetful.accept(ip(), "myfeed", now));
+        assert!(forgetful.fail(ip(), "wrong", now));
+        assert!(!forgetful.accept(ip(), "myfeed", now));
+    }
+
+    #[test]
     fn repeating_one_wrong_key_never_bans_the_address() {
         let a = auth();
         let now = Instant::now();
@@ -934,7 +986,7 @@ mod tests {
         assert!(limiter.admits(address(1), "shared", later));
         assert!(limiter.admits(ip(), "other", later));
 
-        let expired = later + REMEMBER_LOGIN;
+        let expired = later + AuthConfig::default().remember_network;
         limiter.prune(expired);
         assert!(limiter.state.lock().logins.is_empty());
         limiter.fail(ip(), "wrong", expired);

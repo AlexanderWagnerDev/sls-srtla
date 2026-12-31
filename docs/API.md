@@ -32,7 +32,7 @@ Valid keys with 12 or more characters (not counting a prefix such as `live_`) ke
 working during the block, whether the server generated them or you chose them. A
 shorter key such as `myfeed` can be guessed: it works during a block only from a
 network (IPv4 /24, IPv6 /48) where it worked in the last 30 days, and since the last
-restart. SRT handshakes, stats requests and API calls count separately, so an
+restart. The values are the defaults of [`[auth]`](CONFIGURATION.md#auth). SRT handshakes, stats requests and API calls count separately, so an
 attacker hammering the API cannot lock out a sender.
 
 ## Legacy compatibility (off by default)

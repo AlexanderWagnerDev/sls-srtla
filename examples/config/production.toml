@@ -80,6 +80,8 @@ trust_forwarded_for = false
 max_body_bytes = 65536
 # 0 means half of the open file limit (LimitNOFILE).
 max_connections = 0
+idle_timeout = "60s"
+request_timeout = "30s"
 
 [database]
 path = "/var/lib/sls/streams.db"
@@ -106,6 +108,18 @@ webhook_queue = 10000
 max_bitrate_kbps = 0
 bitrate_window = "5s"
 bitrate_action = "warn"
+
+[auth]
+# This many different wrong keys from one address within ban_window block it for
+# ban_duration. 0 never blocks.
+ban_after_wrong_keys = 10
+ban_window = "10m"
+ban_duration = "60s"
+# During a block, valid keys of this length (without a prefix such as live_) keep
+# working. Shorter ones work from networks where they were used within
+# remember_network.
+long_key_length = 12
+remember_network = "720h"
 
 [privacy]
 # Client addresses in the API, the log and the access log: "full" (100.100.100.6),

@@ -30,6 +30,8 @@ pub struct Config {
     pub server: ServerConfig,
     /// Bitrate and player limits applied to every stream unless overridden.
     pub limits: LimitsConfig,
+    /// When wrong keys block an address.
+    pub auth: AuthConfig,
     /// How much of addresses and keys is shown.
     pub privacy: PrivacyConfig,
     /// Optional compatibility with legacy publisher stream IDs.
@@ -46,6 +48,7 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
             limits: LimitsConfig::default(),
+            auth: AuthConfig::default(),
             privacy: PrivacyConfig::default(),
             compatibility: CompatibilityConfig::default(),
         }
@@ -368,6 +371,12 @@ pub struct ApiConfig {
     pub max_body_bytes: usize,
     /// Maximum open HTTP connections; 0 takes half of the process's file limit.
     pub max_connections: usize,
+    /// A connection without a request is closed after this long.
+    #[serde(with = "crate::duration")]
+    pub idle_timeout: Duration,
+    /// Time for one request, its body included.
+    #[serde(with = "crate::duration")]
+    pub request_timeout: Duration,
 }
 
 impl Default for ApiConfig {
@@ -380,6 +389,8 @@ impl Default for ApiConfig {
             player_key_as_stats_key: true,
             max_body_bytes: 64 * 1024,
             max_connections: 0,
+            idle_timeout: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -447,6 +458,40 @@ impl Default for ServerConfig {
             publisher_exit_delay: Duration::from_secs(60),
             idle_streams_timeout: Duration::from_secs(60),
             webhook_queue: 10_000,
+        }
+    }
+}
+
+/// When wrong keys block an address, and which valid keys still work there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthConfig {
+    /// Different wrong keys from one address within `ban_window` that block it;
+    /// 0 never blocks.
+    pub ban_after_wrong_keys: usize,
+    /// Window in which wrong keys are counted.
+    #[serde(with = "crate::duration")]
+    pub ban_window: Duration,
+    /// How long a block lasts.
+    #[serde(with = "crate::duration")]
+    pub ban_duration: Duration,
+    /// Characters after a prefix such as `live_` from which a valid key works
+    /// during a block; 0 lets every valid key through.
+    pub long_key_length: usize,
+    /// How long a shorter key keeps working during a block from a network where it
+    /// was used.
+    #[serde(with = "crate::duration")]
+    pub remember_network: Duration,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            ban_after_wrong_keys: 10,
+            ban_window: Duration::from_secs(10 * 60),
+            ban_duration: Duration::from_secs(60),
+            long_key_length: 12,
+            remember_network: Duration::from_secs(30 * 24 * 60 * 60),
         }
     }
 }
@@ -670,6 +715,27 @@ impl Config {
         if self.database.path.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("database.path must be set".into()));
         }
+        // Both bound the wrong keys kept per address: after the threshold each
+        // further one costs a block.
+        const BAN: std::ops::RangeInclusive<Duration> =
+            Duration::from_secs(1)..=Duration::from_secs(24 * 60 * 60);
+        if !BAN.contains(&self.auth.ban_window) || !BAN.contains(&self.auth.ban_duration) {
+            return Err(ConfigError::Invalid(
+                "auth.ban_window and auth.ban_duration must be 1s..=24h".into(),
+            ));
+        }
+        if self.auth.ban_after_wrong_keys > 1000 {
+            return Err(ConfigError::Invalid(
+                "auth.ban_after_wrong_keys must be at most 1000".into(),
+            ));
+        }
+        if self.api.idle_timeout < Duration::from_secs(1)
+            || self.api.request_timeout < Duration::from_secs(1)
+        {
+            return Err(ConfigError::Invalid(
+                "api.idle_timeout and api.request_timeout must be at least 1s".into(),
+            ));
+        }
         if self.server.worker_threads > 64 {
             return Err(ConfigError::Invalid(
                 "server.worker_threads above 64 is not useful".into(),
@@ -797,6 +863,21 @@ mod tests {
             assert_eq!(cfg.ingest.latency_ms, 120);
             assert_eq!(cfg.server.publisher_exit_delay, Duration::from_secs(60));
             assert_eq!(cfg.server.idle_streams_timeout, Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn ban_and_timeout_values_are_validated() {
+        let check = |text: &str| toml::from_str::<Config>(text).unwrap().validate();
+        assert!(check("[auth]\nban_after_wrong_keys = 0\nban_window = \"5m\"\n").is_ok());
+        for bad in [
+            "[auth]\nban_window = \"0s\"\n",
+            "[auth]\nban_duration = \"25h\"\n",
+            "[auth]\nban_after_wrong_keys = 1001\n",
+            "[api]\nidle_timeout = \"0s\"\n",
+            "[api]\nrequest_timeout = \"500ms\"\n",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
         }
     }
 

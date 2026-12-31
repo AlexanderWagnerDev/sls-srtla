@@ -4,7 +4,7 @@
 //!
 //! An HTTP connection takes a file descriptor of the process, and so does every
 //! SRTLA group. The number of connections is therefore limited, and a connection
-//! that sends no request is closed after [`IDLE_TIMEOUT`].
+//! that sends no request is closed after `api.idle_timeout`.
 
 use crate::runtime::Shared;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -16,10 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tower::Service;
-
-/// How long a connection may take to send a request head, measured from its start
-/// or from the previous response.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Connections when the file limit is unknown: half of the usual 1024.
 const DEFAULT_CONNECTIONS: usize = 512;
@@ -114,7 +110,8 @@ impl Drop for Slot {
 
 /// Serve the API on `listener` until the task is dropped.
 pub async fn serve(shared: Arc<Shared>, listener: TcpListener) {
-    serve_with(shared, listener, IDLE_TIMEOUT).await;
+    let idle_timeout = shared.config.api.idle_timeout;
+    serve_with(shared, listener, idle_timeout).await;
 }
 
 async fn serve_with(shared: Arc<Shared>, listener: TcpListener, idle_timeout: Duration) {

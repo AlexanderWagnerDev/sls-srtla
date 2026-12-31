@@ -211,6 +211,8 @@ to parse, so nothing is silently ignored.
 | `player_key_as_stats_key` | `true` | Accept a player key as the key on `/stats?key=`. Off requires the stream's or a player's own stats key. |
 | `max_body_bytes` | `65536` | Maximum request body. |
 | `max_connections` | `0` | Maximum open HTTP connections; a connection beyond it is closed at once. `0` takes half of the process's open file limit (`LimitNOFILE`), 512 where that is unknown. One address gets at most a quarter, except loopback and, with `trust_forwarded_for`, every address. |
+| `idle_timeout` | `"60s"` | A connection without a request is closed after this long. At least 1 s. |
+| `request_timeout` | `"30s"` | Time for one request, its body included; a longer one answers `408`. At least 1 s. |
 
 The modern `/stats` routes always require a key: the stream's stats key, a
 player's own stats key, or (while `player_key_as_stats_key` is on) a player key.
@@ -222,9 +224,6 @@ prefer the modern stats URLs for new setups.
 A request over the limit answers `429` with `Retry-After: 1`. `/healthz`, `/readyz`
 and `/metrics` are never throttled, so a monitoring scrape cannot be starved by user
 traffic.
-
-A connection without a request for 60 s is closed; a client opens a new one for its
-next request. A request that takes longer than 30 s, its body included, answers `408`.
 
 ## Reloading with `SIGHUP`
 
@@ -238,7 +237,8 @@ next request. A request that takes longer than 30 s, its body included, answers 
 
 These need a restart, because they were consumed while binding a socket or
 building a listener: every `listen` address, `srtla.enabled`, the latencies,
-`ingest.passphrase`, `api.max_body_bytes`, `api.max_connections`, limits, receiver settings,
+`ingest.passphrase`, `api.max_body_bytes`, `api.max_connections`,
+`api.idle_timeout`, `api.request_timeout`, `[auth]`, limits, receiver settings,
 `compatibility.legacy_publisher_aliases`, `compatibility.legacy_stats_mode` and
 `server.worker_threads`. Alias creation and revocation need no restart. The log
 names them:
@@ -296,6 +296,19 @@ that would invalidate them all.
 
 Which publisher may replace a live one is set per stream, through the stream
 API (see `docs/API.md`): never, from the same source address, or always.
+
+## `[auth]`
+
+When wrong keys block an address. SRT handshakes, stats requests and API calls are
+counted separately.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ban_after_wrong_keys` | `10` | Different wrong keys from one address within `ban_window` that block it. Repeating one key counts once. `0` never blocks. Maximum 1000. |
+| `ban_window` | `"10m"` | Window in which wrong keys are counted. After a block, each further wrong key blocks again until the window is over. 1 s to 24 h. |
+| `ban_duration` | `"60s"` | How long a block lasts. 1 s to 24 h. |
+| `long_key_length` | `12` | A valid key with this many characters after a prefix such as `live_` keeps working during a block. `0` lets every valid key through; short keys can then be guessed. |
+| `remember_network` | `"720h"` | A shorter key keeps working during a block from a network (IPv4 /24, IPv6 /48) where it was used within this time. Forgotten on a restart. `"0s"` turns it off. |
 
 ## `[privacy]`
 

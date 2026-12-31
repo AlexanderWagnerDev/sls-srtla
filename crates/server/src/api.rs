@@ -177,12 +177,10 @@ impl ApiState {
     }
 }
 
-/// The longest a request may take, reading its body included.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Build the router.
 #[must_use]
 pub fn router(shared: Arc<Shared>) -> Router {
+    let request_timeout = shared.config.api.request_timeout;
     let limiter = Arc::new(RateLimiter::new());
     let state = ApiState { shared, limiter };
     Router::new()
@@ -253,7 +251,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         // A client that never finishes its body must not hold its connection.
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
+            request_timeout,
         ))
         .with_state(state)
 }
