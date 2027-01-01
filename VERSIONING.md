@@ -88,6 +88,7 @@ Releases are built and published only by
      ```
 
      (for the first release: `.../releases/tag/v0.1.0`);
+
    - update `docs/IMPLEMENTATION-STATUS.md` if the state changed;
    - check locally:
 
