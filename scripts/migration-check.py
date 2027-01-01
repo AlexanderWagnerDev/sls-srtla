@@ -12,8 +12,8 @@ the server under test then opens copies of them:
 * a database created by an earlier release -> this server -> back again
 
 ffmpeg publishes and plays real SRT streams after each step. Every id and key is
-synthetic. The script uses only the standard library and exits with 1 when a
-check fails.
+synthetic. The script uses only the Python standard library and exits with 1 when a
+check fails. OpenIRL runs require stdbuf (GNU coreutils) to capture its startup log.
 
 Usage: migration-check.py --server BIN [--openirl BIN [--openirl-lib DIR]]
                           [--previous BIN]...
@@ -204,7 +204,7 @@ class Rig:
     rate_limit_api 1000;
     rate_limit_stats 1000;
     database_path {self.database};
-    log_file /dev/stdout;
+    log_file /dev/null;
     log_level info;
     server {{
         listen_player {self.egress};
@@ -221,7 +221,10 @@ class Rig:
 }}
 """)
         env = {"LD_LIBRARY_PATH": args.openirl_lib} if args.openirl_lib else None
-        process = Process([args.openirl, "-c", config],
+        # OpenIRL's C logger does not flush stdout when redirected to a file.
+        # Its one-time admin key must be visible while the server is still running.
+        # The secondary log sink is /dev/null to avoid writing every line twice.
+        process = Process(["stdbuf", "-oL", "-eL", args.openirl, "-c", config],
                           os.path.join(self.directory, "openirl.log"), env)
         if not process.wait_ready(self.base + "/health"):
             raise RuntimeError("the OpenIRL server did not start: " + process.text()[-800:])
@@ -669,6 +672,8 @@ def main():
         parser.error("give --openirl, --previous or both")
     if shutil.which("ffmpeg") is None:
         parser.error("ffmpeg with SRT support is required")
+    if args.openirl and shutil.which("stdbuf") is None:
+        parser.error("stdbuf (GNU coreutils) is required for OpenIRL startup logs")
     work = tempfile.mkdtemp(prefix="migration-check-")
 
     try:
