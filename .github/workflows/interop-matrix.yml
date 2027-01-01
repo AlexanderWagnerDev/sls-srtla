@@ -469,9 +469,9 @@ jobs:
         if: matrix.client == 'moblin'
         env:
           # renovate: datasource=npm depName=appium
-          APPIUM_VERSION: 4.1.0
+          APPIUM_VERSION: 4.2.0
           # renovate: datasource=npm depName=appium-xcuitest-driver
-          XCUITEST_DRIVER_VERSION: 13.16.1
+          XCUITEST_DRIVER_VERSION: 13.17.2
         run: |
           npm install -g --ignore-scripts "appium@$APPIUM_VERSION"
           appium driver install "xcuitest@$XCUITEST_DRIVER_VERSION"
