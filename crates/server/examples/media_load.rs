@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Publishers and players for `scripts/bench-stats.py`: many plain SRT and
 //! bonded SRTLA streams at once, with what arrives at the players measured.
 //!

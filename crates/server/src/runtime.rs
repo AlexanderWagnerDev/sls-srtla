@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Process lifecycle: thread startup, accept loops, signals and shutdown.
 //!
 //! The runtime owns every thread and every listener. Shutdown is a coordinated

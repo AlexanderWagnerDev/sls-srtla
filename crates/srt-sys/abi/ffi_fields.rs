@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 // The field lists of the ABI-critical C structs, in one place.
 //
 // Included by `src/lib.rs` (which expands each list into the Rust FFI type)

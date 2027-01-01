@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+# SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 # One ABI of the SRT layer, built for the platform of the container. The
 # `abi-matrix` workflow runs this for every shipped architecture:
 #

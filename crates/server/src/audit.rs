@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Writes the access log without making the request wait for SQLite.
 //!
 //! A row per API and `/stats` request is part of the audit trail, but writing it

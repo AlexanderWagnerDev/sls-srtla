@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Statistics and socket configuration presets.
 //!
 //! `Stats` is a plain Rust struct with explicit fields: the C struct is not

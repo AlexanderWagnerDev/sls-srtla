@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Webhook delivery: the thread that actually sends events.
 //!
 //! The signing and retry policy live in [`crate::webhooks`]; this module runs them.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! The HTTP listener: accepts connections and bounds how many stay open.
 //!
 //! An HTTP connection takes a file descriptor of the process, and so does every

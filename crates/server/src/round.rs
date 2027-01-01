@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! A per-round staging buffer for one epoll batch.
 //!
 //! The worker reads up to 64 packets from a publisher and then sends them to every

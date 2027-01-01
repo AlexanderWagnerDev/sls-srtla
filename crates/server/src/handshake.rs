@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! What the listen hook decided, carried over to `accept`.
 //!
 //! libsrt runs the hook on its receive thread, before the connection exists, and

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! HTTP load for the statistics endpoints, driven by `scripts/bench-stats.py`.
 //!
 //! Open loop: every connection sends on a fixed schedule, and a latency is

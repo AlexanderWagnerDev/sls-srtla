@@ -32,7 +32,7 @@ proposing new functionality.
 
    ```rust
    // SPDX-License-Identifier: MIT
-   // SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+   // SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
    ```
 
 6. Test what you build. A new branch, loop or parser needs a test whose name states the rule

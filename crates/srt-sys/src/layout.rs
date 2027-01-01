@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! Architecture-independent layout assertions.
 //!
 //! The ABI equivalence with the C header is proven in `build.rs`: the same

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 AlexanderWagnerDev
+// SPDX-FileCopyrightText: 2027 AlexanderWagnerDev
 //! The SRT media worker: one epoll loop per shard, publisher to player fan-out.
 //!
 //! A worker owns one libsrt epoll instance, a wake pipe, a packet pool and a local
