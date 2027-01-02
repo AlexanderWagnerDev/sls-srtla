@@ -208,6 +208,13 @@ that stay: the ACK throttle (`ACK-02`, `ACK-05`) and the filler for header-only 
 
 ## Verified by running
 
+- Migration CI (2027-01-02): the pinned OpenIRL 1.5.2 logger uses buffered C stdout when
+  redirected to a file. The real-database migration fixture now starts OpenIRL through
+  `stdbuf -oL -eL` (GNU coreutils), with its duplicate file-log sink disabled, so the one-time
+  admin key is available to the test before the process exits. All database/API/media checks
+  remain enabled. A local C stdout-buffering reproduction failed before the change and passed
+  after it; the full migration CI result for this change still needs verification.
+
 - Legacy publisher aliases and opt-in legacy stats compatibility (2026-12-27, feature branches):
   Rust 1.95 Linux container — `cargo test -p sls-srtla --all-targets --locked` passes 262 library
   tests plus 19 e2e, 19 access-control, 2 IPv6, 30 migration, 8 passphrase, 10 publisher-alias, 7
