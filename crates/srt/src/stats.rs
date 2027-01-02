@@ -26,6 +26,12 @@ pub struct Stats {
     pub byte_rcv_drop_total: u64,
     pub pkt_retrans_total: i64,
     pub pkt_rcv_retrans: i64,
+    /// Packet filter (FEC) control packets received
+    /// (`pktRcvFilterExtraTotal`); `pkt_recv_total` includes them.
+    pub pkt_rcv_filter_extra_total: i64,
+    /// Packets the filter rebuilt (`pktRcvFilterSupplyTotal`);
+    /// `pkt_recv_unique_total` includes them, `pkt_recv_total` does not.
+    pub pkt_rcv_filter_supply_total: i64,
     pub pkt_reorder_distance: i64,
     pub pkt_reorder_tolerance: i64,
     /// Packets that arrived after their slot was already acknowledged or
@@ -72,6 +78,8 @@ impl Stats {
             byte_rcv_drop_total: r.byteRcvDropTotal,
             pkt_retrans_total: i64::from(r.pktRetransTotal),
             pkt_rcv_retrans: i64::from(r.pktRcvRetrans),
+            pkt_rcv_filter_extra_total: i64::from(r.pktRcvFilterExtraTotal),
+            pkt_rcv_filter_supply_total: i64::from(r.pktRcvFilterSupplyTotal),
             pkt_reorder_distance: i64::from(r.pktReorderDistance),
             pkt_reorder_tolerance: i64::from(r.pktReorderTolerance),
             pkt_rcv_belated: r.pktRcvBelated,

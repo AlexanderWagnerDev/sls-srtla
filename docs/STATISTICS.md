@@ -147,14 +147,20 @@ a gap on one link is not a loss.
 libsrt's own loss counter (`pktRcvLossTotal`) goes up by every gap in the sequence numbers and is
 not taken back when the packets arrive a moment later. Over SRTLA the links have different delays,
 so it can report 30 % loss on a stream that misses nothing. A packet that is really missing is
-either retransmitted or dropped as too late, so `pkt_loss_total` is the smaller of `pktRcvLossTotal`
-and `pktRcvRetrans` + `pktRcvDropTotal`. `pkt_loss_rate`, `health`, and the loss fields of the SLS
+either retransmitted or dropped as too late, so `pkt_loss_total` adds up:
+
+- retransmissions received (`pktRcvRetrans`), minus every surplus copy of a packet that arrived more
+  than once, because then the retransmission was not needed, and
+- packets dropped as too late (`pktRcvDropTotal`).
+
+It is never higher than `pktRcvLossTotal`. `pkt_loss_rate`, `health`, and the loss fields of the SLS
 shapes follow from it.
 
-- It is an upper bound: needless retransmissions of a packet that was only late still count.
 - A missing packet counts when its retransmission arrives or when it is dropped, not when the gap
   opens.
 - Packets repaired by SRT FEC without a retransmission do not count.
+- A sender that deliberately sends packets twice over different links hides recovered losses;
+  packets a viewer misses still count.
 
 ### Health
 
