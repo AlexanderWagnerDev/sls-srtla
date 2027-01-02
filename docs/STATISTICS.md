@@ -76,7 +76,7 @@ between requests, and nothing is stored in the database.
 | `schema`                | string            |            | Always `"stats.v1"`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `bitrate_kbps`          | integer or `null` | kbit/s     | Payload bitrate of the current publisher over the **last closed bitrate window** (`limits.bitrate_window`, default 5 s). `null` during initial warm-up and while no publisher is connected. `0` when the connected publisher has not closed a window for three configured window lengths (at least 3 s), measured from connection time before the first window and from the last closed window thereafter.                                                                                                                                                |
 | `throughput_kbps`       | integer or `null` | kbit/s     | Average payload bitrate of the current publisher **since it connected**: bytes received × 8 / connected time. `null` in the publisher's first second and without a publisher. It is not a total including duplicates; for SRTLA, duplicates are already removed before the SRT socket.                                                                                                                                                                                                                                                                    |
-| `pkt_loss_total`        | integer           | packets    | Packets libsrt detected as missing since the current publisher connected (`pktRcvLossTotal`). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed.                                                                                                                                                                                                                                                                                                                               |
+| `pkt_loss_total`        | integer           | packets    | Packets missing since the current publisher connected, without packets that only arrived out of order, see [Loss](#loss). Most are recovered by retransmission; the ones that are not show up as too-late drops. `0` until the first window has closed.                                                                                                                                                                                                                                                                                                   |
 | `pkt_loss_rate`         | number or `null`  | percent    | Missing packets in the **last closed window** as a share of the packets expected in it: lost / (received unique + lost) × 100. `null` before the first window, without a publisher, when the window expected no packets, and when no window has closed for three window lengths.                                                                                                                                                                                                                                                                          |
 | `pkt_rcv_drop_total`    | integer           | packets    | Packets libsrt discarded because they arrived after their delivery time (`pktRcvDropTotal`), since the current publisher connected. These are packets a viewer misses. `0` until the first window has closed.                                                                                                                                                                                                                                                                                                                                             |
 | `pkt_dropped_total`     | integer           | packets    | Packets the server itself dropped because a worker's buffer pool was exhausted (the worker was behind). Counted per stream since the process started, across publisher reconnects. It does not count libsrt's too-late drops (`pkt_rcv_drop_total`) or packets dropped for a slow player (`player_drops`).                                                                                                                                                                                                                                                |
@@ -141,6 +141,20 @@ snapshot on every pass of its loop; the API reads the latest one.
 
 Per-link packet loss is not reported: the sender spreads packets over the links however it likes, so
 a gap on one link is not a loss.
+
+### Loss
+
+libsrt's own loss counter (`pktRcvLossTotal`) goes up by every gap in the sequence numbers and is
+not taken back when the packets arrive a moment later. Over SRTLA the links have different delays,
+so it can report 30 % loss on a stream that misses nothing. A packet that is really missing is
+either retransmitted or dropped as too late, so `pkt_loss_total` is the smaller of `pktRcvLossTotal`
+and `pktRcvRetrans` + `pktRcvDropTotal`. `pkt_loss_rate`, `health`, and the loss fields of the SLS
+shapes follow from it.
+
+- It is an upper bound: needless retransmissions of a packet that was only late still count.
+- A missing packet counts when its retransmission arrives or when it is dropped, not when the gap
+  opens.
+- Packets repaired by SRT FEC without a retransmission do not count.
 
 ### Health
 
@@ -318,7 +332,7 @@ exactly these camelCase numeric fields:
 | --------------- | ---------------------------------------------------------------------------------------- | ------------ |
 | `pktRcvLoss`    | `pkt_loss_total`                                                                         |              |
 | `pktRcvDrop`    | `pkt_rcv_drop_total`                                                                     |              |
-| `bytesRcvLoss`  | libsrt `byteRcvLossTotal` (bytes, including headers), cached at the last closed window   | `0`          |
+| `bytesRcvLoss`  | libsrt `byteRcvLossTotal` (including headers), reduced like `pkt_loss_total`             | `0`          |
 | `bytesRcvDrop`  | libsrt `byteRcvDropTotal` (estimated dropped bytes), cached at the last closed window    | `0`          |
 | `mbpsRecvRate`  | libsrt `mbpsRecvRate` (Mbit/s), cached at the last closed window                         | `0.0`        |
 | `rtt`           | `rtt_ms`                                                                                 | `0.0`        |
@@ -347,7 +361,7 @@ requested), and has exactly ten camelCase fields matching SLS 1.0.1
 | --------------- | ----------------------------------------------------------- | ------------ |
 | `pktRcvLoss`    | `pkt_loss_total`                                            |              |
 | `pktRcvDrop`    | `pkt_rcv_drop_total`                                        |              |
-| `bytesRcvLoss`  | libsrt `byteRcvLossTotal`, cached at the last closed window | `0`          |
+| `bytesRcvLoss`  | libsrt `byteRcvLossTotal`, reduced like `pkt_loss_total`    | `0`          |
 | `bytesRcvDrop`  | libsrt `byteRcvDropTotal`, cached at the last closed window | `0`          |
 | `mbpsRecvRate`  | libsrt `mbpsRecvRate`, cached at the last closed window     | `0.0`        |
 | `rtt`           | `rtt_ms`                                                    | `0.0`        |
@@ -362,8 +376,9 @@ answers HTTP 404 `{"status":"error"}`. Lookup is O(1) in `AuthSnapshot`; no per-
 query, libsrt call or media-path lookup is added. The byte-loss, byte-drop, receive-rate and
 bandwidth values come from the existing cached `SrtSample` refreshed when a bitrate window closes;
 before the first closed window the numeric legacy defaults are `0`/`0.0`, matching the field type
-contract. `pktRcvLoss` and `pktRcvDrop` use the cumulative libsrt receive-loss and drop totals
-sampled in that cache. `stats.v1` itself is unchanged.
+contract. `pktRcvLoss` is `pkt_loss_total` (see [Loss](#loss)), `bytesRcvLoss` is reduced by the
+same share, and `pktRcvDrop` is the cumulative libsrt drop total sampled in that cache. `stats.v1`
+itself is unchanged.
 
 ## Errors on `/stats`
 
