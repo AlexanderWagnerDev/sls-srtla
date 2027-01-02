@@ -275,6 +275,10 @@ that stay: the ACK throttle (`ACK-02`, `ACK-05`) and the filler for header-only 
   CI test job retains the measured peak buffer and counter values as a log artifact for each
   architecture. See [PERFORMANCE.md](PERFORMANCE.md#receive-buffer-regression). This is a loopback
   regression, not the real-uplink reordering measurement D-1.
+- The README demo session (`docs/screenshots/quickstart-demo.png`), recorded by hand from the 0.2.0
+  release build with `--dev` on loopback: health check, stream creation, and `/stats` while ffmpeg
+  publishes at 5 Mbit/s through `irlserver/srtla_send` over two links and one player reads. Both
+  links were active with about half of the traffic each.
 - Plain SRT, the same way as SRTLA (job `srt-interop` in `ci.yml`): ffmpeg with libsrt publishes
   straight to the ingest port both live and over the limit, the paced encoder publishes live, and
   the loss test puts the lossy proxy in front of the ingest port. Verified locally: ffmpeg and the
