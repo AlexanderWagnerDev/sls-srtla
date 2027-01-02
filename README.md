@@ -7,6 +7,12 @@ players. Built on Haivision's libsrt.
 It is compatible with an SLS deployment: the same ports, the same `streams.db` (imported once), one
 process instead of a supervisor.
 
+![sls-srtla demo: starting the server, then curl against the real HTTP API: health check, creating a stream, and reading its stats with two bonded SRTLA links](docs/screenshots/quickstart-demo.png)
+
+_A real terminal session: `sls-srtla --dev`, then `curl` against the live HTTP API: health check,
+`POST /api/v1/streams`, and `/stats?key=…` before and after an encoder (here ffmpeg) publishes over
+two SRTLA links with `srtla_send`._
+
 **Status: 0.2.0, alpha.** Ingest, egress, SRTLA, the media path, the database and the API work and
 are tested against real libsrt sockets and real clients. What is missing includes a native NOALBS
 adapter (NOALBS works today through its SLS and OpenIRL adapters) and measurement on real hardware;
