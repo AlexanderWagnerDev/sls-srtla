@@ -159,6 +159,9 @@ shapes follow from it.
 - A missing packet counts when its retransmission arrives or when it is dropped, not when the gap
   opens.
 - Packets repaired by SRT FEC without a retransmission do not count.
+- libsrt does not tell a surplus copy from a packet that arrived after it was dropped as too late.
+  While packets are dropped, recovered losses of the same window can be missing from the count, at
+  most one per dropped packet.
 - A sender that deliberately sends packets twice over different links hides recovered losses;
   packets a viewer misses still count.
 

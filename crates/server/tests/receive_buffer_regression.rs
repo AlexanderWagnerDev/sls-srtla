@@ -143,7 +143,9 @@ fn assert_impairment(
     injected: &relay::Injected,
 ) {
     // What `/stats` makes of these counters.
-    let reported_loss = i64::try_from(server::stats::SrtTotals::of(&metrics.last).loss).unwrap();
+    let reported_loss =
+        i64::try_from(server::stats::SrtSample::from_window(&metrics.last, None).loss_total)
+            .unwrap();
     match impairment {
         Impairment::None => {
             assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
