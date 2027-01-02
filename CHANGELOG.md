@@ -11,6 +11,12 @@ the release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `stats`: packets that only arrive out of order, as they do over bonded links, are no longer
+  reported as lost. `pkt_loss_total`, `pkt_loss_rate`, `health`, `pktRcvLoss` and `bytesRcvLoss`
+  showed about 30 % loss and health 0.5 on a healthy two-link SRTLA stream.
+
 ## [0.2.0] - 2026-12-31
 
 ### Breaking changes

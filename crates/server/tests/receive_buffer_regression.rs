@@ -142,6 +142,10 @@ fn assert_impairment(
     metrics: &Measurements,
     injected: &relay::Injected,
 ) {
+    // What `/stats` makes of these counters.
+    let reported_loss =
+        i64::try_from(server::stats::SrtSample::from_window(&metrics.last, None).loss_total)
+            .unwrap();
     match impairment {
         Impairment::None => {
             assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
@@ -151,6 +155,10 @@ fn assert_impairment(
             assert!(injected.swaps > 0, "{injected:?}");
             assert!(metrics.reorder_distance > 0, "{metrics:?}");
             assert_eq!(metrics.last.pkt_rcv_drop_total, 0, "{metrics:?}");
+            assert!(
+                reported_loss < metrics.last.pkt_rcv_loss_total,
+                "{metrics:?}"
+            );
         }
         Impairment::Skew => {
             assert!(metrics.reorder_distance > 0, "{metrics:?}");
@@ -162,10 +170,19 @@ fn assert_impairment(
                 metrics.last.pkt_rcv_retrans < i64::from(count) / 20,
                 "late packets were requested again: {metrics:?}"
             );
+            // libsrt itself counts the late half as lost.
+            assert!(
+                metrics.last.pkt_rcv_loss_total > i64::from(count) / 4,
+                "{metrics:?}"
+            );
+            assert!(
+                reported_loss < i64::from(count) / 20,
+                "late packets were reported as lost: {metrics:?}"
+            );
         }
         Impairment::PermanentLoss => {
             assert!(injected.discarded > 0, "{injected:?}");
-            assert!(metrics.last.pkt_rcv_loss_total > 0, "{metrics:?}");
+            assert!(reported_loss > 0, "{metrics:?}");
             assert!(metrics.last.pkt_rcv_drop_total > 0, "{metrics:?}");
         }
     }

@@ -755,20 +755,55 @@ pub fn health(loss_rate_pct: Option<f64>, drop_rate_pct: Option<f64>) -> Option<
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SrtTotals {
     pub recv_unique: u64,
+    /// Packets really missing so far, see [`Self::after`].
     pub loss: u64,
     pub drop: u64,
+    pub retrans: u64,
+    /// Received copies that filled no slot: duplicates and late arrivals.
+    pub surplus: u64,
 }
 
 impl SrtTotals {
-    /// The counters of one `srt_bistats` snapshot. Negative values, which
-    /// libsrt never reports for these counters, read as 0.
+    /// The counters of one `srt_bistats` snapshot, continued from the previous
+    /// window's (the default at connect). Negative values, which libsrt never
+    /// reports for these counters, read as 0.
+    ///
+    /// libsrt counts every jump in the sequence numbers as loss and never takes
+    /// it back when the packets arrive late (`CUDT::processData`), so links of
+    /// unequal delay look like heavy loss. A packet that is really missing
+    /// either comes back as a retransmission or is dropped as too late. A
+    /// retransmission of a packet that arrived anyway leaves a surplus copy, so
+    /// those are taken off.
+    ///
+    /// libsrt does not tell a surplus copy from an original that arrived after
+    /// its slot was dropped. Taking them off window by window keeps such late
+    /// originals from hiding the recovered losses of later windows.
     #[must_use]
-    pub fn of(stats: &srt::Stats) -> Self {
+    pub fn after(previous: Self, stats: &srt::Stats) -> Self {
         let n = |v: i64| u64::try_from(v).unwrap_or(0);
+        // Copies that came off the network, without FEC control packets, and
+        // packets accepted from the network, without those FEC rebuilt.
+        let copies = n(stats.pkt_recv_total).saturating_sub(n(stats.pkt_rcv_filter_extra_total));
+        let accepted =
+            n(stats.pkt_recv_unique_total).saturating_sub(n(stats.pkt_rcv_filter_supply_total));
+        let surplus = copies.saturating_sub(accepted);
+        let retrans = n(stats.pkt_rcv_retrans);
+        let drop = n(stats.pkt_rcv_drop_total);
+        let recovered = retrans
+            .saturating_sub(previous.retrans)
+            .saturating_sub(surplus.saturating_sub(previous.surplus));
+        let missing = recovered.saturating_add(drop.saturating_sub(previous.drop));
+        let gaps = n(stats.pkt_rcv_loss_total);
         Self {
             recv_unique: n(stats.pkt_recv_unique_total),
-            loss: n(stats.pkt_rcv_loss_total),
-            drop: n(stats.pkt_rcv_drop_total),
+            loss: previous
+                .loss
+                .saturating_add(missing)
+                .min(gaps)
+                .max(previous.loss),
+            drop,
+            retrans,
+            surplus,
         }
     }
 }
@@ -777,8 +812,9 @@ impl SrtTotals {
 /// closes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SrtSample {
-    /// Packets libsrt detected as missing since the publisher connected
-    /// (`pktRcvLossTotal`); retransmission may have recovered them.
+    /// Packets missing since the publisher connected: `pktRcvLossTotal`
+    /// without packets that only arrived out of order, see [`SrtTotals::after`].
+    /// Retransmission may have recovered them.
     pub loss_total: u64,
     /// Packets libsrt discarded as too late since the publisher connected
     /// (`pktRcvDropTotal`).
@@ -808,8 +844,8 @@ pub struct SrtSample {
     /// Packets dropped as too late in this window, same base; `None` like the
     /// loss rate.
     pub drop_rate_pct: Option<f64>,
-    /// Bytes libsrt counted as lost since the publisher connected
-    /// (`byteRcvLossTotal`), header bytes included like libsrt reports them.
+    /// Bytes of [`Self::loss_total`]: libsrt's `byteRcvLossTotal`, header bytes
+    /// included, reduced by the same share as the packets.
     pub bytes_loss: u64,
     /// Bytes libsrt discarded as too late since the publisher connected
     /// (`byteRcvDropTotal`), the estimate libsrt reports.
@@ -831,14 +867,24 @@ fn nonnegative_finite(value: f64) -> f64 {
     }
 }
 
+/// `byteRcvLossTotal` scaled from libsrt's packet loss total to `loss` packets.
+fn bytes_of_loss(stats: &srt::Stats, loss: u64) -> u64 {
+    let raw = u64::try_from(stats.pkt_rcv_loss_total).unwrap_or(0);
+    if raw == 0 {
+        return 0;
+    }
+    let bytes = u128::from(stats.byte_rcv_loss_total) * u128::from(loss) / u128::from(raw);
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 impl SrtSample {
     /// A sample from a snapshot and the totals the window started from
     /// (`None` for the first window: it starts at connect, where libsrt's
     /// counters start too).
     #[must_use]
     pub fn from_window(stats: &srt::Stats, previous: Option<SrtTotals>) -> Self {
-        let now = SrtTotals::of(stats);
         let prev = previous.unwrap_or_default();
+        let now = SrtTotals::after(prev, stats);
         let unique = now.recv_unique.saturating_sub(prev.recv_unique);
         let loss = now.loss.saturating_sub(prev.loss);
         let drop = now.drop.saturating_sub(prev.drop);
@@ -858,7 +904,7 @@ impl SrtSample {
             buffer_ms: u32::try_from(stats.ms_rcv_buf.max(0)).unwrap_or(u32::MAX),
             loss_rate_pct: pct(loss),
             drop_rate_pct: pct(drop),
-            bytes_loss: stats.byte_rcv_loss_total,
+            bytes_loss: bytes_of_loss(stats, now.loss),
             bytes_drop: stats.byte_rcv_drop_total,
             recv_rate_mbps: nonnegative_finite(stats.mbps_recv_rate),
             bandwidth_mbps: nonnegative_finite(stats.mbps_bandwidth),
@@ -1266,7 +1312,7 @@ mod tests {
             byte_rcv_drop_total: 7_890,
             mbps_recv_rate: 4.75,
             mbps_bandwidth: 9.5,
-            pkt_rcv_retrans: 7,
+            pkt_rcv_retrans: loss.saturating_sub(drop),
             pkt_reorder_distance: 3,
             pkt_reorder_tolerance: 12,
             pkt_rcv_belated: 4,
@@ -1304,7 +1350,7 @@ mod tests {
         assert_eq!(second.loss_rate_pct, Some(0.0));
         assert_eq!(second.loss_total, 10);
         assert_eq!(second.drop_total, 0);
-        assert_eq!(second.retrans_total, 7);
+        assert_eq!(second.retrans_total, 10);
         assert_eq!(second.reorder_distance, 3);
         assert_eq!(second.reorder_tolerance, 12);
         assert_eq!(second.belated_total, 4);
@@ -1351,7 +1397,7 @@ mod tests {
 
     #[test]
     fn srt_sample_rate_is_unknown_when_the_window_expected_no_packets() {
-        let prev = SrtTotals::of(&srt_stats(500, 2, 0));
+        let prev = SrtTotals::after(SrtTotals::default(), &srt_stats(500, 2, 0));
         let idle = SrtSample::from_window(&srt_stats(500, 2, 0), Some(prev));
         assert_eq!(idle.loss_rate_pct, None);
         assert_eq!(idle.drop_rate_pct, None);
@@ -1360,12 +1406,123 @@ mod tests {
 
     #[test]
     fn srt_sample_counts_too_late_drops_against_the_window() {
-        let prev = SrtTotals::of(&srt_stats(1000, 0, 0));
+        let prev = SrtTotals::after(SrtTotals::default(), &srt_stats(1000, 0, 0));
         let s = SrtSample::from_window(&srt_stats(1990, 10, 5), Some(prev));
         assert!((s.loss_rate_pct.unwrap() - 1.0).abs() < 1e-9);
         assert!((s.drop_rate_pct.unwrap() - 0.5).abs() < 1e-9);
         assert_eq!(s.drop_total, 5, "the cumulative too-late drop count");
         assert!(s.health().unwrap() < 1.0);
+    }
+
+    #[test]
+    fn packets_that_only_arrived_out_of_order_are_not_loss() {
+        // Two bonded links: libsrt saw 455 gaps, all filled by late originals.
+        let reordered = srt::Stats {
+            pkt_recv_unique_total: 1000,
+            pkt_rcv_loss_total: 455,
+            byte_rcv_loss_total: 455 * 1360,
+            ..srt::Stats::default()
+        };
+        let s = SrtSample::from_window(&reordered, None);
+        assert_eq!((s.loss_total, s.bytes_loss), (0, 0));
+        assert_eq!(s.loss_rate_pct, Some(0.0));
+        assert_eq!(s.health(), Some(1.0));
+
+        // Next window, same reordering plus 20 packets really missing: 15
+        // retransmitted, 5 dropped as too late.
+        let lossy = srt::Stats {
+            pkt_recv_unique_total: 1980,
+            pkt_rcv_loss_total: 900,
+            byte_rcv_loss_total: 900 * 1360,
+            pkt_rcv_retrans: 15,
+            pkt_rcv_drop_total: 5,
+            ..srt::Stats::default()
+        };
+        let s = SrtSample::from_window(&lossy, Some(s.totals));
+        assert_eq!((s.loss_total, s.bytes_loss), (20, 20 * 1360));
+        assert!((s.loss_rate_pct.unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_retransmission_of_a_packet_that_arrived_anyway_is_not_loss() {
+        // 50 packets lost and sent again, 30 more sent again although their
+        // originals were only late.
+        let stats = srt::Stats {
+            pkt_recv_total: 1030,
+            pkt_recv_unique_total: 1000,
+            pkt_rcv_loss_total: 400,
+            pkt_rcv_retrans: 80,
+            ..srt::Stats::default()
+        };
+        assert_eq!(SrtTotals::after(SrtTotals::default(), &stats).loss, 50);
+        // FEC: 100 control packets are no copies, 20 rebuilt packets never
+        // came off the network.
+        let fec = srt::Stats {
+            pkt_recv_total: 1030 + 100 - 20,
+            pkt_rcv_filter_extra_total: 100,
+            pkt_rcv_filter_supply_total: 20,
+            ..stats
+        };
+        assert_eq!(SrtTotals::after(SrtTotals::default(), &fec).loss, 50);
+    }
+
+    #[test]
+    fn duplicated_originals_never_hide_a_packet_the_viewer_missed() {
+        let stats = srt::Stats {
+            pkt_recv_total: 2000,
+            pkt_recv_unique_total: 1000,
+            pkt_rcv_loss_total: 30,
+            pkt_rcv_retrans: 20,
+            pkt_rcv_drop_total: 4,
+            ..srt::Stats::default()
+        };
+        assert_eq!(SrtTotals::after(SrtTotals::default(), &stats).loss, 4);
+    }
+
+    #[test]
+    fn late_originals_do_not_hide_the_recovered_losses_of_later_windows() {
+        // 100 originals arrived after their slots were dropped: received, but
+        // never accepted.
+        let late = srt::Stats {
+            pkt_recv_total: 1000,
+            pkt_recv_unique_total: 900,
+            pkt_rcv_loss_total: 100,
+            pkt_rcv_drop_total: 100,
+            ..srt::Stats::default()
+        };
+        let first = SrtSample::from_window(&late, None);
+        assert_eq!(first.loss_total, 100);
+        // Then 100 packets are lost and recovered.
+        let recovered = srt::Stats {
+            pkt_recv_total: 2000,
+            pkt_recv_unique_total: 1900,
+            pkt_rcv_loss_total: 200,
+            pkt_rcv_retrans: 100,
+            ..late
+        };
+        let second = SrtSample::from_window(&recovered, Some(first.totals));
+        assert_eq!(second.loss_total, 200);
+        assert!(second.loss_rate_pct.unwrap() > 9.0);
+    }
+
+    #[test]
+    fn the_loss_total_does_not_fall_when_a_late_original_arrives() {
+        let before = srt::Stats {
+            pkt_recv_total: 1000,
+            pkt_recv_unique_total: 1000,
+            pkt_rcv_loss_total: 10,
+            pkt_rcv_retrans: 10,
+            ..srt::Stats::default()
+        };
+        let first = SrtSample::from_window(&before, None);
+        let after = srt::Stats {
+            pkt_recv_total: 1502,
+            pkt_recv_unique_total: 1500,
+            ..before
+        };
+        let second = SrtSample::from_window(&after, Some(first.totals));
+        assert_eq!(second.loss_total, 10);
+        assert_eq!(second.loss_rate_pct, Some(0.0));
     }
 
     #[test]

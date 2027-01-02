@@ -702,10 +702,11 @@ publisher key. The response is keyed by the original requested ID, not the canon
 ```
 
 There are exactly ten fields: no `throughput`, `latency`, `peers` or inner `status`.
-`pktRcvLoss`/`pktRcvDrop` are libsrt's receive loss/drop totals; `bytesRcvLoss`/`bytesRcvDrop` are
-its actual byte loss/drop totals; `mbpsRecvRate`/`mbpsBandwidth` are its cached receive-rate and
-bandwidth estimates; `bitrate` is the server's last closed bitrate window. Before the first closed
-window these numeric fields are `0`/`0.0`. A known stream whose publisher is offline, and any
+`pktRcvLoss`/`pktRcvDrop` are the receive loss/drop totals and `bytesRcvLoss`/`bytesRcvDrop` the
+same in bytes, without packets that only arrived out of order (see
+[`STATISTICS.md`](STATISTICS.md#loss)); `mbpsRecvRate`/`mbpsBandwidth` are its cached receive-rate
+and bandwidth estimates; `bitrate` is the server's last closed bitrate window. Before the first
+closed window these numeric fields are `0`/`0.0`. A known stream whose publisher is offline, and any
 unknown safe path, answers HTTP 200 `{"status":"ok","publishers":{}}`. An unsafe path (rules above)
 answers HTTP 404 `{"status":"error"}`. SLS import stores legacy aliases when this mode or
 `legacy_publisher_aliases` is enabled.

@@ -5368,6 +5368,7 @@ pub(crate) mod tests {
             let sample = srt::Stats {
                 pkt_recv_unique_total: 997,
                 pkt_rcv_loss_total: 3,
+                pkt_rcv_retrans: 2,
                 pkt_rcv_drop_total: 1,
                 byte_rcv_loss_total: 4_321,
                 byte_rcv_drop_total: 876,
